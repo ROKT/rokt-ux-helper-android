@@ -153,7 +153,8 @@ private fun transformHeight(height: DimensionHeightValue?): HeightUiModel? = hei
 
         is DimensionHeightValue.Fixed -> transformSize(heightValue.value)?.let { HeightUiModel.Fixed(it) }
 
-        is DimensionHeightValue.Percentage -> HeightUiModel.Percentage(heightValue.value.div(100))
+        is DimensionHeightValue.Percentage -> heightValue.value.takeIf { it.isFinite() }
+            ?.let { HeightUiModel.Percentage(it.div(100).coerceIn(0f, 1f)) }
     }
 }
 
@@ -167,7 +168,8 @@ private fun transformWidth(width: DimensionWidthValue?): WidthUiModel? = width?.
 
         is DimensionWidthValue.Fixed -> transformSize(widthValue.value)?.let { WidthUiModel.Fixed(it) }
 
-        is DimensionWidthValue.Percentage -> WidthUiModel.Percentage(widthValue.value.div(100))
+        is DimensionWidthValue.Percentage -> widthValue.value.takeIf { it.isFinite() }
+            ?.let { WidthUiModel.Percentage(it.div(100).coerceIn(0f, 1f)) }
     }
 }
 
@@ -255,7 +257,7 @@ private fun transformGap(gap: Float?): Float? = gap?.takeIf { it.isFinite() }?.c
 
 // A fixed, min or max size must be finite and within [0, MAX_DIMENSION_DP]. Width and height share one
 // pixel limit in Compose constraints, so the cap must fit both axes at once, otherwise measuring throws.
-private fun transformSize(value: Float?): Float? = value?.takeIf { it.isFinite() }?.coerceIn(0f, MAX_DIMENSION_DP)
+internal fun transformSize(value: Float?): Float? = value?.takeIf { it.isFinite() }?.coerceIn(0f, MAX_DIMENSION_DP)
 
 // A corner radius must be finite and within [0, MAX_DIMENSION_DP]. A non-finite radius gives the rounded shape a
 // NaN corner size, which can fail while drawing. Corners already shrink to fit their shape, so a radius past the

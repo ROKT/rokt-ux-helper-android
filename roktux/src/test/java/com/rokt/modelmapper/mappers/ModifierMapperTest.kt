@@ -26,6 +26,49 @@ import org.junit.Test
 
 class ModifierMapperTest {
     @Test
+    fun `percentage width is bounded to zero to one`() {
+        listOf(-100f to 0f, 200f to 1f, Float.MAX_VALUE to 1f).forEach { (value, expected) ->
+            val result = percentageDimensionOf(value)
+            assertThat(result.width).isEqualTo(WidthUiModel.Percentage(expected))
+        }
+    }
+
+    @Test
+    fun `percentage height is bounded to zero to one`() {
+        listOf(-100f to 0f, 200f to 1f, Float.MAX_VALUE to 1f).forEach { (value, expected) ->
+            val result = percentageDimensionOf(value)
+            assertThat(result.height).isEqualTo(HeightUiModel.Percentage(expected))
+        }
+    }
+
+    @Test
+    fun `non-finite percentage sizes become null`() {
+        listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY).forEach { value ->
+            val result = percentageDimensionOf(value)
+            assertThat(result.width).isNull()
+            assertThat(result.height).isNull()
+        }
+    }
+
+    @Test
+    fun `in-range percentage sizes are preserved`() {
+        listOf(0f to 0f, 50f to 0.5f, 100f to 1f).forEach { (value, expected) ->
+            val result = percentageDimensionOf(value)
+            assertThat(result.width).isEqualTo(WidthUiModel.Percentage(expected))
+            assertThat(result.height).isEqualTo(HeightUiModel.Percentage(expected))
+        }
+    }
+
+    private fun percentageDimensionOf(value: Float): ModifierProperties = transformModifier(
+        spacingProperties = null,
+        dimensionProperties = DimensionStylingProperties(
+            width = DimensionWidthValue.Percentage(value),
+            height = DimensionHeightValue.Percentage(value),
+        ),
+        backgroundProperties = null,
+    )
+
+    @Test
     fun `negative shadow blur radius becomes zero`() {
         val result = transformModifier(
             spacingProperties = null,

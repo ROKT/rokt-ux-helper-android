@@ -1451,6 +1451,47 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
         }
     }
 
+    @Test
+    fun `repeated UiException Event sends one SignalSdkDiagnostic per distinct failure`() = runTest {
+        // Arrange
+        every { mapper.getSavedExperience() } returns mockk(relaxed = true) {
+            every { sessionId } returns "sessionId"
+            every { options } returns OptionsModel(useDiagnosticEvents = true)
+            every { plugins } returns persistentListOf(
+                mockk(relaxed = true) {
+                    every { id } returns "pluginId"
+                    every { targetElementSelector } returns "location1"
+                    every { instanceGuid } returns "pluginInstanceGuid"
+                },
+            )
+        }
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.LayoutInitialised)
+
+        // Act: the same failure on several frames, then a different one. The sleeps give each event its own
+        // millisecond timestamp, as frames do, so identical events cannot be merged by the queue on their own.
+        repeat(3) {
+            layoutViewModel.setEvent(
+                LayoutContract.LayoutEvent.UiException(IllegalStateException("Could not load font first"), false),
+            )
+            Thread.sleep(2)
+        }
+        layoutViewModel.setEvent(
+            LayoutContract.LayoutEvent.UiException(IllegalStateException("Could not load font second"), false),
+        )
+
+        // Assert
+        verify(timeout = 2000) {
+            platformEvent.invoke(match { events -> events.any { it.isDiagnosticFor("font second") } })
+        }
+        val batches = mutableListOf<List<RoktPlatformEvent>>()
+        verify(atLeast = 1) { platformEvent.invoke(capture(batches)) }
+        val diagnostics = batches.flatten()
+        assertThat(diagnostics.filter { it.isDiagnosticFor("font first") }).hasSize(1)
+        assertThat(diagnostics.filter { it.isDiagnosticFor("font second") }).hasSize(1)
+    }
+
+    private fun RoktPlatformEvent.isDiagnosticFor(text: String): Boolean = eventType == EventType.SignalSdkDiagnostic && eventData?.get("stacktrace")?.contains(text) == true
+
     private fun captureDevicePayEvent(): RoktUxEvent.CartItemDevicePay {
         val eventSlot = slot<RoktUxEvent>()
         verify(timeout = 2000) {

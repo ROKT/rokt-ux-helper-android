@@ -96,6 +96,7 @@ import coil3.ImageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.rokt.modelmapper.mappers.transformSize
 import com.rokt.modelmapper.uimodel.ArrangementUiModel
 import com.rokt.modelmapper.uimodel.BaseModifierProperties
 import com.rokt.modelmapper.uimodel.BaseTextStylingUiProperties
@@ -468,9 +469,13 @@ internal class ModifierFactory {
             .then(
                 properties.width?.let {
                     when (it) {
-                        is WidthUiModel.Fixed -> Modifier.width(it.value.dp)
+                        is WidthUiModel.Fixed ->
+                            transformSize(it.value)?.let { size -> Modifier.width(size.dp) } ?: Modifier
+
                         WidthUiModel.MatchParent -> Modifier.fillMaxWidth()
+
                         is WidthUiModel.Percentage -> Modifier.fillMaxWidth(it.value)
+
                         WidthUiModel.WrapContent -> Modifier.wrapContentWidth()
                     }
                 } ?: Modifier,
@@ -478,9 +483,13 @@ internal class ModifierFactory {
             .then(
                 properties.height?.let {
                     when (it) {
-                        is HeightUiModel.Fixed -> Modifier.height(it.value.dp)
+                        is HeightUiModel.Fixed ->
+                            transformSize(it.value)?.let { size -> Modifier.height(size.dp) } ?: Modifier
+
                         HeightUiModel.MatchParent -> Modifier.fillMaxHeight()
+
                         is HeightUiModel.Percentage -> Modifier.fillMaxHeight(it.value)
+
                         HeightUiModel.WrapContent -> Modifier.wrapContentHeight()
                     }
                 } ?: Modifier,
