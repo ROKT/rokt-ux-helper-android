@@ -1490,8 +1490,7 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
         assertThat(diagnostics.filter { it.isDiagnosticFor("font second") }).hasSize(1)
     }
 
-    private fun RoktPlatformEvent.isDiagnosticFor(text: String): Boolean =
-        eventType == EventType.SignalSdkDiagnostic && eventData?.get("stacktrace")?.contains(text) == true
+    private fun RoktPlatformEvent.isDiagnosticFor(text: String): Boolean = eventType == EventType.SignalSdkDiagnostic && eventData?.get("stacktrace")?.contains(text) == true
 
     private fun captureDevicePayEvent(): RoktUxEvent.CartItemDevicePay {
         val eventSlot = slot<RoktUxEvent>()
