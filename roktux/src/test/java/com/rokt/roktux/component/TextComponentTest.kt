@@ -50,6 +50,7 @@ import com.rokt.core.testutils.assertion.assertPaddingValues
 import com.rokt.core.testutils.assertion.assertTextColor
 import com.rokt.core.testutils.assertion.assertTextDecoration
 import com.rokt.modelmapper.uimodel.OpenLinks
+import com.rokt.modelmapper.utils.MAX_TEXT_FONT_SIZE_SP
 import com.rokt.roktux.testutil.BaseDcuiEspressoTest
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import org.junit.Assert
@@ -525,6 +526,36 @@ class TextComponentTest : BaseDcuiEspressoTest() {
 
     @Test
     @DcuiNodeJson(
+        jsonString = """
+            {
+              "type": "RichText",
+              "node": {
+                "value": "Try <small>small</small> and <h1>heading</h1> sizing",
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "text": {
+                            "fontSize": 256
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """,
+    )
+    fun testRichTextRelativeSizeTagsCapAtMaxFontSize() {
+        composeTestRule.onNodeWithTag(DCUI_COMPONENT_TAG)
+            .assertIsDisplayed()
+            .assertRelativeFontSizesRespectCeiling(baseFontSizeSp = MAX_TEXT_FONT_SIZE_SP)
+    }
+
+    @Test
+    @DcuiNodeJson(
         jsonString = """{"type": "RichText", "node": {"value": "Offer copy. <a href='https://example.com/terms'>Terms</a>"}}""",
     )
     fun `rich text with links is one screen reader stop, so it keeps its place in the reading order`() {
@@ -565,5 +596,16 @@ private fun SemanticsNodeInteraction.assertRelativeFontSizesScaleAroundBase(
     Assert.assertTrue("<big> ($big) should render larger than the base font size ($baseFontSizeSp)", big > baseFontSizeSp)
     Assert.assertTrue("<small> ($small) should render smaller than the base font size ($baseFontSizeSp)", small < baseFontSizeSp)
     Assert.assertTrue("<h1> ($heading) should render larger than <big> ($big)", heading > big)
+    return this
+}
+
+private fun SemanticsNodeInteraction.assertRelativeFontSizesRespectCeiling(
+    baseFontSizeSp: Float,
+): SemanticsNodeInteraction {
+    val spanFontSizes = getRelativeSizeSpanFontSizesSp()
+    Assert.assertTrue("Expected 2 relative-size spans, got $spanFontSizes", spanFontSizes.size == 2)
+    val (small, heading) = spanFontSizes
+    Assert.assertTrue("<small> ($small) should render smaller than the base font size ($baseFontSizeSp)", small < baseFontSizeSp)
+    Assert.assertEquals("<h1> ($heading) should be capped at $baseFontSizeSp", baseFontSizeSp, heading, 0f)
     return this
 }

@@ -33,6 +33,7 @@ import androidx.core.text.HtmlCompat
 import androidx.core.text.getSpans
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.TextUiTransform
+import com.rokt.modelmapper.utils.boundTextFontSize
 import com.rokt.roktux.component.button.LocalIsButtonContent
 import com.rokt.roktux.utils.getValue
 import com.rokt.roktux.viewmodel.layout.LayoutContract
@@ -187,8 +188,8 @@ private fun StrikethroughSpan.spanStyle(): SpanStyle = SpanStyle(textDecoration 
 
 private fun RelativeSizeSpan.spanStyle(fontSize: TextUnit): SpanStyle = SpanStyle(
     fontSize = if (fontSize.isSpecified && fontSize.value.isFinite()) {
-        // Base size is known, so scale it directly to an absolute size.
-        (fontSize.value * sizeChange).sp
+        // Base size is known, so scale it directly to an absolute size and keep it within the ceiling.
+        boundTextFontSize(fontSize.value * sizeChange)?.sp ?: TextUnit.Unspecified
     } else {
         // No usable base size (e.g. no surrounding font size was set). Express the change
         // relative to whatever size Compose ultimately resolves for this text instead of

@@ -115,6 +115,9 @@ import com.rokt.modelmapper.uimodel.ThemeColorUiModel
 import com.rokt.modelmapper.uimodel.TransitionModifierProperties
 import com.rokt.modelmapper.uimodel.TransitionTextStylingUiProperties
 import com.rokt.modelmapper.uimodel.WidthUiModel
+import com.rokt.modelmapper.utils.boundTextFontSize
+import com.rokt.modelmapper.utils.boundTextLetterSpacing
+import com.rokt.modelmapper.utils.boundTextLineHeight
 import com.rokt.roktux.di.layout.LocalFontFamilyProvider
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.viewmodel.layout.LayoutContract
@@ -1233,7 +1236,8 @@ internal class ModifierFactory {
                     isDarkModeEnabled,
                 ),
                 fontSize = stylingUiProperties.fontSize
-                    ?.takeIf { it != Float.MIN_VALUE && it.isFinite() && it >= 0f }?.sp
+                    ?.takeIf { it != Float.MIN_VALUE }
+                    .let(::boundTextFontSize)?.sp
                     ?: TextUnit.Unspecified,
                 fontFamily = fontFamily,
                 fontWeight = stylingUiProperties.fontWeight?.let { FontWeight(it) },
@@ -1241,11 +1245,13 @@ internal class ModifierFactory {
                 textAlign = stylingUiProperties.horizontalTextAlign ?: TextAlign.Start,
                 baselineShift = stylingUiProperties.baselineTextAlign,
                 letterSpacing = stylingUiProperties.letterSpacing
-                    ?.takeIf { it != Float.MIN_VALUE && it.isFinite() }?.sp
+                    ?.takeIf { it != Float.MIN_VALUE }
+                    .let(::boundTextLetterSpacing)?.sp
                     ?: TextUnit.Unspecified,
                 textDecoration = stylingUiProperties.textDecoration,
                 lineHeight = stylingUiProperties.lineHeight
-                    ?.takeIf { it != Float.MIN_VALUE && it.isFinite() && it >= 0f }?.sp
+                    ?.takeIf { it != Float.MIN_VALUE }
+                    .let(::boundTextLineHeight)?.sp
                     ?: TextUnit.Unspecified,
             ),
             transformedText,
