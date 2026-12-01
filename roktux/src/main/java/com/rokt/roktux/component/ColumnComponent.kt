@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
 import com.rokt.modelmapper.uimodel.AlignmentUiModel
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.viewmodel.layout.LayoutContract
@@ -54,6 +55,7 @@ internal class ColumnComponent(
                     offerState = offerState,
                 )
                 .then(modifier)
+                .then(if (model.accessibilityGrouped) Modifier.semantics(mergeDescendants = true) {} else Modifier)
                 .then(
                     if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
                         canUseIntrinsicSize

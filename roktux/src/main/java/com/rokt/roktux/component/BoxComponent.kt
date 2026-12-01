@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
@@ -36,7 +37,8 @@ internal class BoxComponent(private val factory: LayoutUiModelFactory, private v
                     isDarkModeEnabled = isDarkModeEnabled,
                     offerState = offerState,
                 )
-                .then(modifier),
+                .then(modifier)
+                .then(if (model.accessibilityGrouped) Modifier.semantics(mergeDescendants = true) {} else Modifier),
             contentAlignment = BiasAlignment(container.arrangementBias, container.alignmentBias),
         ) {
             model.children.forEach { child ->
