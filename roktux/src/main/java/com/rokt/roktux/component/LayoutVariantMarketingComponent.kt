@@ -2,7 +2,9 @@ package com.rokt.roktux.component
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -15,6 +17,7 @@ import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.di.variants.marketing.MarketingComponent
 import com.rokt.roktux.extensions.transformHeightForAllMatching
+import com.rokt.roktux.logging.RoktUXLogger
 import com.rokt.roktux.utils.componentVisibilityChange
 import com.rokt.roktux.utils.onUserInteractionDetected
 import com.rokt.roktux.viewmodel.base.BaseContract
@@ -25,6 +28,10 @@ import com.rokt.roktux.viewmodel.variants.MarketingViewModel
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.onEach
+
+private const val MAX_MARKETING_NESTING_DEPTH = 1
+internal val LocalMarketingRenderDepth = compositionLocalOf { 0 }
+internal val LocalActiveMarketingOffers = compositionLocalOf { emptySet<Int>() }
 
 internal class LayoutVariantMarketingComponent(private val factory: LayoutUiModelFactory) :
     ComposableComponent<LayoutSchemaUiModel.MarketingUiModel> {
@@ -39,6 +46,15 @@ internal class LayoutVariantMarketingComponent(private val factory: LayoutUiMode
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
+        val renderDepth = LocalMarketingRenderDepth.current
+        val activeOffers = LocalActiveMarketingOffers.current
+        if (renderDepth >= MAX_MARKETING_NESTING_DEPTH || offerState.currentOfferIndex in activeOffers) {
+            RoktUXLogger.warning {
+                "Blocked nested LayoutVariantMarketingComponent render at depth=$renderDepth, " +
+                    "offerIndex=${offerState.currentOfferIndex}"
+            }
+            return
+        }
         val layoutComponent = LocalLayoutComponent.current
         val component: MarketingComponent = remember {
             MarketingComponent(
@@ -82,32 +98,37 @@ internal class LayoutVariantMarketingComponent(private val factory: LayoutUiMode
                         state.value
                     }
 
-                    factory.CreateComposable(
-                        model = updatedState.uiModel,
-                        modifier = Modifier.componentVisibilityChange(
-                            { viewId, visibilityInfo ->
-                                viewModel.setEvent(
-                                    LayoutContract.LayoutEvent.OfferVisibilityChanged(
-                                        viewId,
-                                        visibilityInfo.visible &&
-                                            !visibilityInfo.obscured &&
-                                            !visibilityInfo.incorrectlySized,
-                                    ),
-                                )
+                    CompositionLocalProvider(
+                        LocalMarketingRenderDepth provides renderDepth + 1,
+                        LocalActiveMarketingOffers provides activeOffers + offerState.currentOfferIndex,
+                    ) {
+                        factory.CreateComposable(
+                            model = updatedState.uiModel,
+                            modifier = Modifier.componentVisibilityChange(
+                                { viewId, visibilityInfo ->
+                                    viewModel.setEvent(
+                                        LayoutContract.LayoutEvent.OfferVisibilityChanged(
+                                            viewId,
+                                            visibilityInfo.visible &&
+                                                !visibilityInfo.obscured &&
+                                                !visibilityInfo.incorrectlySized,
+                                        ),
+                                    )
+                                },
+                                viewModel.currentOffer,
+                            ).onUserInteractionDetected {
+                                viewModel.setEvent(LayoutContract.LayoutEvent.UserInteracted)
                             },
-                            viewModel.currentOffer,
-                        ).onUserInteractionDetected {
-                            viewModel.setEvent(LayoutContract.LayoutEvent.UserInteracted)
-                        },
-                        isPressed = isPressed,
-                        offerState = offerState.copy(
-                            creativeCopy = state.value.creativeCopy,
-                            customState = (offerState.customState + state.value.customState).toImmutableMap(),
-                        ),
-                        isDarkModeEnabled = isDarkModeEnabled,
-                        breakpointIndex = breakpointIndex,
-                    ) { event ->
-                        viewModel.setEvent(event)
+                            isPressed = isPressed,
+                            offerState = offerState.copy(
+                                creativeCopy = state.value.creativeCopy,
+                                customState = (offerState.customState + state.value.customState).toImmutableMap(),
+                            ),
+                            isDarkModeEnabled = isDarkModeEnabled,
+                            breakpointIndex = breakpointIndex,
+                        ) { event ->
+                            viewModel.setEvent(event)
+                        }
                     }
                 }
             }
