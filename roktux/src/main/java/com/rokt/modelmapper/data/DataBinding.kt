@@ -289,17 +289,25 @@ internal fun getCatalogItemImages(offerModel: OfferModel?, itemIndex: Int, modul
 
     return images.entries
         .mapNotNull { (key, value) ->
-            (value as? OfferImageModel)?.let { image -> key.key to image }
+            (value as? OfferImageModel)?.let { image ->
+                Triple(key.key.trailingNumber() ?: Int.MAX_VALUE, key.key, image)
+            }
         }
         .sortedWith(
-            compareBy<Pair<String, OfferImageModel>> { (key, _) -> key.trailingNumber() ?: Int.MAX_VALUE }
-                .thenBy { (key, _) -> key },
+            compareBy<Triple<Int, String, OfferImageModel>> { it.first }
+                .thenBy { it.second },
         )
-        .mapIndexed { index, (_, image) -> index to image }
+        .mapIndexed { index, (_, _, image) -> index to image }
         .toMap()
 }
 
-private fun String.trailingNumber(): Int? = Regex("(\\d+)$").find(this)?.value?.toIntOrNull()
+private fun String.trailingNumber(): Int? {
+    var index = length
+    while (index > 0 && this[index - 1] in '0'..'9') {
+        index--
+    }
+    return if (index < length) substring(index).toIntOrNull() else null
+}
 
 private val startsWithNamespace = Regex("^(${TemplateDataPrefix.DATA}|${TemplateDataPrefix.STATE})")
 private val isDataTemplate = Regex("^${TemplateDataPrefix.DATA}")
