@@ -6,16 +6,68 @@ on:
     - cron: 0 0 1 * *
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
-  generate-and-call-upgrade:
+  trunk-upgrade:
+    name: Run trunk upgrade
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.run-upgrade.outputs.changed }}
+      config: ${{ steps.run-upgrade.outputs.config }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Trunk
+        uses: trunk-io/trunk-action/setup@e1234e67a86010d61ddac8d8ebf4b783e2ffd2fa # v2.0.0
+
+      - name: Run trunk upgrade
+        id: run-upgrade
+        run: |
+          "${TRUNK_PATH:-trunk}" upgrade --no-progress -n
+          "${TRUNK_PATH:-trunk}" daemon shutdown || true
+          config=.trunk/trunk.yaml
+          if [[ ! -f "$config" || -L "$config" ]]; then
+            echo 'Expected a regular .trunk/trunk.yaml file' >&2
+            exit 1
+          fi
+          bytes=$(wc -c < "$config")
+          if (( bytes == 0 || bytes > 32768 )); then
+            echo 'Expected a nonempty .trunk/trunk.yaml file no larger than 32 KiB' >&2
+            exit 1
+          fi
+          before=$(git rev-parse "HEAD:$config")
+          after=$(git hash-object --no-filters -- "$config")
+          if [[ "$before" == "$after" ]]; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          encoded=$(base64 -w 0 "$config")
+          printf 'changed=true\nconfig=%s\n' "$encoded" >> "$GITHUB_OUTPUT"
+
+      - name: Output Up-to-Date Summary
+        if: steps.run-upgrade.outputs.changed != 'true'
+        run: |
+          echo "## ℹ️ Trunk Upgrade Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "No changes were detected in \`.trunk/trunk.yaml\` during the upgrade process." >> "$GITHUB_STEP_SUMMARY"
+          echo "Your trunk configuration is up to date!" >> "$GITHUB_STEP_SUMMARY"
+
+  create-upgrade-pr:
+    name: Create trunk upgrade PR
+    needs: trunk-upgrade
+    if: >-
+      needs.trunk-upgrade.outputs.changed == 'true' &&
+      github.repository == 'ROKT/rokt-ux-helper-android' && github.ref_type == 'branch'
     runs-on: ubuntu-latest
     environment: sdk-release-app
-    outputs:
-      generated-token: ${{ steps.generate-token.outputs.token }}
+    concurrency:
+      group: trunk-upgrade-pr-writer
+      cancel-in-progress: false
     steps:
       - name: Generate a token
         id: generate-token
@@ -26,13 +78,124 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: |
             rokt-ux-helper-android
+          permission-contents: write
+          permission-pull-requests: write
 
-  trunk-upgrade:
-    needs: generate-and-call-upgrade
-    name: Run trunk upgrade
-    uses: ROKT/rokt-workflows/.github/workflows/trunk-upgrade.yml@1859338d7c2c2b873233505c751acbf09fb218d5 # main
-    with:
-      token: ${{ needs.generate-and-call-upgrade.outputs.generated-token }}
+      - name: Create or update the Trunk upgrade pull request
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          TRUNK_CONFIG_BASE64: ${{ needs.trunk-upgrade.outputs.config }}
+        with:
+          github-token: ${{ steps.generate-token.outputs.token }}
+          debug: false
+          script: |
+            const { createHash } = require('node:crypto');
+            const target = { owner: 'ROKT', repo: 'rokt-ux-helper-android' };
+            const repoName = `${target.owner}/${target.repo}`;
+            const branch = 'trunk-io/update-trunk';
+            const path = '.trunk/trunk.yaml';
+            const title = 'chore: update trunk configuration';
+            const refPrefix = 'refs/heads/';
+            const base = context.ref.slice(refPrefix.length);
+            const baseSha = context.sha;
+            if (`${context.repo.owner}/${context.repo.repo}`.toLowerCase() !== repoName.toLowerCase() ||
+                !context.ref.startsWith(refPrefix) || !base || base === branch || !/^[0-9a-f]{40}$/.test(baseSha)) {
+              throw new Error('Trunk upgrades require a base branch in this repository');
+            }
+
+            // Keep the upgrade output as bytes. Never use it as script, a path or a ref.
+            const contents = process.env.TRUNK_CONFIG_BASE64 ?? '';
+            const maxBytes = 32768;
+            if (!contents || contents.length > 4 * Math.ceil(maxBytes / 3)) {
+              throw new Error('Missing or oversized Trunk configuration output');
+            }
+            const config = Buffer.from(contents, 'base64');
+            if (!config.length || config.length > maxBytes || config.toString('base64') !== contents ||
+                config.includes(0) || !new TextDecoder('utf-8', { fatal: true }).decode(config).trim()) {
+              throw new Error('Invalid Trunk configuration output');
+            }
+            const blob = createHash('sha1').update(`blob ${config.length}\0`).update(config).digest('hex');
+
+            const tip = async (name, optional = false) => {
+              try {
+                const { data } = await github.rest.git.getRef({ ...target, ref: `heads/${name}` });
+                return data.object.sha;
+              } catch (error) {
+                if (optional && error.status === 404) return null;
+                throw error;
+              }
+            };
+            const fileAt = async (oid) => {
+              const { repository } = await github.graphql(`query($owner: String!, $repo: String!, $oid: GitObjectID!) {
+                repository(owner: $owner, name: $repo) {
+                  object(oid: $oid) { ... on Commit { file(path: ".trunk/trunk.yaml") { oid mode type } } }
+                }
+              }`, { ...target, oid });
+              const file = repository.object?.file;
+              if (file?.type !== 'blob' || file.mode !== 0o100644) {
+                throw new Error('Expected a regular tracked .trunk/trunk.yaml file');
+              }
+              return file.oid;
+            };
+            const checkBase = async () => {
+              if (await tip(base) !== baseSha) throw new Error('Base advanced; rerun from the latest base');
+            };
+
+            await checkBase();
+            const baseBlob = await fileAt(baseSha);
+            if (baseBlob === blob) return;
+
+            let head = await tip(branch, true);
+            const { data: open } = await github.rest.pulls.list({
+              ...target, state: 'open', head: `${target.owner}:${branch}`, per_page: 2
+            });
+            if (open.length > 1 || open.some(pr => pr.base.ref !== base || !head || pr.head.sha !== head ||
+                pr.head.repo?.full_name?.toLowerCase() !== repoName.toLowerCase())) {
+              throw new Error('The automation branch already has a different open pull request');
+            }
+            let headBlob = baseBlob;
+            if (head && head !== baseSha) {
+              const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                ...target, basehead: `${baseSha}...${head}`, per_page: 1
+              });
+              if (!Array.isArray(comparison.files) ||
+                  comparison.files.some(file => file.filename !== path || file.status !== 'modified') ||
+                  (comparison.merge_base_commit.sha !== baseSha &&
+                   await fileAt(comparison.merge_base_commit.sha) !== baseBlob)) {
+                throw new Error('The automation branch is no longer safe to update. Review its differences first.');
+              }
+              headBlob = await fileAt(head);
+            }
+
+            await checkBase();
+            if (!head) {
+              await github.rest.git.createRef({ ...target, ref: `${refPrefix}${branch}`, sha: baseSha });
+              head = baseSha;
+            }
+            if (headBlob !== blob) {
+              try {
+                const result = await github.graphql(`mutation($input: CreateCommitOnBranchInput!) {
+                  createCommitOnBranch(input: $input) { commit { oid } }
+                }`, { input: {
+                  branch: { repositoryNameWithOwner: repoName, branchName: branch },
+                  expectedHeadOid: head,
+                  message: { headline: title },
+                  fileChanges: { additions: [{ path, contents }] }
+                } });
+                head = result.createCommitOnBranch.commit.oid;
+              } catch {
+                // GitHub's error can include the request body. Do not log it.
+                throw new Error('Could not commit the Trunk update. Check the automation branch and rerun from the current base.');
+              }
+            }
+            if (!open.length) {
+              await checkBase();
+              if (await tip(branch) !== head) throw new Error('Automation branch advanced; rerun the upgrade');
+              await github.rest.pulls.create({
+                ...target, head: branch, base, title,
+                body: 'This monthly Trunk upgrade updates `.trunk/trunk.yaml`. Please review the changes before merging.'
+              });
+            }
 
   trunk-check:
     name: Trunk code check
