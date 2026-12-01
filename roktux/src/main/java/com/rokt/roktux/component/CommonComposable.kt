@@ -79,8 +79,11 @@ private const val COMPOSE_CONSTRAINTS_XLARGE_MAX = 262_142
 private fun maxRepresentableDimension(otherAxisMax: Int): Int = when {
     otherAxisMax == Constraints.Infinity || otherAxisMax <= COMPOSE_CONSTRAINTS_SMALL_MAX ->
         COMPOSE_CONSTRAINTS_XLARGE_MAX
+
     otherAxisMax <= COMPOSE_CONSTRAINTS_MEDIUM_MAX -> COMPOSE_CONSTRAINTS_LARGE_MAX
+
     otherAxisMax <= COMPOSE_CONSTRAINTS_LARGE_MAX -> COMPOSE_CONSTRAINTS_MEDIUM_MAX
+
     else -> COMPOSE_CONSTRAINTS_SMALL_MAX
 }
 
@@ -95,10 +98,7 @@ internal fun Modifier.boundedMinIntrinsicWidth(): Modifier = this.then(BoundedMi
 internal fun Modifier.boundedMinIntrinsicHeight(): Modifier = this.then(BoundedMinIntrinsicHeightModifier)
 
 private data object BoundedMinIntrinsicWidthModifier : LayoutModifier {
-    override fun MeasureScope.measure(
-        measurable: Measurable,
-        constraints: Constraints,
-    ): MeasureResult {
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
         val maxWidth = if (constraints.hasBoundedWidth) {
             constraints.maxWidth
         } else {
@@ -115,34 +115,23 @@ private data object BoundedMinIntrinsicWidthModifier : LayoutModifier {
         }
     }
 
-    override fun IntrinsicMeasureScope.minIntrinsicWidth(
-        measurable: IntrinsicMeasurable,
-        height: Int,
-    ): Int = measurable.minIntrinsicWidth(height)
-        .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.minIntrinsicWidth(height)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
 
-    override fun IntrinsicMeasureScope.maxIntrinsicWidth(
-        measurable: IntrinsicMeasurable,
-        height: Int,
-    ): Int = measurable.minIntrinsicWidth(height)
-        .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.minIntrinsicWidth(height)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
 
-    override fun IntrinsicMeasureScope.minIntrinsicHeight(
-        measurable: IntrinsicMeasurable,
-        width: Int,
-    ): Int = measurable.minIntrinsicHeight(width)
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.minIntrinsicHeight(width)
 
-    override fun IntrinsicMeasureScope.maxIntrinsicHeight(
-        measurable: IntrinsicMeasurable,
-        width: Int,
-    ): Int = measurable.maxIntrinsicHeight(width)
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.maxIntrinsicHeight(width)
 }
 
 private data object BoundedMinIntrinsicHeightModifier : LayoutModifier {
-    override fun MeasureScope.measure(
-        measurable: Measurable,
-        constraints: Constraints,
-    ): MeasureResult {
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
         val maxHeight = if (constraints.hasBoundedHeight) {
             constraints.maxHeight
         } else {
@@ -159,27 +148,19 @@ private data object BoundedMinIntrinsicHeightModifier : LayoutModifier {
         }
     }
 
-    override fun IntrinsicMeasureScope.minIntrinsicHeight(
-        measurable: IntrinsicMeasurable,
-        width: Int,
-    ): Int = measurable.minIntrinsicHeight(width)
-        .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.minIntrinsicHeight(width)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
 
-    override fun IntrinsicMeasureScope.maxIntrinsicHeight(
-        measurable: IntrinsicMeasurable,
-        width: Int,
-    ): Int = measurable.minIntrinsicHeight(width)
-        .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.minIntrinsicHeight(width)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
 
-    override fun IntrinsicMeasureScope.minIntrinsicWidth(
-        measurable: IntrinsicMeasurable,
-        height: Int,
-    ): Int = measurable.minIntrinsicWidth(height)
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.minIntrinsicWidth(height)
 
-    override fun IntrinsicMeasureScope.maxIntrinsicWidth(
-        measurable: IntrinsicMeasurable,
-        height: Int,
-    ): Int = measurable.maxIntrinsicWidth(height)
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.maxIntrinsicWidth(height)
 }
 
 // A pager or scrolling row must be measured with a finite width. Under a horizontal scroll the width
