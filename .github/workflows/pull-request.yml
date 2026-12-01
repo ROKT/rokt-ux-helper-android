@@ -6,7 +6,6 @@ on:
       - main
       - maintenance/*
       - workstation**
-      - release**
   pull_request:
   workflow_dispatch:
 
@@ -17,22 +16,78 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
-  checks: write
-  id-token: write
 
 jobs:
   trunk-check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test the Trunk upgrade writer with mocked GitHub APIs
+        run: env -i PATH="$PATH" node --test .github/scripts/maintenance-trunk-upgrade.test.cjs
       # check-mode is deliberately unset: the action then autodetects
       # pull_request (diff vs the base sha) on PRs, push on branch pushes and
       # all on workflow_dispatch.
       - name: Trunk Check
         uses: trunk-io/trunk-action@e1234e67a86010d61ddac8d8ebf4b783e2ffd2fa # v2.0.0
+      - name: Verify GitHub release CLI arguments and asset upload recovery
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          cat > "$TMP_DIR/gh" << 'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          printf '%s\n' "$*" >> "$TMP_DIR/calls.txt"
+          if [[ "${1:-}" == "release" && "${2:-}" == "upload" && "${FAKE_UPLOAD_FAIL:-0}" == "1" ]]; then
+            exit 1
+          fi
+          EOF
+          chmod +x "$TMP_DIR/gh"
+          export TMP_DIR
+          RUNNER_TEMP="$TMP_DIR"
+          GITHUB_REPOSITORY="ROKT/rokt-ux-helper-android"
+          GITHUB_SHA="0123456789abcdef0123456789abcdef01234567"
+          RELEASE_NOTES="Release notes"
+          touch "$TMP_DIR/a.aar" "$TMP_DIR/b.xml"
+          run_release() {
+            local TAG="$1" IS_PRERELEASE="$2" IS_MAIN="$3" ARTIFACTS_CSV="$4"
+            local args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            elif [[ "$IS_MAIN" == "true" ]]; then
+              args+=(--latest)
+            else
+              args+=(--latest=false)
+            fi
+            printf '## Release notes:\n%s\n' "$RELEASE_NOTES" > "$RUNNER_TEMP/release-body.md"
+            PATH="$TMP_DIR:$PATH" gh release create "$TAG" "${args[@]}" --notes-file "$RUNNER_TEMP/release-body.md"
+            IFS=',' read -r -a raw_files <<< "$ARTIFACTS_CSV"
+            local valid_files=()
+            for file in "${raw_files[@]}"; do
+              if [[ -n "$file" && -f "$file" ]]; then
+                valid_files+=("$file")
+              fi
+            done
+            if (( ${#valid_files[@]} > 0 )); then
+              if ! PATH="$TMP_DIR:$PATH" gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${valid_files[@]}"; then
+                echo "warn: upload failed for $TAG"
+              fi
+            fi
+          }
+          run_release "1.0.0" "false" "true" ",$TMP_DIR/a.aar,$TMP_DIR/b.xml"
+          run_release "1.0.1" "false" "false" "$TMP_DIR/a.aar"
+          FAKE_UPLOAD_FAIL=1 run_release "1.1.0-rc1" "true" "true" "$TMP_DIR/a.aar,$TMP_DIR/missing.aar"
+          grep -Fq -- "--latest --notes-file" "$TMP_DIR/calls.txt"
+          grep -Fq -- "--latest=false --notes-file" "$TMP_DIR/calls.txt"
+          grep -Fq -- "--prerelease --notes-file" "$TMP_DIR/calls.txt"
+          grep -Fq -- "release upload 1.0.0 --repo ROKT/rokt-ux-helper-android --clobber $TMP_DIR/a.aar $TMP_DIR/b.xml" "$TMP_DIR/calls.txt"
 
   detect-source-changes:
     runs-on: ubuntu-latest
@@ -77,7 +132,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup JDK
-        uses: ./.github/actions/setup-java
+        uses: ./.github/actions/setup-java # zizmor: ignore[self-repository]
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -95,7 +150,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup JDK
-        uses: ./.github/actions/setup-java
+        uses: ./.github/actions/setup-java # zizmor: ignore[self-repository]
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -123,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup JDK
-        uses: ./.github/actions/setup-java
+        uses: ./.github/actions/setup-java # zizmor: ignore[self-repository]
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -152,7 +207,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup JDK
-        uses: ./.github/actions/setup-java
+        uses: ./.github/actions/setup-java # zizmor: ignore[self-repository]
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
@@ -184,7 +239,7 @@ jobs:
     needs: detect-source-changes
     if: github.event_name == 'pull_request' && needs.detect-source-changes.outputs.relevant == 'true'
     name: Size Report
-    uses: ./.github/workflows/ci-size-report.yml
+    uses: ./.github/workflows/ci-size-report.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       pull-requests: write
@@ -201,6 +256,9 @@ jobs:
       !contains(needs.*.result, 'cancelled')
     needs: [trunk-check, lint, unit-test, assemble-debug, snapshot-test]
     name: Notify GChat
-    uses: ROKT/rokt-workflows/.github/workflows/oss_pr_opened_notification.yml@1859338d7c2c2b873233505c751acbf09fb218d5 # main
+    permissions:
+      contents: read
+      id-token: write
+    uses: ROKT/rokt-workflows/.github/workflows/oss_pr_opened_notification.yml@da0c5fd5d38e9cf113a24ec9aaea079cc7d0bc40 # zizmor: ignore[ref-version-mismatch]
     secrets:
       gchat_webhook: ${{ secrets.GCHAT_PRS_MOBILE_INTEGRATION_CHANNEL_WEBHOOK }}

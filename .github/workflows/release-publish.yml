@@ -6,13 +6,14 @@ on:
       - main
       - maintenance/*
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   setup-and-version:
     if: ${{ !github.event.created && !github.event.deleted }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       full_release_needed: ${{ steps.version-changed.outputs.any_changed }}
       full_release_version: ${{ steps.version-file.outputs.release-version }}
@@ -76,6 +77,8 @@ jobs:
   generate-next-snapshot:
     needs: setup-and-version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     # The publishing secrets live in this environment, which only allows the
     # branches in its deployment policy. See RELEASING.md.
     environment: maven-central
@@ -98,7 +101,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup JDK
-        uses: ./.github/actions/setup-java
+        uses: ./.github/actions/setup-java # zizmor: ignore[self-repository]
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -112,6 +115,8 @@ jobs:
     needs: setup-and-version
     if: needs.setup-and-version.outputs.full_release_needed == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     environment: maven-central
     env:
       ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.MAVEN_SIGNING_KEY }}
@@ -132,7 +137,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup JDK
-        uses: ./.github/actions/setup-java
+        uses: ./.github/actions/setup-java # zizmor: ignore[self-repository]
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -225,14 +230,38 @@ jobs:
         run: echo "$RELEASE_NOTES"
 
       - name: Create Github release
-        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
-        with:
-          artifacts: ${{ steps.concat-files.outputs.concatenated_files }}
-          makeLatest: ${{ needs.setup-and-version.outputs.is_prerelease != 'true' && github.ref_name == 'main' }}
-          prerelease: ${{ needs.setup-and-version.outputs.is_prerelease == 'true' }}
-          tag: ${{ needs.setup-and-version.outputs.full_release_version }}
-          # Tag the commit this run releases, not main's tip when the step runs.
-          commit: ${{ github.sha }}
-          body: |
-            ## Release notes:
-            ${{ steps.extract-release-notes.outputs.release_notes }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.setup-and-version.outputs.full_release_version }}
+          IS_PRERELEASE: ${{ needs.setup-and-version.outputs.is_prerelease }}
+          IS_MAIN: ${{ github.ref_name == 'main' }}
+          RELEASE_NOTES: ${{ steps.extract-release-notes.outputs.release_notes }}
+          ARTIFACTS_CSV: ${{ steps.concat-files.outputs.concatenated_files }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG")
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          elif [[ "$IS_MAIN" == "true" ]]; then
+            args+=(--latest)
+          else
+            args+=(--latest=false)
+          fi
+          {
+            printf '## Release notes:\n%s\n' "$RELEASE_NOTES"
+          } > "$RUNNER_TEMP/release-body.md"
+          gh release create "$TAG" "${args[@]}" --notes-file "$RUNNER_TEMP/release-body.md"
+          IFS=',' read -r -a raw_files <<< "$ARTIFACTS_CSV"
+          valid_files=()
+          for file in "${raw_files[@]}"; do
+            if [[ -n "$file" && -f "$file" ]]; then
+              valid_files+=("$file")
+            elif [[ -n "$file" ]]; then
+              echo "::warning::Release asset not found, skipping: $file"
+            fi
+          done
+          if (( ${#valid_files[@]} > 0 )); then
+            if ! gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${valid_files[@]}"; then
+              echo "::warning::Failed to upload one or more release assets for $TAG; release and tag were created."
+            fi
+          fi

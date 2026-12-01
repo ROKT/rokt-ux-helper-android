@@ -27,15 +27,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: write
-  pull-requests: write
-  checks: write
-  id-token: write
+permissions: {}
 
 jobs:
   publish-draft-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     # The GitHub App key that opens the release-prep PR lives in this
     # environment, which only allows the branches in its deployment policy.
     environment: sdk-release-app
@@ -67,7 +65,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Setup JDK
-        uses: ./.github/actions/setup-java
+        uses: ./.github/actions/setup-java # zizmor: ignore[self-repository]
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -131,7 +129,7 @@ jobs:
 
       - name: Generate changelog from git history
         id: changelog
-        uses: ROKT/rokt-workflows/actions/generate-changelog@1859338d7c2c2b873233505c751acbf09fb218d5 # main
+        uses: ROKT/rokt-workflows/actions/generate-changelog@da0c5fd5d38e9cf113a24ec9aaea079cc7d0bc40 # zizmor: ignore[ref-version-mismatch]
         with:
           version: ${{ steps.compose-version.outputs.new-version }}
       - name: Publish to Maven local
@@ -153,6 +151,8 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: |
             rokt-ux-helper-android
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@15733dbdfeedb4f7fdb73d13c6f5ac83b710fab8 # v8.1.2
