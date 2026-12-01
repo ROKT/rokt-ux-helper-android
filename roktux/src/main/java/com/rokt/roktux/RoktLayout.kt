@@ -238,8 +238,13 @@ internal fun RoktLayout(
     }
 }
 
-private fun SelectResponse.stableExperienceKey(): String = plugins?.firstOrNull()?.plugin?.config?.instanceGuid
-    ?: "$sessionId:${pageContext?.pageInstanceGuid ?: pageInstanceGuid}"
+/**
+ * Builds a key for local layout state only. Blank page-context GUIDs fall back to the
+ * top-level page GUID here; event payloads still use the page-context GUID when present.
+ */
+internal fun SelectResponse.stableExperienceKey(): String =
+    plugins?.firstOrNull()?.plugin?.config?.instanceGuid?.takeIf { it.isNotBlank() }
+        ?: "$sessionId:${pageContext?.pageInstanceGuid?.takeIf { it.isNotBlank() } ?: pageInstanceGuid}"
 
 @SuppressLint("ComposeViewModelInjection")
 @Composable
