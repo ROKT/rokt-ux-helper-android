@@ -1,9 +1,7 @@
 package com.rokt.roktux.component
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -60,7 +58,7 @@ internal class ColumnComponent(
                     if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
                         canUseIntrinsicSize
                     ) {
-                        Modifier.width(IntrinsicSize.Min)
+                        Modifier.boundedMinIntrinsicWidth()
                     } else {
                         Modifier
                     },

@@ -7,6 +7,12 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
+import androidx.compose.ui.layout.LayoutModifier
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -63,6 +69,99 @@ private fun List<LayoutSchemaUiModel?>.anyHostsSubcomposition(offerLayoutsHostSu
 
 // Whether any offer layout of the experience hosts subcomposition. Without a provider every distribution counts.
 internal val LocalOfferLayoutsHostSubcomposition = compositionLocalOf { true }
+
+private const val MAX_INTRINSIC_DIMENSION_DP = 5_000
+private const val COMPOSE_CONSTRAINTS_SMALL_MAX = 8_190
+private const val COMPOSE_CONSTRAINTS_MEDIUM_MAX = 32_766
+private const val COMPOSE_CONSTRAINTS_LARGE_MAX = 65_534
+private const val COMPOSE_CONSTRAINTS_XLARGE_MAX = 262_142
+
+private fun maxRepresentableDimension(otherAxisMax: Int): Int = when {
+    otherAxisMax == Constraints.Infinity || otherAxisMax <= COMPOSE_CONSTRAINTS_SMALL_MAX ->
+        COMPOSE_CONSTRAINTS_XLARGE_MAX
+
+    otherAxisMax <= COMPOSE_CONSTRAINTS_MEDIUM_MAX -> COMPOSE_CONSTRAINTS_LARGE_MAX
+
+    otherAxisMax <= COMPOSE_CONSTRAINTS_LARGE_MAX -> COMPOSE_CONSTRAINTS_MEDIUM_MAX
+
+    else -> COMPOSE_CONSTRAINTS_SMALL_MAX
+}
+
+// Stretch containers size to their content's minimum intrinsic width without feeding an unbounded
+// intrinsic measurement into Compose Constraints. When the parent bounds width, clamp to that bound;
+// otherwise cap at MAX_INTRINSIC_DIMENSION_DP within Compose's representable Constraints range.
+internal fun Modifier.boundedMinIntrinsicWidth(): Modifier = this.then(BoundedMinIntrinsicWidthModifier)
+
+// Stretch rows size to their content's minimum intrinsic height without feeding an unbounded
+// intrinsic measurement into Compose Constraints. When the parent bounds height, clamp to that bound;
+// otherwise cap at MAX_INTRINSIC_DIMENSION_DP within Compose's representable Constraints range.
+internal fun Modifier.boundedMinIntrinsicHeight(): Modifier = this.then(BoundedMinIntrinsicHeightModifier)
+
+private data object BoundedMinIntrinsicWidthModifier : LayoutModifier {
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val maxWidth = if (constraints.hasBoundedWidth) {
+            constraints.maxWidth
+        } else {
+            minOf(
+                MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx(),
+                maxRepresentableDimension(constraints.maxHeight),
+            ).coerceAtLeast(constraints.minWidth)
+        }
+        val width = measurable.minIntrinsicWidth(constraints.maxHeight)
+            .coerceIn(constraints.minWidth, maxWidth)
+        val placeable = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+        return layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.minIntrinsicWidth(height)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.minIntrinsicWidth(height)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.minIntrinsicHeight(width)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.maxIntrinsicHeight(width)
+}
+
+private data object BoundedMinIntrinsicHeightModifier : LayoutModifier {
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val maxHeight = if (constraints.hasBoundedHeight) {
+            constraints.maxHeight
+        } else {
+            minOf(
+                MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx(),
+                maxRepresentableDimension(constraints.maxWidth),
+            ).coerceAtLeast(constraints.minHeight)
+        }
+        val height = measurable.minIntrinsicHeight(constraints.maxWidth)
+            .coerceIn(constraints.minHeight, maxHeight)
+        val placeable = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+        return layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.minIntrinsicHeight(width)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.minIntrinsicHeight(width)
+            .coerceIn(0, MAX_INTRINSIC_DIMENSION_DP.dp.roundToPx())
+
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.minIntrinsicWidth(height)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.maxIntrinsicWidth(height)
+}
 
 // A pager or scrolling row must be measured with a finite width. Under a horizontal scroll the width
 // is unbounded, so cap it at the window width; a width the layout already bounds is left unchanged.

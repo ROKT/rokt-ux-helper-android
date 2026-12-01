@@ -1,10 +1,8 @@
 package com.rokt.roktux.component
 
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -57,7 +55,7 @@ internal class RowComponent(private val factory: LayoutUiModelFactory, private v
                     if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
                         canUseIntrinsicSize
                     ) {
-                        Modifier.height(IntrinsicSize.Min)
+                        Modifier.boundedMinIntrinsicHeight()
                     } else {
                         Modifier
                     },

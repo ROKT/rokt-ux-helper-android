@@ -1,8 +1,6 @@
 package com.rokt.roktux.component
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,7 +55,7 @@ internal class CatalogStackedCollectionComponent(
                     if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
                         canUseIntrinsicSize
                     ) {
-                        Modifier.width(IntrinsicSize.Min)
+                        Modifier.boundedMinIntrinsicWidth()
                     } else {
                         Modifier
                     },
