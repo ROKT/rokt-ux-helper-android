@@ -2,6 +2,7 @@ package com.rokt.roktux
 
 import android.annotation.SuppressLint
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResultLauncher
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -338,7 +339,7 @@ private fun RoktLayout(
                 }
 
                 is LayoutContract.LayoutEffect.OpenUrlInternal -> {
-                    customTabLauncher.launch(effect)
+                    launchCustomTabEffect(customTabLauncher, effect)
                 }
             }
         }.collect()
@@ -419,5 +420,16 @@ private fun RoktLayout(
     }
     LaunchedEffect(key1 = viewModel) {
         viewModel.setEvent(LayoutContract.LayoutEvent.LayoutInitialised)
+    }
+}
+
+internal fun launchCustomTabEffect(
+    launcher: ActivityResultLauncher<LayoutContract.LayoutEffect.OpenUrlInternal>,
+    effect: LayoutContract.LayoutEffect.OpenUrlInternal,
+) {
+    try {
+        launcher.launch(effect)
+    } catch (e: Exception) {
+        effect.onError(effect.id, e)
     }
 }
