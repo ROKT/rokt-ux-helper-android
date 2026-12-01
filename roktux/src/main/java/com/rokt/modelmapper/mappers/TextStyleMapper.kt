@@ -9,6 +9,9 @@ import com.rokt.modelmapper.uimodel.StateBlock
 import com.rokt.modelmapper.uimodel.TextStylingUiProperties
 import com.rokt.modelmapper.uimodel.TextUiTransform
 import com.rokt.modelmapper.uimodel.ThemeColorUiModel
+import com.rokt.modelmapper.utils.boundTextFontSize
+import com.rokt.modelmapper.utils.boundTextLetterSpacing
+import com.rokt.modelmapper.utils.boundTextLineHeight
 import com.rokt.network.model.BasicStateStylingBlock
 import com.rokt.network.model.FontBaselineAlignment
 import com.rokt.network.model.FontJustification
@@ -64,13 +67,13 @@ internal fun transformTextStylingProperties(textStylingProperties: TextStylingPr
     textStylingProperties?.run {
         TextStylingUiProperties(
             fontFamily = fontFamily,
-            fontSize = fontSize,
+            fontSize = boundTextFontSize(fontSize),
             fontWeight = fontWeight?.let(::transformFontWeight),
             fontStyle = fontStyle?.let(::transformFontStyle),
             textColor = textColor?.let { ThemeColorUiModel(it.light, it.dark) },
-            lineHeight = lineHeight,
+            lineHeight = boundTextLineHeight(lineHeight),
             lineLimit = lineLimit,
-            letterSpacing = letterSpacing,
+            letterSpacing = boundTextLetterSpacing(letterSpacing),
             horizontalTextAlign = horizontalTextAlign?.let(::transformHorizontalTextAlign),
             baselineTextAlign = baselineTextAlign?.let(::transformBaselineTextAlign),
             textDecoration = textDecoration?.let(::transformTextDecoration),
