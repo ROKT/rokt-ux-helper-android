@@ -48,6 +48,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Collections
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -89,6 +90,12 @@ internal class LayoutViewModel(
 
     private val _eventsQueue = MutableSharedFlow<RoktPlatformEvent>(replay = 5)
     private val _sentEvents = mutableSetOf<RoktPlatformEvent>()
+
+    // A UI failure raised on every frame, such as an unknown font on animated text, sends one diagnostic,
+    // not a new event per frame that is then kept in the sent set for the life of the layout.
+    // ConcurrentHashMap.newKeySet() needs API 24 and minSdk is 23, so the set is built from the map directly.
+    private val reportedUiDiagnostics: MutableSet<String> =
+        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private var pendingDevicePayCatalogItem: PendingDevicePayCatalogItem? = null
 
     init {
@@ -420,13 +427,17 @@ internal class LayoutViewModel(
                 if (!(::experienceModel.isInitialized && experienceModel.options.useDiagnosticEvents)) {
                     return
                 }
+                val diagnostic = event.throwable.toString()
+                if (!reportedUiDiagnostics.add(diagnostic)) {
+                    return
+                }
                 handlePlatformEvent(
                     RoktPlatformEvent(
                         eventType = EventType.SignalSdkDiagnostic,
                         sessionId = experienceModel.sessionId,
                         parentGuid = pluginModel.instanceGuid,
                         eventData = mapOf(
-                            KEY_STACKTRACE to event.throwable.toString(),
+                            KEY_STACKTRACE to diagnostic,
                         ),
                     ),
                 )
