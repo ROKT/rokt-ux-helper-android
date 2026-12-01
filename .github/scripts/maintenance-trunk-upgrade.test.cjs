@@ -5,13 +5,20 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 
-const workflowPath = join(__dirname, "../workflows/maintenance-trunk-upgrade.yml");
+const workflowPath = join(
+    __dirname,
+    "../workflows/maintenance-trunk-upgrade.yml",
+);
 const workflow = readFileSync(workflowPath, "utf8");
 // Extract the literal block from the GitHub Script step, not a copy of its logic.
 const writerSteps = workflow
     .split(/^ {6}- /m)
     .filter((step) => /^ {8}uses: actions\/github-script@/m.test(step));
-assert.equal(writerSteps.length, 1, "Expected one maintenance GitHub Script step");
+assert.equal(
+    writerSteps.length,
+    1,
+    "Expected one maintenance GitHub Script step",
+);
 const script = writerSteps[0].match(
     /^ {10}script: \|\r?\n((?:^(?: {12}.*|)\r?\n)+)/m,
 )?.[1];
@@ -82,7 +89,9 @@ function fixture({
             },
             repos: {
                 async compareCommitsWithBasehead() {
-                    return { data: { files, merge_base_commit: { sha: baseSha } } };
+                    return {
+                        data: { files, merge_base_commit: { sha: baseSha } },
+                    };
                 },
             },
         },
@@ -97,7 +106,10 @@ function fixture({
                 return { createCommitOnBranch: { commit: { oid: newHead } } };
             }
             assert.ok(query.includes("object(oid:"));
-            assert.ok(oid === baseSha || oid === oldHead, "Unexpected commit read");
+            assert.ok(
+                oid === baseSha || oid === oldHead,
+                "Unexpected commit read",
+            );
             const file = {
                 type: "blob",
                 mode: 0o100644,
@@ -109,13 +121,21 @@ function fixture({
     const execute = () => {
         const writer = runInNewContext(
             `(async (github, context, require) => {\n${script}\n})`,
-            { Buffer, TextDecoder, process: { env: { TRUNK_CONFIG_BASE64: input } } },
+            {
+                Buffer,
+                TextDecoder,
+                process: { env: { TRUNK_CONFIG_BASE64: input } },
+            },
             { filename: workflowPath },
         );
-        return writer(github, { repo, ref: "refs/heads/main", sha: baseSha }, (name) => {
-            assert.equal(name, "node:crypto");
-            return { createHash };
-        });
+        return writer(
+            github,
+            { repo, ref: "refs/heads/main", sha: baseSha },
+            (name) => {
+                assert.equal(name, "node:crypto");
+                return { createHash };
+            },
+        );
     };
     return { execute, reads, writes };
 }
@@ -186,12 +206,18 @@ test("rejects unexpected changes on the automation branch without writing", asyn
         head: oldHead,
         files: [{ filename: "README.md", status: "modified" }],
     });
-    await assert.rejects(execute, /automation branch is no longer safe to update/);
+    await assert.rejects(
+        execute,
+        /automation branch is no longer safe to update/,
+    );
     assert.deepEqual(writes, []);
 });
 
 test("does not retry, expose the API error, or open a PR on an expected-head conflict", async () => {
-    const { execute, writes } = fixture({ head: oldHead, moveBeforeCommit: true });
+    const { execute, writes } = fixture({
+        head: oldHead,
+        moveBeforeCommit: true,
+    });
     await assert.rejects(execute, {
         message:
             "Could not commit the Trunk update. Check the automation branch and rerun from the current base.",
@@ -209,7 +235,10 @@ test("does not open a PR if the base advances after the commit", async () => {
 });
 
 test("does not open a PR if the branch advances after the commit", async () => {
-    const { execute, writes } = fixture({ head: oldHead, moveAfterCommit: true });
+    const { execute, writes } = fixture({
+        head: oldHead,
+        moveAfterCommit: true,
+    });
     await assert.rejects(execute, /Automation branch advanced/);
     assert.deepEqual(calls(writes), [expectedCommit(oldHead)]);
 });
