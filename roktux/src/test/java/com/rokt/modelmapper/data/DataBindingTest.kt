@@ -3,8 +3,10 @@ package com.rokt.modelmapper.data
 import com.rokt.modelmapper.hmap.HMap
 import com.rokt.modelmapper.hmap.TypedKey
 import com.rokt.modelmapper.hmap.get
+import com.rokt.modelmapper.hmap.set
 import com.rokt.modelmapper.testutils.MockkUnitTest
 import com.rokt.modelmapper.uimodel.Address
+import com.rokt.modelmapper.uimodel.CatalogImageWrapperModel
 import com.rokt.modelmapper.uimodel.CatalogItemModel
 import com.rokt.modelmapper.uimodel.CreativeLink
 import com.rokt.modelmapper.uimodel.Module
@@ -546,6 +548,84 @@ class DataBindingImplTest : MockkUnitTest() {
         // Assert - the unterminated token stays as text and does not swallow the token after it,
         // which resolves to its fallback.
         assertEquals(BindData.Value("%^DATA.a|ok"), result)
+    }
+
+    @Test
+    fun `when getCatalogItemImages is called, it orders keys by trailing number then lexicographically`() {
+        // Arrange
+        val image1 = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "url1") })
+        val image2 = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "url2") })
+        val image02 = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "url02") })
+        val image10 = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "url10") })
+        val imageAlpha = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "urlAlpha") })
+        val imageBeta = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "urlBeta") })
+        val imageNewline = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "urlNewline") })
+        val imageNonAscii = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "urlNonAscii") })
+        val imageOverflow = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "urlOverflow") })
+        val item = mockk<CatalogItemModel>(relaxed = true) {
+            every { imageWrapper } returns CatalogImageWrapperModel(
+                HMap().apply {
+                    set(TypedKey<OfferImageModel>("img_10"), image10)
+                    set(TypedKey<OfferImageModel>("beta"), imageBeta)
+                    set(TypedKey<OfferImageModel>("img_2"), image2)
+                    set(TypedKey<OfferImageModel>("c_2147483648"), imageOverflow)
+                    set(TypedKey<OfferImageModel>("b_\u0663"), imageNonAscii)
+                    set(TypedKey<OfferImageModel>("alpha"), imageAlpha)
+                    set(TypedKey<OfferImageModel>("img_02"), image02)
+                    set(TypedKey<OfferImageModel>("a_0\n"), imageNewline)
+                    set(TypedKey<OfferImageModel>("img_1"), image1)
+                },
+            )
+        }
+        val testOffer = mockk<OfferModel>(relaxed = true) {
+            every { catalogItems } returns listOf(item).toImmutableList()
+        }
+
+        // Act
+        val result = getCatalogItemImages(testOffer, 0, Module.StandardMarketing)
+
+        // Equal ranks sort by key. Suffixes ending in a newline or a non-ASCII digit,
+        // and numbers too large for Int, sort lexically after the numbered keys.
+        assertEquals(
+            mapOf(
+                0 to image1,
+                1 to image02,
+                2 to image2,
+                3 to image10,
+                4 to imageNewline,
+                5 to imageAlpha,
+                6 to imageNonAscii,
+                7 to imageBeta,
+                8 to imageOverflow,
+            ),
+            result,
+        )
+    }
+
+    @Test(timeout = 2000)
+    fun `when getCatalogItemImages is called with long digit-prefixed non-numeric keys, it completes linearly`() {
+        // Arrange - an unanchored (\d+)$ regex would backtrack quadratically over long runs of
+        // digits followed by a non-digit character.
+        val pathologicalKey = "0".repeat(50_000) + "a"
+        val image = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "url") })
+        val otherImage = OfferImageModel(HMap().apply { set(TypedKey<String>("light"), "url1") })
+        val item = mockk<CatalogItemModel>(relaxed = true) {
+            every { imageWrapper } returns CatalogImageWrapperModel(
+                HMap().apply {
+                    set(TypedKey<OfferImageModel>(pathologicalKey), image)
+                    set(TypedKey<OfferImageModel>("img_1"), otherImage)
+                },
+            )
+        }
+        val testOffer = mockk<OfferModel>(relaxed = true) {
+            every { catalogItems } returns listOf(item).toImmutableList()
+        }
+
+        // Act
+        val result = getCatalogItemImages(testOffer, 0, Module.StandardMarketing)
+
+        // Assert
+        assertEquals(mapOf(0 to otherImage, 1 to image), result)
     }
 
     @Test
