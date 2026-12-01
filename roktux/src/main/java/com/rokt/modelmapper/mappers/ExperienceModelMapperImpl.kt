@@ -314,6 +314,7 @@ class ExperienceModelMapperImpl(
                     layoutSchemaModel = it,
                     offerModel = offerModel,
                     module = Module.fromString(moduleName.orEmpty()),
+                    allowDistribution = false,
                 )
             },
         )
@@ -321,7 +322,7 @@ class ExperienceModelMapperImpl(
 
     private fun transformOuterLayoutSchemaModel(layoutSchemaModel: LayoutSchemaModel): LayoutSchemaUiModel? {
         nextCatalogDropdownAttributeIndex = 0
-        return transformLayoutSchemaModel(layoutSchemaModel)
+        return transformLayoutSchemaModel(layoutSchemaModel, allowDistribution = true)
     }
 
     private fun transformLayoutSchemaModel(
@@ -330,6 +331,7 @@ class ExperienceModelMapperImpl(
         responseContextKey: String? = null,
         itemIndex: Int = 0,
         module: Module = Module.StandardMarketing,
+        allowDistribution: Boolean = false,
     ): LayoutSchemaUiModel? = when (layoutSchemaModel) {
         is LayoutSchemaModel.BasicText -> transformBasicText(layoutSchemaModel) { value ->
             bindValue(value, responseContextKey, offerModel, itemIndex)
@@ -342,26 +344,36 @@ class ExperienceModelMapperImpl(
         is LayoutSchemaModel.Column -> transformColumn(
             layoutSchemaModel,
             false,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.ScrollableColumn -> transformColumn(
             layoutSchemaModel.toColumn(),
             true,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.Row -> transformRow(
             layoutSchemaModel,
             false,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.ScrollableRow -> transformRow(
             layoutSchemaModel.toRow(),
             true,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.ZStack -> transformZStack(
             layoutSchemaModel,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.ProgressIndicator -> transformProgressIndicator(layoutSchemaModel) { indicatorText ->
             bindValue(indicatorText, responseContextKey, offerModel, itemIndex)
@@ -370,36 +382,55 @@ class ExperienceModelMapperImpl(
         is LayoutSchemaModel.CreativeResponse -> transformCreativeResponse(
             layoutSchemaModel,
             offerModel,
-        ) { child, key -> transformLayoutSchemaModel(child, offerModel, key, itemIndex, module) }
+        ) { child, key ->
+            transformLayoutSchemaModel(child, offerModel, key, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.CloseButton -> transformCloseButton(
             layoutSchemaModel,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.StaticLink -> transformStaticLink(
             layoutSchemaModel,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.ToggleButtonStateTrigger -> transformToggleButtonStateTrigger(
             layoutSchemaModel,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
         is LayoutSchemaModel.ProgressControl -> transformProgressControl(
             layoutSchemaModel,
-        ) { child -> transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module) }
+        ) { child ->
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+        }
 
-        is LayoutSchemaModel.OneByOneDistribution -> transformOneByOneDistribution(layoutSchemaModel)
+        is LayoutSchemaModel.OneByOneDistribution -> {
+            require(allowDistribution) { "OneByOneDistribution is only allowed in outer layout" }
+            transformOneByOneDistribution(layoutSchemaModel)
+        }
 
-        is LayoutSchemaModel.GroupedDistribution -> transformGroupedDistribution(layoutSchemaModel)
+        is LayoutSchemaModel.GroupedDistribution -> {
+            require(allowDistribution) { "GroupedDistribution is only allowed in outer layout" }
+            transformGroupedDistribution(layoutSchemaModel)
+        }
 
-        is LayoutSchemaModel.CarouselDistribution -> transformCarouselDistribution(layoutSchemaModel)
+        is LayoutSchemaModel.CarouselDistribution -> {
+            require(allowDistribution) { "CarouselDistribution is only allowed in outer layout" }
+            transformCarouselDistribution(layoutSchemaModel)
+        }
 
         is LayoutSchemaModel.Overlay -> transformOverlay(layoutSchemaModel) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module)
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
         }
 
         is LayoutSchemaModel.BottomSheet -> transformBottomSheet(layoutSchemaModel) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module)
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
         }
 
         is LayoutSchemaModel.StaticImage -> transformStaticImage(layoutSchemaModel)
@@ -409,7 +440,7 @@ class ExperienceModelMapperImpl(
         is LayoutSchemaModel.When -> transformWhen(
             layoutSchemaModel,
             transformLayoutSchemaChildren = { child ->
-                transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module)
+                transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
             },
             bindPlaceholderValue = { value ->
                 bindValue(value, responseContextKey, offerModel, itemIndex)
@@ -429,13 +460,21 @@ class ExperienceModelMapperImpl(
             layoutSchemaModel,
             offerModel,
         ) { index, catalogItemModule, child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, index, catalogItemModule)
+            transformLayoutSchemaModel(
+                child,
+                offerModel,
+                responseContextKey,
+                index,
+                catalogItemModule,
+                allowDistribution,
+            )
         }
 
         is LayoutSchemaModel.CatalogCombinedCollection -> transformCatalogCombinedCollectionWithScopedDropdowns(
             layoutSchemaModel,
             offerModel,
             responseContextKey,
+            allowDistribution,
         )
 
         is LayoutSchemaModel.CatalogResponseButton -> transformCatalogResponseButton(
@@ -443,7 +482,7 @@ class ExperienceModelMapperImpl(
             offerModel,
             itemIndex,
         ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module)
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
         }
 
         is LayoutSchemaModel.AccessibilityGrouped -> TODO("AccessibilityGrouped mapping is not implemented")
@@ -453,7 +492,7 @@ class ExperienceModelMapperImpl(
             offerModel,
             itemIndex,
         ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module)
+            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
         }
 
         is LayoutSchemaModel.CatalogDropdown -> transformCatalogDropdown(
@@ -485,6 +524,7 @@ class ExperienceModelMapperImpl(
         layoutSchemaModel: LayoutSchemaModel.CatalogCombinedCollection,
         offerModel: OfferModel?,
         responseContextKey: String?,
+        allowDistribution: Boolean,
     ): LayoutSchemaUiModel.CatalogCombinedCollectionUiModel {
         val dropdownIndexBeforeCollection = nextCatalogDropdownAttributeIndex
         var dropdownIndexAfterTemplate: Int? = null
@@ -494,7 +534,14 @@ class ExperienceModelMapperImpl(
             offerModel,
         ) { index, catalogItemModule, child ->
             nextCatalogDropdownAttributeIndex = dropdownIndexBeforeCollection
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, index, catalogItemModule)
+            transformLayoutSchemaModel(
+                child,
+                offerModel,
+                responseContextKey,
+                index,
+                catalogItemModule,
+                allowDistribution,
+            )
                 .also {
                     if (dropdownIndexAfterTemplate == null) {
                         dropdownIndexAfterTemplate = nextCatalogDropdownAttributeIndex

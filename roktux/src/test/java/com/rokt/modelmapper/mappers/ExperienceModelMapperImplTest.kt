@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.rokt.core.testutils.TestJsonLoader
 import com.rokt.modelmapper.data.DataBindingImpl
 import com.rokt.modelmapper.model.txn.SelectResponse
+import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.roktux.utils.getBreakpointIndex
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
@@ -72,5 +73,45 @@ class ExperienceModelMapperImplTest {
         assertEquals(0, breakpoints["default"])
         val resolvedIndex = getBreakpointIndex(width = 200, breakpoints = breakpoints)
         assertTrue("resolved breakpoint index must never be negative, was $resolvedIndex", resolvedIndex >= 0)
+    }
+
+    @Test
+    fun `transformResponse rejects distribution nodes inside offer layoutVariantSchema`() {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val distributionSchemas = listOf(
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}""",
+            """{"type":"GroupedDistribution","node":{"viewableItems":[1],""" +
+                """"transition":{"type":"FadeInOut","settings":{"duration":0}}}}""",
+            """{"type":"CarouselDistribution","node":{"viewableItems":[1],"peekThroughSize":[]}}""",
+            """{"type":"Column","node":{"styles":{"elements":{"own":[{"default":{}}]}},""" +
+                """"children":[{"type":"OneByOneDistribution","node":""" +
+                """{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}]}}""",
+        )
+
+        distributionSchemas.forEach { schemaJson ->
+            val invalidSchema = json.decodeFromString<LayoutSchemaModel>(schemaJson)
+            val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+                val plugin = selectPlugin.plugin ?: return@map selectPlugin
+                val config = plugin.config ?: return@map selectPlugin
+                val updatedSlots = config.slots.mapIndexed { index, slot ->
+                    if (index == 0) {
+                        slot.copy(layoutVariant = slot.layoutVariant?.copy(layoutVariantSchema = invalidSchema))
+                    } else {
+                        slot
+                    }
+                }
+                selectPlugin.copy(plugin = plugin.copy(config = config.copy(slots = updatedSlots)))
+            }
+            val invalidResponse = baseResponse.copy(plugins = updatedPlugins)
+
+            val result = ExperienceModelMapperImpl(null, invalidResponse, DataBindingImpl()).transformResponse()
+
+            assertTrue("Expected failure for schema: $schemaJson", result.isFailure)
+            assertTrue(
+                "Expected IllegalArgumentException for schema: $schemaJson",
+                result.exceptionOrNull() is IllegalArgumentException,
+            )
+        }
     }
 }
