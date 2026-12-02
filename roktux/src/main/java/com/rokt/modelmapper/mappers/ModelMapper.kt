@@ -166,7 +166,7 @@ internal fun transformDataImage(
         // A creative image without a dark variant is hidden in dark mode rather than showing the light variant.
         darkUrl = boundModel?.properties?.get<String>(TypedKey<String>(KEY_DARK)).orEmpty(),
         title = boundModel?.properties?.get<String>(TypedKey<String>(KEY_TITLE)),
-        alt = boundModel?.properties?.get<String>(TypedKey<String>(KEY_ALT)),
+        alt = boundModel?.properties?.get<String>(TypedKey<String>(KEY_ALT)).toDescriptiveCreativeImageAlt(),
         scaleType = contentScale,
     )
 }

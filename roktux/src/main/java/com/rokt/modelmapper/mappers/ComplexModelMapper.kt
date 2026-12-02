@@ -651,7 +651,7 @@ internal fun transformDataImageCarousel(
                 ownModifiers = null, // it uses the modifiers from the DataImageCarousel
                 containerProperties = null,
                 conditionalTransitionModifiers = null,
-                alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
+                alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)).toDescriptiveCreativeImageAlt(),
                 darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK)),
                 lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty(),
                 title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
@@ -828,7 +828,7 @@ internal fun transformCatalogImageGallery(
                 ownModifiers = mainImageModifiers,
                 containerProperties = null,
                 conditionalTransitionModifiers = null,
-                alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
+                alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)).toDescriptiveCreativeImageAlt(),
                 // A catalog image without a dark variant is hidden in dark mode rather than showing the light variant.
                 darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK)).orEmpty(),
                 lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty(),

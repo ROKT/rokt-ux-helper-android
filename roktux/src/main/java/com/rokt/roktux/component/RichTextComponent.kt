@@ -112,7 +112,8 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
                     .semantics(
                         mergeDescendants =
                         content.hasLinkAnnotations(0, content.length) && !LocalIsButtonContent.current,
-                    ) {},
+                    ) {}
+                    .then(offerEntryFocusModifier()),
                 maxLines = textStyleUiState.lineLimit,
                 overflow = TextOverflow.Ellipsis,
             )
