@@ -289,6 +289,8 @@ sealed class LayoutSchemaUiModel(
         val title: String?,
         val scaleType: ContentScale?,
         val alt: String?,
+        // A decorative image: screen readers skip it even when it has alt text.
+        val accessibilityHidden: Boolean = false,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
     data class IconUiModel(

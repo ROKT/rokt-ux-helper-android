@@ -86,11 +86,12 @@ class AccessibilityGroupedModelMapperTest {
     }
 
     @Test
-    fun `a static image marked accessibilityHidden has no alt text, so screen readers skip it`() {
+    fun `a static image marked accessibilityHidden carries the flag to the screen`() {
         val hidden = staticImage("""{"url":{"light":"https://example.com/logo.png"},"alt":"Logo","accessibilityHidden":true}""")
         val shown = staticImage("""{"url":{"light":"https://example.com/logo.png"},"alt":"Logo"}""")
 
-        assertThat(transformStaticImage(hidden).alt).isNull()
+        assertThat(transformStaticImage(hidden).accessibilityHidden).isTrue()
+        assertThat(transformStaticImage(shown).accessibilityHidden).isFalse()
         assertThat(transformStaticImage(shown).alt).isEqualTo("Logo")
     }
 
