@@ -166,7 +166,9 @@ internal fun transformDataImage(
         // A creative image without a dark variant is hidden in dark mode rather than showing the light variant.
         darkUrl = boundModel?.properties?.get<String>(TypedKey<String>(KEY_DARK)).orEmpty(),
         title = boundModel?.properties?.get<String>(TypedKey<String>(KEY_TITLE)),
-        alt = boundModel?.properties?.get<String>(TypedKey<String>(KEY_ALT)),
+        // A layout can mark the image as decorative; no alt text hides it from screen readers.
+        alt = boundModel?.properties?.get<String>(TypedKey<String>(KEY_ALT))
+            .takeUnless { dataImageModel.node.accessibilityHidden == true },
         scaleType = contentScale,
     )
 }
@@ -207,7 +209,7 @@ internal fun transformStaticImage(staticImageModel: LayoutSchemaModel.StaticImag
         darkUrl = staticImageModel.node.url.dark,
         title = staticImageModel.node.title,
         scaleType = contentScale,
-        alt = staticImageModel.node.alt,
+        alt = staticImageModel.node.alt.takeUnless { staticImageModel.node.accessibilityHidden == true },
     )
 }
 
