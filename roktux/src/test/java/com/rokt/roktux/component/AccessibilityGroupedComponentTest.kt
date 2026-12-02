@@ -70,6 +70,16 @@ class AccessibilityGroupedComponentTest : BaseDcuiEspressoTest() {
         composeTestRule.onAllNodesWithContentDescription(OFFER_LOGO_ALT).assertCountEquals(0)
     }
 
+    @Test
+    @DcuiNodeJson(jsonFile = "AccessibilityGroupedComponent/Grouped_Row_with_Icon_and_Title.json")
+    @DcuiConfig(testInInnerLayout = true)
+    @DcuiOfferJson(jsonFile = "offer/Offer_with_valid_key.json")
+    fun decorativeIconGlyphIsNotReadInTheGroupedNode() {
+        composeTestRule.onNode(hasTestTag(DCUI_COMPONENT_TAG) and hasText("Title")).assertExists()
+        // The icon renders its glyph name as text; a screen reader must never hear it.
+        composeTestRule.onAllNodesWithText(OFFER_ICON_GLYPH, substring = true).assertCountEquals(0)
+    }
+
     private fun assertLogoAndTitleReadAsOneNode() {
         composeTestRule
             .onNode(hasTestTag(DCUI_COMPONENT_TAG) and hasText("Title") and hasContentDescription(OFFER_LOGO_ALT))
@@ -82,5 +92,8 @@ class AccessibilityGroupedComponentTest : BaseDcuiEspressoTest() {
     private companion object {
         // The alt text of creativeImage in offer/Offer_with_valid_key.json.
         const val OFFER_LOGO_ALT = "alt text"
+
+        // The glyph name of icon.1 in offer/Offer_with_valid_key.json.
+        const val OFFER_ICON_GLYPH = "Dollar"
     }
 }

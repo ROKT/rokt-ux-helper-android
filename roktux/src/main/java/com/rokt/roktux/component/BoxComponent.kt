@@ -2,6 +2,7 @@ package com.rokt.roktux.component
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
@@ -41,28 +42,33 @@ internal class BoxComponent(private val factory: LayoutUiModelFactory, private v
                 .then(if (model.accessibilityGrouped) Modifier.semantics(mergeDescendants = true) {} else Modifier),
             contentAlignment = BiasAlignment(container.arrangementBias, container.alignmentBias),
         ) {
-            model.children.forEach { child ->
-                child?.let {
-                    val nonWhenChild = findWrappedChild(child)
-                    var childModifier: Modifier = Modifier
-                    modifierFactory.createContainerUiProperties(
-                        containerProperties = nonWhenChild.containerProperties,
-                        index = breakpointIndex,
-                        isPressed = isPressed,
-                    ).also { container ->
-                        container.selfAlignmentBias?.let {
-                            childModifier = childModifier.then(Modifier.align(BiasAlignment(it, it)))
+            // Inside a group, children's semantics merge into one node, so icons must clear their glyph text.
+            CompositionLocalProvider(
+                LocalInAccessibilityGroup provides (model.accessibilityGrouped || LocalInAccessibilityGroup.current),
+            ) {
+                model.children.forEach { child ->
+                    child?.let {
+                        val nonWhenChild = findWrappedChild(child)
+                        var childModifier: Modifier = Modifier
+                        modifierFactory.createContainerUiProperties(
+                            containerProperties = nonWhenChild.containerProperties,
+                            index = breakpointIndex,
+                            isPressed = isPressed,
+                        ).also { container ->
+                            container.selfAlignmentBias?.let {
+                                childModifier = childModifier.then(Modifier.align(BiasAlignment(it, it)))
+                            }
                         }
+                        factory.CreateComposable(
+                            model = child,
+                            modifier = childModifier,
+                            isPressed = isPressed,
+                            offerState = offerState,
+                            isDarkModeEnabled = isDarkModeEnabled,
+                            breakpointIndex = breakpointIndex,
+                            onEventSent = onEventSent,
+                        )
                     }
-                    factory.CreateComposable(
-                        model = child,
-                        modifier = childModifier,
-                        isPressed = isPressed,
-                        offerState = offerState,
-                        isDarkModeEnabled = isDarkModeEnabled,
-                        breakpointIndex = breakpointIndex,
-                        onEventSent = onEventSent,
-                    )
                 }
             }
         }

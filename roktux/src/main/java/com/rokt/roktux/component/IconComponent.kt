@@ -2,7 +2,10 @@ package com.rokt.roktux.component
 
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
@@ -10,6 +13,9 @@ import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.utils.ROKT_ICONS_FONT_FAMILY
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
+
+/** True inside an accessibility group, whose container merges its children's semantics into one node. */
+internal val LocalInAccessibilityGroup = compositionLocalOf { false }
 
 internal class IconComponent(private val modifierFactory: ModifierFactory) :
     ComposableComponent<LayoutSchemaUiModel.IconUiModel> {
@@ -24,6 +30,7 @@ internal class IconComponent(private val modifierFactory: ModifierFactory) :
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
+        val inGroup = LocalInAccessibilityGroup.current
         if (model.value.isNotEmpty()) {
             val textStyleUiState = modifierFactory.createTextStyle(
                 text = model.value,
@@ -48,12 +55,22 @@ internal class IconComponent(private val modifierFactory: ModifierFactory) :
                         offerState = offerState,
                     )
                     .then(modifier)
-                    .semantics {
+                    .then(
                         // The rendered text is an icon-font glyph name, never a label a user should hear.
-                        val label = model.alt?.takeUnless { model.accessibilityHidden || it.isBlank() }
-                        if (label == null) hideFromAccessibility() else contentDescription = label
-                    },
+                        // Hiding the node skips it on its own, but a merging group would still pick up its
+                        // text, so inside a group the text is cleared as well.
+                        if (inGroup) {
+                            Modifier.clearAndSetSemantics { applyIconSemantics(model) }
+                        } else {
+                            Modifier.semantics { applyIconSemantics(model) }
+                        },
+                    ),
             )
         }
     }
+}
+
+private fun SemanticsPropertyReceiver.applyIconSemantics(model: LayoutSchemaUiModel.IconUiModel) {
+    val label = model.alt?.takeUnless { model.accessibilityHidden || it.isBlank() }
+    if (label == null) hideFromAccessibility() else contentDescription = label
 }

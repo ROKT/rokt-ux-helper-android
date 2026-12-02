@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -83,41 +84,46 @@ internal class ColumnComponent(
             ),
             verticalArrangement = container.verticalArrangement,
         ) {
-            model.children.forEach { child ->
-                child?.let {
-                    val nonWhenChild = findWrappedChild(child)
-                    var childModifier: Modifier = Modifier
-                    modifierFactory.createContainerUiProperties(
-                        containerProperties = nonWhenChild.containerProperties,
-                        index = breakpointIndex,
-                        isPressed = isPressed,
-                    ).also { childContainer ->
-                        childContainer.weight?.let {
-                            childModifier = childModifier.then(Modifier.weight(it))
-                        }
-                        childContainer.selfAlignmentBias?.let {
-                            if (it == AlignmentUiModel.Stretch.bias) {
-                                anyStretchChild = true
-                                if (canUseIntrinsicSize) {
-                                    childModifier = childModifier.then(Modifier.fillMaxWidth())
+            // Inside a group, children's semantics merge into one node, so icons must clear their glyph text.
+            CompositionLocalProvider(
+                LocalInAccessibilityGroup provides (model.accessibilityGrouped || LocalInAccessibilityGroup.current),
+            ) {
+                model.children.forEach { child ->
+                    child?.let {
+                        val nonWhenChild = findWrappedChild(child)
+                        var childModifier: Modifier = Modifier
+                        modifierFactory.createContainerUiProperties(
+                            containerProperties = nonWhenChild.containerProperties,
+                            index = breakpointIndex,
+                            isPressed = isPressed,
+                        ).also { childContainer ->
+                            childContainer.weight?.let {
+                                childModifier = childModifier.then(Modifier.weight(it))
+                            }
+                            childContainer.selfAlignmentBias?.let {
+                                if (it == AlignmentUiModel.Stretch.bias) {
+                                    anyStretchChild = true
+                                    if (canUseIntrinsicSize) {
+                                        childModifier = childModifier.then(Modifier.fillMaxWidth())
+                                    }
+                                } else {
+                                    childModifier = childModifier.then(Modifier.align(BiasAlignment.Horizontal(it)))
                                 }
-                            } else {
-                                childModifier = childModifier.then(Modifier.align(BiasAlignment.Horizontal(it)))
+                            }
+                            if (container.alignmentBias == AlignmentUiModel.Stretch.bias && canUseIntrinsicSize) {
+                                childModifier = childModifier.then(Modifier.fillMaxWidth())
                             }
                         }
-                        if (container.alignmentBias == AlignmentUiModel.Stretch.bias && canUseIntrinsicSize) {
-                            childModifier = childModifier.then(Modifier.fillMaxWidth())
-                        }
+                        factory.CreateComposable(
+                            model = child,
+                            modifier = childModifier,
+                            isPressed = isPressed,
+                            offerState = offerState,
+                            isDarkModeEnabled = isDarkModeEnabled,
+                            breakpointIndex = breakpointIndex,
+                            onEventSent = onEventSent,
+                        )
                     }
-                    factory.CreateComposable(
-                        model = child,
-                        modifier = childModifier,
-                        isPressed = isPressed,
-                        offerState = offerState,
-                        isDarkModeEnabled = isDarkModeEnabled,
-                        breakpointIndex = breakpointIndex,
-                        onEventSent = onEventSent,
-                    )
                 }
             }
         }
