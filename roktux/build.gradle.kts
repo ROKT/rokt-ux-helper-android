@@ -86,7 +86,6 @@ dependencies {
     testImplementation(libs.roborazzi.compose)
     testImplementation(libs.roborazzi.junit.rule)
     testImplementation(libs.coil.test)
-    debugImplementation(libs.rebugger) // Use only in debug builds
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.test.espresso.core)
     lintChecks(libs.compose.lint.checks)

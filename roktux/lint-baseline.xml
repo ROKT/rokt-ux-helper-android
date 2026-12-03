@@ -333,17 +333,6 @@
 
     <issue
         id="NewerVersionAvailable"
-        message="A newer version of io.github.theapache64:rebugger than 1.0.0-rc03 is available: 1.0.1"
-        errorLine1="rebugger = &quot;1.0.0-rc03&quot;"
-        errorLine2="           ~~~~~~~~~~~~">
-        <location
-            file="$HOME/Developer/sdks/rokt/rokt-ux-helper-android/.claude/worktrees/toolchain-gradle9/gradle/libs.versions.toml"
-            line="19"
-            column="12"/>
-    </issue>
-
-    <issue
-        id="NewerVersionAvailable"
         message="A newer version of io.mockk:mockk-agent than 1.13.16 is available: 1.14.11"
         errorLine1="mockk = &quot;1.13.16&quot;"
         errorLine2="        ~~~~~~~~~">
