@@ -39,7 +39,8 @@ gitGraph
     - Open a PR targeting `main`
     - Auto-generate `CHANGELOG.md` from git history (conventional commit PR titles)
 2. Once tested and approved by the relevant owners, merge the PR to `main`
-3. Once merged the following will occur:
+3. Once merged, `Release – Publish` waits for a reviewer of the `release`
+   environment to approve the "approve-release" job, then:
     - Update changelog - unreleased section moved to correct version number
     - Release made on Github with relevant build files
     - Commit tagged with version number
@@ -101,9 +102,9 @@ gitGraph
    tag or release commit.
 2. On the maintenance branch, make or cherry-pick the required changes.
 3. Ask a repository admin to protect `maintenance/4.7.x` with a ruleset and add
-   it to the deployment branches of the `sdk-release-app` and `maven-central`
-   environments (Settings → Environments). Without this, the draft in step 4
-   and the publish in step 6 fail.
+   it to the deployment branches of the `sdk-release-app`, `maven-central` and
+   `release` environments (Settings → Environments). Without this, the draft in
+   step 4 and the publish in step 6 fail.
 4. Run "Release – Draft" **with the branch selector set to `maintenance/4.7.x`**
    (the "Use workflow from" dropdown). The draft workflow respects the dispatch
    branch and will:
@@ -112,7 +113,8 @@ gitGraph
     - Reject `minor` and `major` bumps on maintenance branches.
 5. Approve and merge the resulting `release-prep/...` PR into the maintenance
    branch.
-6. Once merged, `Release – Publish` will run from `maintenance/4.7.x` and:
+6. Once merged and approved by a reviewer of the `release` environment,
+   `Release – Publish` will run from `maintenance/4.7.x` and:
     - Upload the build to Maven Central.
     - Create a GitHub release with the relevant build files. Maintenance
       releases are not marked as GitHub "Latest"; only stable releases from
@@ -134,6 +136,11 @@ gitGraph
 > `sdk-release-app`. Only branches in an environment's deployment policy
 > (`main`, plus any maintenance branch an admin has added) can use it; a run
 > from any other branch fails at the job that needs it.
+>
+> A full release (a change to `VERSION`) also waits for approval: the
+> "approve-release" job runs in the `release` environment, which holds no
+> secrets and requires a reviewer. The publish job starts only once it is
+> approved, and a rejected run publishes nothing. Snapshot builds don't wait.
 >
 > Snapshot version logic:
 >
