@@ -111,8 +111,23 @@ jobs:
           RELEASE_VERSION: ${{ needs.setup-and-version.outputs.next_snapshot_version }}
         run: ./gradlew publishMavenPublicationToMavenCentralRepository -PVERSION="$RELEASE_VERSION" --no-configuration-cache
 
-  build-full-release:
+  # A full release waits here until a reviewer of the release environment approves it (Settings → Environments →
+  # release). This job reads no secrets: build-full-release keeps the publishing secrets in maven-central. Snapshot
+  # builds don't wait.
+  approve-release:
     needs: setup-and-version
+    if: needs.setup-and-version.outputs.full_release_needed == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: release
+    steps:
+      - name: Record the approval
+        env:
+          RELEASE_VERSION: ${{ needs.setup-and-version.outputs.full_release_version }}
+        run: echo "Release $RELEASE_VERSION approved."
+
+  build-full-release:
+    needs: [setup-and-version, approve-release]
     if: needs.setup-and-version.outputs.full_release_needed == 'true'
     runs-on: ubuntu-latest
     permissions:
