@@ -57,6 +57,7 @@ sealed class LayoutSchemaUiModel(
         override val conditionalTransitionModifiers: ConditionalTransitionModifier?,
         val isScrollable: Boolean,
         val children: ImmutableList<LayoutSchemaUiModel?>,
+        val accessibilityGrouped: Boolean = false,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
     data class RowUiModel(
@@ -65,6 +66,7 @@ sealed class LayoutSchemaUiModel(
         override val conditionalTransitionModifiers: ConditionalTransitionModifier?,
         val isScrollable: Boolean,
         val children: ImmutableList<LayoutSchemaUiModel?>,
+        val accessibilityGrouped: Boolean = false,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
     data class BoxUiModel(
@@ -72,6 +74,7 @@ sealed class LayoutSchemaUiModel(
         override val containerProperties: ImmutableList<StateBlock<ContainerProperties>>?,
         override val conditionalTransitionModifiers: ConditionalTransitionModifier?,
         val children: ImmutableList<LayoutSchemaUiModel?>,
+        val accessibilityGrouped: Boolean = false,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
     // Column
@@ -286,6 +289,8 @@ sealed class LayoutSchemaUiModel(
         val title: String?,
         val scaleType: ContentScale?,
         val alt: String?,
+        // A decorative image: screen readers skip it even when it has alt text.
+        val accessibilityHidden: Boolean = false,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
     data class IconUiModel(

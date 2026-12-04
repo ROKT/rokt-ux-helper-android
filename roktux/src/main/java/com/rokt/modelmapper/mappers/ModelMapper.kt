@@ -167,6 +167,7 @@ internal fun transformDataImage(
         darkUrl = boundModel?.properties?.get<String>(TypedKey<String>(KEY_DARK)).orEmpty(),
         title = boundModel?.properties?.get<String>(TypedKey<String>(KEY_TITLE)),
         alt = boundModel?.properties?.get<String>(TypedKey<String>(KEY_ALT)),
+        accessibilityHidden = dataImageModel.node.accessibilityHidden == true,
         scaleType = contentScale,
     )
 }
@@ -208,6 +209,7 @@ internal fun transformStaticImage(staticImageModel: LayoutSchemaModel.StaticImag
         title = staticImageModel.node.title,
         scaleType = contentScale,
         alt = staticImageModel.node.alt,
+        accessibilityHidden = staticImageModel.node.accessibilityHidden == true,
     )
 }
 

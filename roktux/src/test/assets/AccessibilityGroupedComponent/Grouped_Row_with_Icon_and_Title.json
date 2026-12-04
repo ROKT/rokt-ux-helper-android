@@ -1,0 +1,24 @@
+{
+  "type": "AccessibilityGrouped",
+  "node": {
+    "child": {
+      "type": "Row",
+      "node": {
+        "children": [
+          {
+            "type": "DataIcon",
+            "node": {
+              "iconKey": "icon.1"
+            }
+          },
+          {
+            "type": "BasicText",
+            "node": {
+              "value": "Title"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -7,6 +7,7 @@ import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.test.platform.app.InstrumentationRegistry
+import coil3.ImageLoader
 import com.rokt.core.testutils.BaseComponentRule
 import com.rokt.core.testutils.annotations.DcuiBreakpoint
 import com.rokt.core.testutils.annotations.DcuiNodeComponentState
@@ -33,6 +34,8 @@ import kotlinx.coroutines.Dispatchers
 class DcuiComponentRule(
     val composeTestRule: ComposeContentTestRule,
     private val extraFontMap: ImmutableMap<String, FontFamily> = persistentMapOf(),
+    /** Overrides the network image loader, so image assertions don't depend on a real download. */
+    private val imageLoaderFactory: (() -> ImageLoader)? = null,
 ) : BaseComponentRule(composeTestRule, true) {
 
     lateinit var uiModel: LayoutSchemaUiModel
@@ -70,7 +73,8 @@ class DcuiComponentRule(
             onUxEvent = {},
             onPlatformEvent = {},
             onViewStateChange = {},
-            imageLoader = NetworkStrategy().getImageLoader(InstrumentationRegistry.getInstrumentation().targetContext),
+            imageLoader = imageLoaderFactory?.invoke()
+                ?: NetworkStrategy().getImageLoader(InstrumentationRegistry.getInstrumentation().targetContext),
             handleUrlByApp = true,
             currentOffer = 0,
             customStates = mapOf(),

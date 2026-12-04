@@ -1,0 +1,45 @@
+{
+  "type": "AccessibilityGrouped",
+  "node": {
+    "child": {
+      "type": "Row",
+      "node": {
+        "children": [
+          {
+            "type": "DataImage",
+            "node": {
+              "imageKey": "creativeImage",
+              "styles": {
+                "elements": {
+                  "own": [
+                    {
+                      "default": {
+                        "dimension": {
+                          "width": {
+                            "type": "fixed",
+                            "value": 40
+                          },
+                          "height": {
+                            "type": "fixed",
+                            "value": 40
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "accessibilityHidden": true
+            }
+          },
+          {
+            "type": "BasicText",
+            "node": {
+              "value": "Title"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

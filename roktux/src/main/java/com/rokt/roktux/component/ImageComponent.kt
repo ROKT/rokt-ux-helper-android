@@ -37,10 +37,13 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
         val url = if (isDarkModeEnabled) model.darkUrl ?: model.lightUrl else model.lightUrl
         if (url.isBlank()) return
         if (!onImageError) {
+            // A decorative image (accessibilityHidden) or one without alt text is skipped by screen readers.
+            val label = model.alt?.takeUnless { model.accessibilityHidden || it.isBlank() }
+            if (label != null) ReportReadableContentToGroup()
             val contentScale = model.scaleType ?: ContentScale.None
             AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current).data(url).build(),
-                contentDescription = model.alt,
+                contentDescription = label,
                 imageLoader = LocalLayoutComponent.current[ImageLoader::class.java],
                 contentScale = contentScale,
                 modifier = modifier
@@ -55,7 +58,7 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
                                 offerState = offerState,
                             )
                             .semantics {
-                                if (model.alt.isNullOrBlank()) {
+                                if (label == null) {
                                     hideFromAccessibility()
                                 }
                             },
