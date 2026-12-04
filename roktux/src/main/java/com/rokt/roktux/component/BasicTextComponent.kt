@@ -47,7 +47,8 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
                         isDarkModeEnabled = isDarkModeEnabled,
                         offerState = offerState,
                     )
-                    .then(modifier),
+                    .then(modifier)
+                    .then(offerEntryFocusModifier()),
                 maxLines = textStyleUiState.lineLimit,
                 overflow = TextOverflow.Ellipsis,
             )

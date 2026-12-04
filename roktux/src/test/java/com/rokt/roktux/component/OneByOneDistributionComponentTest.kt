@@ -5,16 +5,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onChildren
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rokt.core.testutils.TestJsonLoader
@@ -227,5 +233,94 @@ class OneByOneDistributionComponentTest {
         val announcement = composeTestRule.onNode(hasContentDescription("Offer 1 of 2")).getUnclippedBoundsInRoot()
         val offerText = composeTestRule.onNodeWithText("Offer without a carousel").getUnclippedBoundsInRoot()
         assertTrue("announcement must end above the offer content", announcement.bottom <= offerText.top)
+    }
+
+    @Test
+    fun `the offer position announcement announces replacing offers only, as a polite live region`() {
+        var state by mutableStateOf(offerState(current = 0))
+        composeTestRule.mainClock.autoAdvance = false
+        setContent({ state }, onEventSent = {})
+        composeTestRule.mainClock.advanceTimeBy(1_000)
+
+        // Screen readers start on the first offer's label anyway, so announcing it too would read it twice.
+        composeTestRule.onNode(hasContentDescription("Offer 1 of 4"))
+            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.LiveRegion))
+
+        composeTestRule.runOnIdle { state = state.copy(targetOfferIndex = 1) }
+        composeTestRule.waitForIdle()
+        composeTestRule.mainClock.advanceTimeBy(1_000)
+        composeTestRule.runOnIdle { state = state.copy(currentOfferIndex = 1) }
+        composeTestRule.waitForIdle()
+        composeTestRule.mainClock.advanceTimeBy(1_000)
+
+        composeTestRule.onNode(hasContentDescription("Offer 2 of 4"))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+    }
+
+    @Test
+    fun `declining an offer moves focus to the next offer's title, which reads as usual`() {
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory(
+                    "OneByOneDistributionComponent",
+                    "Decline_moves_focus_to_next_offer.json",
+                ),
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder().build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+        composeTestRule.waitForIdle()
+        val decline = hasClickAction() and hasText("No Thanks")
+        val noState = SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription)
+
+        // The next offer has a rich text title.
+        composeTestRule.onNode(decline).performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNode(hasContentDescription("Offer 2 of 3")).assertExists()
+        composeTestRule.onNodeWithText("Second offer title").assertIsFocused().assert(noState)
+
+        // The offer after it has a plain text title.
+        composeTestRule.onNode(decline).performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNode(hasContentDescription("Offer 3 of 3")).assertExists()
+        composeTestRule.onNodeWithText("Third offer title").assertIsFocused().assert(noState)
+    }
+
+    @Test
+    fun `after a decline focus goes to the topmost text, skipping an image above it but not a short text`() {
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory(
+                    "OneByOneDistributionComponent",
+                    "Decline_focus_with_content_above_title.json",
+                ),
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder().build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+        composeTestRule.waitForIdle()
+        val decline = hasClickAction() and hasText("No Thanks")
+        val notFocused = SemanticsMatcher.keyNotDefined(SemanticsProperties.Focused)
+
+        // Only text is a candidate, so an image with real alt text above the title is passed over. It stays one
+        // swipe back from the title.
+        composeTestRule.onNode(decline).performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNode(hasContentDescription("Offer 2 of 3")).assertExists()
+        composeTestRule.onNode(hasContentDescription("Acme Stream logo")).assert(notFocused)
+        composeTestRule.onNodeWithText("Second offer title").assertIsFocused()
+
+        // A short text above the title, such as a brand line, is the topmost text, so it takes focus instead.
+        composeTestRule.onNode(decline).performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNode(hasContentDescription("Offer 3 of 3")).assertExists()
+        composeTestRule.onNodeWithText("Acme Stream").assertIsFocused()
+        composeTestRule.onNodeWithText("Third offer title").assert(notFocused)
     }
 }
