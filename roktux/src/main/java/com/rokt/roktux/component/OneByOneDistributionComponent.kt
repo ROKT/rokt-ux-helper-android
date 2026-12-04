@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -26,10 +27,9 @@ import com.rokt.roktux.utils.fadeInOutAnimationModifier
 import com.rokt.roktux.utils.rememberOfferViewModelStoreCache
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private const val ACCESSIBILITY_READOUT_TEXT = "Offer %d of %d"
+private const val ENTRY_FOCUS_FALLBACK_DELAY_MS = 100L
 
 internal class OneByOneDistributionComponent(
     private val factory: LayoutUiModelFactory,
@@ -55,6 +55,9 @@ internal class OneByOneDistributionComponent(
         val focusManager = LocalFocusManager.current
         val coroutineScope = rememberCoroutineScope()
         val storeCache = rememberOfferViewModelStoreCache()
+        // Null for the first offer, which screen readers reach in page order; set for each offer that replaces one.
+        var entryFocus by remember { mutableStateOf<OfferEntryFocus?>(null) }
+        val entrySelector = remember { OfferEntrySelector() }
         LaunchedEffect(key1 = offerState.targetOfferIndex) {
             if (!firstRender) {
                 animationState = AnimationState.Hide
@@ -89,17 +92,18 @@ internal class OneByOneDistributionComponent(
                         )
                         ) ?: 0,
                 ) {
+                    // An offer with no text: focus the position label instead.
+                    val entry = OfferEntryFocus(onNoText = { focusRequester.requestFocus() })
+                    entryFocus = entry
                     onEventSent(LayoutContract.LayoutEvent.SetCurrentOffer(offerState.targetOfferIndex))
                     animationState = AnimationState.Show
-                    coroutineScope.launch {
-                        // requestFocus only works a single time so we need to clear focus and
-                        // request it again after a delay: the focus Active state is maintained
-                        // and not automatically set to Inactive.
-                        // See: androidx.compose.ui.focus.FocusTransactions.kt#64
-                        focusManager.clearFocus(true)
-                        delay(10)
-                        focusRequester.requestFocus()
-                    }
+                    // The control that was activated is gone, so release its focus. The new offer's topmost text
+                    // then takes focus (see OfferEntryFocus) and screen readers read the offer at once, after the
+                    // position label announces the new position.
+                    focusManager.clearFocus(true)
+                    // Runs in the distribution's scope, so a text that leaves mid-selection cannot stall it. Starting it
+                    // cancels the previous offer's selection if that offer was replaced before it finished.
+                    entrySelector.start(coroutineScope, entry, waitForTextMs = ENTRY_FOCUS_FALLBACK_DELAY_MS)
                 }
                 .animateContentSize()
                 // A one-pixel row above the offer for the position announcement: composed first so screen readers read
@@ -113,21 +117,26 @@ internal class OneByOneDistributionComponent(
                 ),
                 focusRequester = focusRequester,
                 modifier = Modifier.offset { IntOffset(0, -1) },
+                // Focus goes to a replacing offer's text, so its position is announced from here. Not for the first
+                // offer: screen readers already start on this label, and announcing it as well would read it twice.
+                announceChanges = entryFocus != null,
             )
             key(offerState.currentOfferIndex) {
                 OfferScopedViewModelStoreOwner(offerIndex = offerState.currentOfferIndex, cache = storeCache) {
-                    factory.CreateComposable(
-                        model = LayoutSchemaUiModel.MarketingUiModel(),
-                        modifier = modifier,
-                        isPressed = isPressed,
-                        offerState = offerState,
-                        isDarkModeEnabled = isDarkModeEnabled,
-                        breakpointIndex = breakpointIndex,
-                    ) { event ->
-                        if (event is LayoutContract.LayoutEvent.ResponseOptionSelected) {
-                            onEventSent(event.copy(shouldProgress = true))
-                        } else {
-                            onEventSent.invoke(event)
+                    CompositionLocalProvider(LocalOfferEntryFocus provides entryFocus) {
+                        factory.CreateComposable(
+                            model = LayoutSchemaUiModel.MarketingUiModel(),
+                            modifier = modifier,
+                            isPressed = isPressed,
+                            offerState = offerState,
+                            isDarkModeEnabled = isDarkModeEnabled,
+                            breakpointIndex = breakpointIndex,
+                        ) { event ->
+                            if (event is LayoutContract.LayoutEvent.ResponseOptionSelected) {
+                                onEventSent(event.copy(shouldProgress = true))
+                            } else {
+                                onEventSent.invoke(event)
+                            }
                         }
                     }
                 }

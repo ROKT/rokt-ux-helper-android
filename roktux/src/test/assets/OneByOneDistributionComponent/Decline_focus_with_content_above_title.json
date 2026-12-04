@@ -1,0 +1,159 @@
+{
+  "session_id": "",
+  "session_token": {
+    "token": "session-token",
+    "expires_at": 0
+  },
+  "page_instance_guid": "",
+  "page_context": {
+    "page_instance_guid": "",
+    "page_id": "",
+    "language": "en",
+    "is_page_detected": true,
+    "page_variant_name": "",
+    "token": ""
+  },
+  "plugins": [
+    {
+      "plugin": {
+        "id": "EmbeddedStretchSiblingAboveOneByOne",
+        "name": "EmbeddedStretchSiblingAboveOneByOne",
+        "target_element_selector": "Location1",
+        "config": {
+          "instance_guid": "OneByOneDeclineContentAbove-instance",
+          "token": "token",
+          "outer_layout_schema": "{\"layout\":{\"type\":\"Column\",\"node\":{\"children\":[{\"type\":\"OneByOneDistribution\",\"node\":{\"transition\":{\"type\":\"FadeInOut\",\"settings\":{\"duration\":10}}}}]}},\"display\":\"EMBEDDED\",\"settings\":{\"closeOnComplete\":false},\"breakpoints\":{}}",
+          "slots": [
+            {
+              "instance_guid": "slot-1",
+              "token": "token",
+              "layout_variant": {
+                "layout_variant_id": "layout-1",
+                "module_name": "standard-marketing",
+                "layout_variant_schema": "{\"type\":\"Column\",\"node\":{\"children\":[{\"type\":\"BasicText\",\"node\":{\"value\":\"First offer title\"}},{\"type\":\"BasicText\",\"node\":{\"value\":\"Offer details\"}},{\"type\":\"CreativeResponse\",\"node\":{\"responseKey\":\"negative\",\"children\":[{\"type\":\"BasicText\",\"node\":{\"value\":\"%^DATA.creativeResponse.shortLabel^%\"}}]}}]}}"
+              },
+              "offer": {
+                "campaign_id": "campaign-1",
+                "creative": {
+                  "referral_creative_id": "creative-1",
+                  "instance_guid": "creative-guid-1",
+                  "token": "token",
+                  "copy": {
+                    "creative.title": "Offer 1"
+                  },
+                  "images": {},
+                  "links": {},
+                  "icons": {},
+                  "response_options_map": {
+                    "negative": {
+                      "id": "negative-1",
+                      "action": "CaptureOnly",
+                      "instance_guid": "negative-guid-1",
+                      "signal_type": "SignalResponse",
+                      "short_label": "No Thanks",
+                      "long_label": "No Thanks",
+                      "short_success_label": "",
+                      "is_positive": false,
+                      "url": "",
+                      "ignore_branch": false,
+                      "urlBehavior": "newTab",
+                      "token": "token",
+                      "conversionType": "Default"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "instance_guid": "slot-2",
+              "token": "token",
+              "layout_variant": {
+                "layout_variant_id": "layout-2",
+                "module_name": "standard-marketing",
+                "layout_variant_schema": "{\"type\":\"Column\",\"node\":{\"children\":[{\"type\":\"DataImage\",\"node\":{\"imageKey\":\"creativeImage\",\"styles\":{\"elements\":{\"own\":[{\"default\":{\"dimension\":{\"width\":{\"type\":\"fixed\",\"value\":40},\"height\":{\"type\":\"fixed\",\"value\":40}}}}]}}}},{\"type\":\"BasicText\",\"node\":{\"value\":\"Second offer title\"}},{\"type\":\"BasicText\",\"node\":{\"value\":\"Offer details\"}},{\"type\":\"CreativeResponse\",\"node\":{\"responseKey\":\"negative\",\"children\":[{\"type\":\"BasicText\",\"node\":{\"value\":\"%^DATA.creativeResponse.shortLabel^%\"}}]}}]}}"
+              },
+              "offer": {
+                "campaign_id": "campaign-2",
+                "creative": {
+                  "referral_creative_id": "creative-2",
+                  "instance_guid": "creative-guid-2",
+                  "token": "token",
+                  "copy": {
+                    "creative.title": "Offer 2"
+                  },
+                  "images": {
+                    "creativeImage": {
+                      "light": "https://example.com/acme-logo.png",
+                      "dark": "https://example.com/acme-logo.png",
+                      "alt": "Acme Stream logo",
+                      "title": "Acme Stream logo"
+                    }
+                  },
+                  "links": {},
+                  "icons": {},
+                  "response_options_map": {
+                    "negative": {
+                      "id": "negative-2",
+                      "action": "CaptureOnly",
+                      "instance_guid": "negative-guid-2",
+                      "signal_type": "SignalResponse",
+                      "short_label": "No Thanks",
+                      "long_label": "No Thanks",
+                      "short_success_label": "",
+                      "is_positive": false,
+                      "url": "",
+                      "ignore_branch": false,
+                      "urlBehavior": "newTab",
+                      "token": "token",
+                      "conversionType": "Default"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "instance_guid": "slot-3",
+              "token": "token",
+              "layout_variant": {
+                "layout_variant_id": "layout-3",
+                "module_name": "standard-marketing",
+                "layout_variant_schema": "{\"type\":\"Column\",\"node\":{\"children\":[{\"type\":\"BasicText\",\"node\":{\"value\":\"Acme Stream\"}},{\"type\":\"BasicText\",\"node\":{\"value\":\"Third offer title\"}},{\"type\":\"BasicText\",\"node\":{\"value\":\"Offer details\"}},{\"type\":\"CreativeResponse\",\"node\":{\"responseKey\":\"negative\",\"children\":[{\"type\":\"BasicText\",\"node\":{\"value\":\"%^DATA.creativeResponse.shortLabel^%\"}}]}}]}}"
+              },
+              "offer": {
+                "campaign_id": "campaign-3",
+                "creative": {
+                  "referral_creative_id": "creative-3",
+                  "instance_guid": "creative-guid-3",
+                  "token": "token",
+                  "copy": {
+                    "creative.title": "Offer 3"
+                  },
+                  "images": {},
+                  "links": {},
+                  "icons": {},
+                  "response_options_map": {
+                    "negative": {
+                      "id": "negative-3",
+                      "action": "CaptureOnly",
+                      "instance_guid": "negative-guid-3",
+                      "signal_type": "SignalResponse",
+                      "short_label": "No Thanks",
+                      "long_label": "No Thanks",
+                      "short_success_label": "",
+                      "is_positive": false,
+                      "url": "",
+                      "ignore_branch": false,
+                      "urlBehavior": "newTab",
+                      "token": "token",
+                      "conversionType": "Default"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
