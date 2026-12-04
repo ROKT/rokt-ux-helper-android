@@ -1,0 +1,33 @@
+{
+  "type": "StaticLink",
+  "node": {
+    "src": "someUrl",
+    "open": "internally",
+    "children": [
+      {
+        "type": "AccessibilityGrouped",
+        "node": {
+          "child": {
+            "type": "Row",
+            "node": {
+              "children": [
+                {
+                  "type": "BasicText",
+                  "node": {
+                    "value": "Title"
+                  }
+                },
+                {
+                  "type": "BasicText",
+                  "node": {
+                    "value": "Subtitle"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+}

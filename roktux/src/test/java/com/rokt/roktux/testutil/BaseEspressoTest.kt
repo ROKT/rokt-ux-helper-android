@@ -2,6 +2,7 @@ package com.rokt.roktux.testutil
 
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.text.font.FontFamily
+import coil3.ImageLoader
 import com.rokt.core.testutils.rule.TestNodeTreeRule
 import com.rokt.core.testutils.rule.TestScreenshotCaptureRule
 import com.rokt.roktux.viewmodel.base.BaseContract
@@ -14,10 +15,11 @@ import org.robolectric.shadows.ShadowLog
 
 abstract class BaseDcuiEspressoTest(
     extraFontMap: ImmutableMap<String, FontFamily> = persistentMapOf(),
+    imageLoaderFactory: (() -> ImageLoader)? = null,
 ) {
 
     val composeTestRule = createComposeRule()
-    val dcuiComponentRule: DcuiComponentRule = DcuiComponentRule(composeTestRule, extraFontMap)
+    val dcuiComponentRule: DcuiComponentRule = DcuiComponentRule(composeTestRule, extraFontMap, imageLoaderFactory)
 
     @get:Rule
     val ruleChain = RuleChain.outerRule(composeTestRule)

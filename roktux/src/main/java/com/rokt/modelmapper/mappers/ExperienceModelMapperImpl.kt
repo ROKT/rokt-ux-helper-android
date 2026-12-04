@@ -485,7 +485,14 @@ class ExperienceModelMapperImpl(
             transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
         }
 
-        is LayoutSchemaModel.AccessibilityGrouped -> TODO("AccessibilityGrouped mapping is not implemented")
+        is LayoutSchemaModel.AccessibilityGrouped -> transformLayoutSchemaModel(
+            layoutSchemaModel.node.child.toLayoutSchemaModel(),
+            offerModel,
+            responseContextKey,
+            itemIndex,
+            module,
+            allowDistribution,
+        )?.asAccessibilityGrouped()
 
         is LayoutSchemaModel.CatalogDevicePayButton -> transformCatalogDevicePayButton(
             layoutSchemaModel,

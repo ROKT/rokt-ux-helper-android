@@ -34,6 +34,7 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
             onEventSent = onEventSent,
         )
         if (value.isNotEmpty()) {
+            ReportReadableContentToGroup()
             Text(
                 text = textStyleUiState.value,
                 style = textStyleUiState.textStyle,

@@ -1,0 +1,71 @@
+{
+  "type": "Row",
+  "node": {
+    "children": [
+      {
+        "type": "DataImage",
+        "node": {
+          "imageKey": "creativeImage",
+          "styles": {
+            "elements": {
+              "own": [
+                {
+                  "default": {
+                    "dimension": {
+                      "width": {
+                        "type": "fixed",
+                        "value": 40
+                      },
+                      "height": {
+                        "type": "fixed",
+                        "value": 40
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "accessibilityHidden": true
+        }
+      },
+      {
+        "type": "StaticImage",
+        "node": {
+          "url": {
+            "light": "https://example.com/acme-logo.png",
+            "dark": "https://example.com/acme-logo.png"
+          },
+          "alt": "Acme logo",
+          "styles": {
+            "elements": {
+              "own": [
+                {
+                  "default": {
+                    "dimension": {
+                      "width": {
+                        "type": "fixed",
+                        "value": 40
+                      },
+                      "height": {
+                        "type": "fixed",
+                        "value": 40
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "accessibilityHidden": true
+        }
+      },
+      {
+        "type": "BasicText",
+        "node": {
+          "value": "Title"
+        }
+      }
+    ]
+  }
+}
