@@ -13,6 +13,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Update Jetpack Compose BOM to 2026.05.01.
 
+## [2.1.0] - 2026-12-04
+
+### Added
+
+- Read grouped text and images as one item, and hide decorative images ([#423](https://github.com/ROKT/rokt-ux-helper-android/pull/423))
+
+### Fixed
+
+- Read the next offer aloud after a response ([#424](https://github.com/ROKT/rokt-ux-helper-android/pull/424))
+- Bound intrinsic size in stretch containers ([#412](https://github.com/ROKT/rokt-ux-helper-android/pull/412))
+- Catch exceptions when launching internal custom tabs ([#411](https://github.com/ROKT/rokt-ux-helper-android/pull/411))
+- Bound layout sizes and deduplicate diagnostics ([#409](https://github.com/ROKT/rokt-ux-helper-android/pull/409))
+- Bound text font size, line height and letter spacing ([#410](https://github.com/ROKT/rokt-ux-helper-android/pull/410))
+- Scan trailing digits linearly in trailingNumber ([#408](https://github.com/ROKT/rokt-ux-helper-android/pull/408))
+- Reject distribution nodes in offer layout variants ([#407](https://github.com/ROKT/rokt-ux-helper-android/pull/407))
+- Fall back when plugin instance_guid is blank ([#406](https://github.com/ROKT/rokt-ux-helper-android/pull/406))
+- Bound the border radius to a finite range ([#400](https://github.com/ROKT/rokt-ux-helper-android/pull/400))
+
+### Changed
+
+- Bump zizmorcore/zizmor-action from 0.8.1 to 0.9.2 ([#419](https://github.com/ROKT/rokt-ux-helper-android/pull/419))
+- Bump actions/github-script from 8.0.0 to 9.0.0 ([#418](https://github.com/ROKT/rokt-ux-helper-android/pull/418))
+- Remove unused rebugger and demo app dependency ([#422](https://github.com/ROKT/rokt-ux-helper-android/pull/422))
+- Wait for a reviewer before a full release ([#417](https://github.com/ROKT/rokt-ux-helper-android/pull/417))
+- Enforce the zizmor workflow scan on rokt-ux-helper-android ([#413](https://github.com/ROKT/rokt-ux-helper-android/pull/413))
+- Create the release tag on the released commit ([#401](https://github.com/ROKT/rokt-ux-helper-android/pull/401))
+- Bump peter-evans/create-pull-request from 8.1.1 to 8.1.2 ([#397](https://github.com/ROKT/rokt-ux-helper-android/pull/397))
+- Raise Bouncy Castle to 1.87 on the build and lint classpaths ([#399](https://github.com/ROKT/rokt-ux-helper-android/pull/399))
+- Bump gradle/actions/setup-gradle from 6.4.0 to 6.4.1 ([#395](https://github.com/ROKT/rokt-ux-helper-android/pull/395))
+
 ## [2.0.9] - 2026-11-05
 
 ### Fixed
@@ -375,7 +405,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial implementation of UX Helper
 
-[unreleased]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.9...HEAD
+[unreleased]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.1.0...HEAD
+[2.1.0]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.9...2.1.0
 [2.0.9]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.8...2.0.9
 [2.0.8]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.7...2.0.8
 [2.0.7]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.6...2.0.7
