@@ -49,7 +49,7 @@ fun HomeScreen(onLaunch: (SampleDestination) -> Unit, modifier: Modifier = Modif
                 modifier = Modifier.padding(vertical = 24.dp),
             )
 
-            SampleDestination.entries.forEach { destination ->
+            for (destination in SampleDestination.entries) {
                 DemoButton(
                     text = stringResource(destination.labelRes),
                     modifier = Modifier.fillMaxWidth(),
