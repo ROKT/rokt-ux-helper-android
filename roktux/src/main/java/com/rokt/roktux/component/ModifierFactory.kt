@@ -96,6 +96,7 @@ import coil3.ImageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.rokt.modelmapper.mappers.boundSpacingDp
 import com.rokt.modelmapper.mappers.transformSize
 import com.rokt.modelmapper.uimodel.ArrangementUiModel
 import com.rokt.modelmapper.uimodel.BaseModifierProperties
@@ -1223,6 +1224,7 @@ internal class ModifierFactory {
                 TextUiTransform.None -> text
             }
         } ?: text
+        val fontWeight = boundedFontWeight(stylingUiProperties.fontWeight)
         val fontFamily = try {
             val family = fontFamilyMap[stylingUiProperties.fontFamily ?: defaultFontFamily]
             if (family == null && stylingUiProperties.fontFamily != null) {
@@ -1230,7 +1232,7 @@ internal class ModifierFactory {
             }
             resolver.resolve(
                 family,
-                stylingUiProperties.fontWeight?.let { FontWeight(it) } ?: FontWeight.Normal,
+                fontWeight ?: FontWeight.Normal,
                 stylingUiProperties.fontStyle ?: FontStyle.Normal,
             )
             fontFamilyMap[stylingUiProperties.fontFamily ?: defaultFontFamily] ?: FontFamily.Default
@@ -1249,7 +1251,7 @@ internal class ModifierFactory {
                     .let(::boundTextFontSize)?.sp
                     ?: TextUnit.Unspecified,
                 fontFamily = fontFamily,
-                fontWeight = stylingUiProperties.fontWeight?.let { FontWeight(it) },
+                fontWeight = fontWeight,
                 fontStyle = stylingUiProperties.fontStyle,
                 textAlign = stylingUiProperties.horizontalTextAlign ?: TextAlign.Start,
                 baselineShift = stylingUiProperties.baselineTextAlign,
@@ -1285,25 +1287,6 @@ internal class ModifierFactory {
             textTransform = textTransform ?: properties.textTransform,
             textDecoration = textDecoration ?: properties.textDecoration,
             lineLimit = lineLimit ?: properties.lineLimit,
-        )
-
-    private val paddingToVector: TwoWayConverter<PaddingValues?, AnimationVector4D> =
-        TwoWayConverter(
-            convertToVector = {
-                AnimationVector4D(
-                    it?.calculateTopPadding()?.value ?: 0F,
-                    it?.calculateTopPadding()?.value ?: 0F,
-                    it?.calculateTopPadding()?.value ?: 0F,
-                    it?.calculateTopPadding()?.value ?: 0F,
-                )
-            },
-            convertFromVector = {
-                if (it.v1.dp == 0.dp && it.v2.dp == 0.dp && it.v3.dp == 0.dp && it.v4.dp == 0.dp) {
-                    null
-                } else {
-                    PaddingValues(it.v1.dp, it.v2.dp, it.v3.dp, it.v4.dp)
-                }
-            },
         )
 
     private val heightToVectorConverter: TwoWayConverter<HeightUiModel?, AnimationVector1D> =
@@ -1596,6 +1579,34 @@ internal class ModifierFactory {
         private const val MATCH_PARENT = -1f
     }
 }
+
+internal val paddingToVector: TwoWayConverter<PaddingValues?, AnimationVector4D> = TwoWayConverter(
+    convertToVector = {
+        // Read relative start/end as LTR; the decoded PaddingValues resolves them at layout time.
+        AnimationVector4D(
+            it?.calculateLeftPadding(LayoutDirection.Ltr)?.value ?: 0F,
+            it?.calculateTopPadding()?.value ?: 0F,
+            it?.calculateRightPadding(LayoutDirection.Ltr)?.value ?: 0F,
+            it?.calculateBottomPadding()?.value ?: 0F,
+        )
+    },
+    convertFromVector = ::paddingFromAnimationVector,
+)
+
+private fun paddingFromAnimationVector(vector: AnimationVector4D): PaddingValues? {
+    val start = boundSpacingDp(vector.v1.dp)
+    val top = boundSpacingDp(vector.v2.dp)
+    val end = boundSpacingDp(vector.v3.dp)
+    val bottom = boundSpacingDp(vector.v4.dp)
+    return if (start == 0.dp && top == 0.dp && end == 0.dp && bottom == 0.dp) {
+        null
+    } else {
+        PaddingValues(start, top, end, bottom)
+    }
+}
+
+// Compose FontWeight accepts weights from 1 through 1000, including animated frames.
+internal fun boundedFontWeight(weight: Int?): FontWeight? = weight?.let { FontWeight(it.coerceIn(1, 1000)) }
 
 /**
  * The pixel size to scale a background image's decoded bitmap to before drawing it.

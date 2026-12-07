@@ -315,11 +315,14 @@ private fun transformOffset(offset: String): DpOffset {
     )
 }
 
+// Padding and margin need finite, non-negative values within the layout's spacing bounds.
+internal fun boundSpacingDp(value: Dp): Dp =
+    if (value.value.isFinite()) value.coerceIn(0.dp, MAX_SPACING_DP.dp) else 0.dp
+
 private fun transformPadding(padding: String?): PaddingValues {
     val defaultPadding = PaddingValues(0.dp)
     return padding?.let {
-        // Padding and margin must be within [0, MAX_SPACING_DP], otherwise the layout fails.
-        val values = splitValues(it, paddingArraySize).map { v -> v.coerceIn(0.dp, MAX_SPACING_DP.dp) }
+        val values = splitValues(it, paddingArraySize).map(::boundSpacingDp)
         when (values.size) {
             1 -> PaddingValues(values[top])
             2 -> PaddingValues(values[end], values[top])
