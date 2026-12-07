@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Update Jetpack Compose BOM to 2026.05.01.
 
+## [2.1.1] - 2026-12-07
+
+### Fixed
+
+- Bound animated spacing and font weight
+- Restart the viewed timer when an offer becomes visible again
+
+### Changed
+
+- Add a version bump script
+- Bump the minor-and-patch group in /.github/workflows with 2 updates
+
 ## [2.1.0] - 2026-12-04
 
 ### Added
@@ -405,7 +417,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial implementation of UX Helper
 
-[unreleased]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.1.0...HEAD
+[unreleased]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.1.1...HEAD
+[2.1.1]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.1.0...2.1.1
 [2.1.0]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.9...2.1.0
 [2.0.9]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.8...2.0.9
 [2.0.8]: https://github.com/ROKT/rokt-ux-helper-android/compare/2.0.7...2.0.8
