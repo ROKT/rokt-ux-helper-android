@@ -1,5 +1,7 @@
 package com.rokt.roktux.viewmodel.variants
 
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import com.rokt.modelmapper.mappers.ModelMapper
 import com.rokt.modelmapper.uimodel.PluginModel
 import com.rokt.modelmapper.uimodel.SlotModel
@@ -13,7 +15,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.Before
@@ -182,6 +187,122 @@ class MarketingViewModelTest : BaseViewModelTest() {
         // Then
         assertThat(effects).hasSize(1)
         assertThat(effects[0]).isEqualTo(MarketingVariantContract.LayoutVariantEffect.SetSignalViewed(0))
+    }
+
+    @Test
+    fun `offer hidden within 1 second and shown again sends viewed after a further second`() = runTest(ioDispatcher) {
+        val effects = collectEffects()
+        val visible = LayoutContract.LayoutEvent.OfferVisibilityChanged(0, true)
+
+        viewModel.setEvent(visible)
+        advanceTimeBy(500)
+        viewModel.setEvent(visible.copy(visible = false))
+        advanceTimeBy(200)
+        viewModel.setEvent(visible)
+        advanceTimeBy(999)
+        runCurrent()
+        assertThat(effects).isEmpty()
+
+        advanceTimeBy(2)
+        runCurrent()
+        assertThat(effects).containsExactly(MarketingVariantContract.LayoutVariantEffect.SetSignalViewed(0))
+    }
+
+    @Test
+    fun `multiple quick hide and show cycles send viewed once after one stable second`() = runTest(ioDispatcher) {
+        val effects = collectEffects()
+        val visible = LayoutContract.LayoutEvent.OfferVisibilityChanged(0, true)
+
+        repeat(3) {
+            viewModel.setEvent(visible)
+            advanceTimeBy(300)
+            viewModel.setEvent(visible.copy(visible = false))
+            advanceTimeBy(100)
+        }
+        viewModel.setEvent(visible)
+        advanceTimeBy(999)
+        runCurrent()
+        assertThat(effects).isEmpty()
+
+        advanceTimeBy(3_000)
+        runCurrent()
+        assertThat(effects).containsExactly(MarketingVariantContract.LayoutVariantEffect.SetSignalViewed(0))
+    }
+
+    @Test
+    fun `repeated visible events do not delay viewed`() = runTest(ioDispatcher) {
+        val effects = collectEffects()
+        val visible = LayoutContract.LayoutEvent.OfferVisibilityChanged(0, true)
+
+        viewModel.setEvent(visible)
+        advanceTimeBy(600)
+        viewModel.setEvent(visible)
+        advanceTimeBy(401)
+        runCurrent()
+
+        assertThat(effects).containsExactly(MarketingVariantContract.LayoutVariantEffect.SetSignalViewed(0))
+    }
+
+    @Test
+    fun `visibility changes after viewed is sent do not send viewed again`() = runTest(ioDispatcher) {
+        val effects = collectEffects()
+        val visible = LayoutContract.LayoutEvent.OfferVisibilityChanged(0, true)
+
+        viewModel.setEvent(visible)
+        advanceTimeBy(1_001)
+        viewModel.setEvent(visible.copy(visible = false))
+        viewModel.setEvent(visible)
+        advanceTimeBy(5_000)
+        runCurrent()
+
+        assertThat(effects).containsExactly(MarketingVariantContract.LayoutVariantEffect.SetSignalViewed(0))
+    }
+
+    @Test
+    fun `user interaction during a restarted timer sends viewed once`() = runTest(ioDispatcher) {
+        val effects = collectEffects()
+        val visible = LayoutContract.LayoutEvent.OfferVisibilityChanged(0, true)
+
+        viewModel.setEvent(visible)
+        advanceTimeBy(300)
+        viewModel.setEvent(visible.copy(visible = false))
+        advanceTimeBy(100)
+        viewModel.setEvent(visible)
+        advanceTimeBy(500)
+        viewModel.setEvent(LayoutContract.LayoutEvent.UserInteracted)
+        runCurrent()
+        assertThat(effects).containsExactly(MarketingVariantContract.LayoutVariantEffect.SetSignalViewed(0))
+
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertThat(effects).containsExactly(MarketingVariantContract.LayoutVariantEffect.SetSignalViewed(0))
+    }
+
+    @Test
+    fun `clearing the view model cancels a pending viewed`() = runTest(ioDispatcher) {
+        val store = ViewModelStore()
+        val scopedViewModel = ViewModelProvider(
+            store,
+            MarketingViewModel.MarketingViewModelFactory(0, modelMapper, ioDispatcher, emptyMap()),
+        )[MarketingViewModel::class.java]
+        val effects = mutableListOf<MarketingVariantContract.LayoutVariantEffect>()
+        backgroundScope.launch { scopedViewModel.effect.collect { effects.add(it) } }
+        runCurrent()
+
+        scopedViewModel.setEvent(LayoutContract.LayoutEvent.OfferVisibilityChanged(0, true))
+        advanceTimeBy(500)
+        store.clear()
+        advanceTimeBy(5_000)
+        runCurrent()
+
+        assertThat(effects).isEmpty()
+    }
+
+    private fun TestScope.collectEffects(): List<MarketingVariantContract.LayoutVariantEffect> {
+        val effects = mutableListOf<MarketingVariantContract.LayoutVariantEffect>()
+        backgroundScope.launch { viewModel.effect.collect { effects.add(it) } }
+        runCurrent()
+        return effects
     }
 
     @Test

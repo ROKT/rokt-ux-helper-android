@@ -80,8 +80,11 @@ internal class MarketingViewModel(
     }
 
     private fun handleOfferVisibilityChanged(event: LayoutContract.LayoutEvent.OfferVisibilityChanged) {
-        offerViewedJob?.takeIf { !event.visible && it.isActive }?.cancel()
-        if (event.visible && offerViewedJob == null) {
+        if (!event.visible) {
+            // Clear the job so the next visible event starts a fresh one-second checkpoint.
+            offerViewedJob?.cancel()
+            offerViewedJob = null
+        } else if (offerViewedJob == null && !signalViewedSent.get()) {
             offerViewedJob = viewModelScope.launch(ioDispatcher) {
                 delay(VISIBILITY_CHECKPOINT_MILLIS)
                 if (signalViewedSent.compareAndSet(false, true)) {
