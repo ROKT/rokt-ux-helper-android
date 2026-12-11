@@ -16,7 +16,7 @@ plugins:
       ref: 1859338d7c2c2b873233505c751acbf09fb218d5 # main
       uri: https://github.com/ROKT/rokt-workflows
     - id: trunk
-      ref: v1.11.0
+      ref: d1e3af5752059371e206fe8f242b15d7f4205555 # v1.11.0
       uri: https://github.com/trunk-io/plugins
 # Many linters and tools depend on runtimes - configure them here. (https://docs.trunk.io/runtimes)
 runtimes:

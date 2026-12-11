@@ -10,6 +10,22 @@ const workflowPath = join(
     "../workflows/maintenance-trunk-upgrade.yml",
 );
 const workflow = readFileSync(workflowPath, "utf8");
+
+test("the scheduled upgrade does not update pinned plugin sources", () => {
+    const upgrade = workflow.match(
+        /^ {8}id: upgrade-trunk\r?\n {8}run: \|\r?\n((?:^(?: {10}[^\r\n]*|[ \t]*)\r?\n)+)/m,
+    )?.[1];
+    assert.ok(upgrade, "Expected the Trunk upgrade step's run block");
+    const commands = upgrade
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("#"));
+    assert.deepEqual(commands, [
+        '"${TRUNK_PATH:-trunk}" upgrade --no-progress -n cli check tools runtimes',
+        '"${TRUNK_PATH:-trunk}" daemon shutdown || true',
+    ]);
+});
+
 // Extract the literal block from the GitHub Script step, not a copy of its logic.
 const writerSteps = workflow
     .split(/^ {6}- /m)

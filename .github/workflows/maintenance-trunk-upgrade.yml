@@ -27,10 +27,15 @@ jobs:
         uses: trunk-io/trunk-action/setup@e1234e67a86010d61ddac8d8ebf4b783e2ffd2fa # v2.0.0
 
       - name: Run trunk upgrade
+        id: upgrade-trunk
+        run: |
+          # Update tools without changing the pinned plugin sources.
+          "${TRUNK_PATH:-trunk}" upgrade --no-progress -n cli check tools runtimes
+          "${TRUNK_PATH:-trunk}" daemon shutdown || true
+
+      - name: Capture the upgraded Trunk configuration
         id: run-upgrade
         run: |
-          "${TRUNK_PATH:-trunk}" upgrade --no-progress -n
-          "${TRUNK_PATH:-trunk}" daemon shutdown || true
           config=.trunk/trunk.yaml
           if [[ ! -f "$config" || -L "$config" ]]; then
             echo 'Expected a regular .trunk/trunk.yaml file' >&2
