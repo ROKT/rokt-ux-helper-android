@@ -1,11 +1,13 @@
 package com.rokt.modelmapper.model.txn
 
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.test.assertFailsWith
 
 class SelectResponseTest {
 
@@ -83,6 +85,18 @@ class SelectResponseTest {
         assertNull(response.pageContext)
         assertNull(response.plugins)
         assertNull(response.eventData)
+    }
+
+    @Test
+    fun `rejects an invalid outer layout in a selection response`() {
+        assertInvalidLayoutIsRejected("""{"outer_layout_schema":"[]"}""")
+    }
+
+    @Test
+    fun `rejects an invalid variant layout in a selection response`() {
+        assertInvalidLayoutIsRejected(
+            """{"slots":[{"layout_variant":{"layout_variant_schema":"[]"}}]}""",
+        )
     }
 
     @Test
@@ -203,6 +217,22 @@ class SelectResponseTest {
         val decoded = json.decodeFromString<SelectResponse>(json.encodeToString(original))
 
         assertEquals(original, decoded)
+    }
+
+    private fun assertInvalidLayoutIsRejected(config: String) {
+        fun decodeResponse(pluginConfig: String): SelectResponse {
+            val payload = """
+                {
+                  "session_id": "session-1",
+                  "session_token": { "token": "token-1", "expires_at": 0 },
+                  "plugins": [{ "plugin": { "config": $pluginConfig } }]
+                }
+            """.trimIndent()
+            return json.decodeFromString(payload)
+        }
+
+        assertEquals(SelectPluginConfig(), decodeResponse("{}").plugins?.single()?.plugin?.config)
+        assertFailsWith<SerializationException> { decodeResponse(config) }
     }
 
     private companion object {
