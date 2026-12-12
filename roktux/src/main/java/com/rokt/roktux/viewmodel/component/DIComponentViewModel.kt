@@ -3,12 +3,12 @@ package com.rokt.roktux.viewmodel.component
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.CreationExtras
-import coil3.ImageLoader
 import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.roktux.RoktViewState
 import com.rokt.roktux.di.layout.LayoutComponent
 import com.rokt.roktux.event.RoktPlatformEvent
 import com.rokt.roktux.event.RoktUxEvent
+import com.rokt.roktux.imagehandler.LayoutImageLoader
 import kotlinx.coroutines.CoroutineDispatcher
 
 internal class DIComponentViewModel(
@@ -19,7 +19,7 @@ internal class DIComponentViewModel(
     private val onUxEvent: (uxEvent: RoktUxEvent) -> Unit,
     private val onPlatformEvent: (platformEvents: List<RoktPlatformEvent>) -> Unit,
     private val onViewStateChange: (state: RoktViewState) -> Unit,
-    private val imageLoader: ImageLoader,
+    private val imageLoader: LayoutImageLoader,
     private val currentOffer: Int,
     private val customStates: Map<String, Int>,
     private val offerCustomStates: Map<String, Map<String, Int>>,
@@ -51,6 +51,11 @@ internal class DIComponentViewModel(
         ioDispatcher,
     )
 
+    override fun onCleared() {
+        imageLoader.shutdown()
+        super.onCleared()
+    }
+
     class DIComponentViewModelFactory(
         private val experienceResponse: String?,
         private val parsedExperienceResponse: SelectResponse?,
@@ -59,7 +64,7 @@ internal class DIComponentViewModel(
         private val uxEvent: (uxEvent: RoktUxEvent) -> Unit,
         private val platformEvent: (platformEvents: List<RoktPlatformEvent>) -> Unit,
         private val viewStateChange: (state: RoktViewState) -> Unit,
-        private val imageLoader: ImageLoader,
+        private val createImageLoader: () -> LayoutImageLoader,
         private val currentOffer: Int,
         private val customStates: Map<String, Int>,
         private val offerCustomStates: Map<String, Map<String, Int>>,
@@ -81,7 +86,7 @@ internal class DIComponentViewModel(
                     onUxEvent = uxEvent,
                     onPlatformEvent = platformEvent,
                     onViewStateChange = viewStateChange,
-                    imageLoader = imageLoader,
+                    imageLoader = createImageLoader(),
                     currentOffer = currentOffer,
                     customStates = customStates,
                     offerCustomStates = offerCustomStates,

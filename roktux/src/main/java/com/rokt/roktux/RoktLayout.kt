@@ -35,6 +35,7 @@ import com.rokt.roktux.di.layout.LocalFontFamilyProvider
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.event.RoktPlatformEventsWrapper
 import com.rokt.roktux.event.RoktUxEvent
+import com.rokt.roktux.imagehandler.forLayoutImages
 import com.rokt.roktux.logging.RoktUXLogger
 import com.rokt.roktux.utils.AnimationState
 import com.rokt.roktux.utils.InternalActivityResultContract
@@ -151,7 +152,6 @@ internal fun RoktLayout(
     val experienceHash = parsedExperienceResponse?.stableExperienceKey()
         ?: experienceResponse.orEmpty().hashCode().toString()
     val context = LocalContext.current
-    val imageLoader = roktUxConfig.imageHandlingStrategy.getImageLoader(context)
     var currentOffer by rememberSaveable(key = experienceHash) {
         roktUxConfig.viewStateConfig?.viewState?.offerIndex?.let { mutableIntStateOf(it) } ?: mutableIntStateOf(
             FIRST_OFFER_INDEX,
@@ -209,7 +209,9 @@ internal fun RoktLayout(
                     viewStateChange = { state ->
                         roktUxConfig.viewStateConfig?.viewStateChange?.invoke(state)
                     },
-                    imageLoader = imageLoader,
+                    createImageLoader = {
+                        roktUxConfig.imageHandlingStrategy.getImageLoader(context).forLayoutImages(context)
+                    },
                     currentOffer = currentOffer,
                     customStates = customState,
                     offerCustomStates = offerCustomStates,
