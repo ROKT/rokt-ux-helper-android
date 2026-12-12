@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.HorizontalPager
@@ -26,12 +25,13 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
@@ -67,9 +67,6 @@ internal class CarouselDistributionComponent(
         val focusRequester = remember { FocusRequester() }
         val coroutineScope = rememberCoroutineScope()
         var viewWidth by remember { mutableIntStateOf(0) }
-
-        val allChildrenHeights = remember { mutableStateOf<List<Dp>>(emptyList()) }
-        val maxHeight = remember { mutableStateOf(0.dp) }
 
         val viewableItems = getViewableItems(
             breakpointIndex = breakpointIndex,
@@ -134,8 +131,6 @@ internal class CarouselDistributionComponent(
             SubcomposeLayout(
                 modifier = Modifier.fillMaxWidth().boundedWidthWhenUnbounded(),
             ) { constraints ->
-                val measuredHeights = mutableListOf<Dp>()
-
                 // Calculate the actual available width for each page content
                 val totalHorizontalPadding = (
                     contentPadding.calculateStartPadding(layoutDirection) +
@@ -149,12 +144,11 @@ internal class CarouselDistributionComponent(
                     viewableItems = viewableItems,
                 )
 
-                // Create adjusted constraints that respect the actual available space per page
-                val adjustedConstraints = constraints.copy(
-                    maxWidth = availableWidthForContent.toInt(),
-                    minWidth = availableWidthForContent.toInt(),
-                )
+                val pageWidth = availableWidthForContent.toInt()
+                // Preserve the parent's height mode so percentage heights still wrap when it is unbounded.
+                val preMeasureConstraints = constraints.copy(minWidth = pageWidth, maxWidth = pageWidth)
 
+                var tallestPageHeight = 0
                 for (pageIndex in 0 until pagerState.pageCount) {
                     val subcomposables = subcompose(pageIndex) {
                         factory.CreateComposable(
@@ -167,19 +161,11 @@ internal class CarouselDistributionComponent(
                         ) { event -> }
                     }
 
-                    val placeable = subcomposables.firstOrNull()?.measure(adjustedConstraints)
-
-                    with(this) {
-                        placeable?.let {
-                            val viewHeight = it.height.toDp()
-                            measuredHeights.add(viewHeight)
-                        }
-                    }
+                    val placeable = subcomposables.firstOrNull()?.measure(preMeasureConstraints)
+                    tallestPageHeight = maxOf(tallestPageHeight, placeable?.height ?: 0)
                 }
 
-                allChildrenHeights.value = measuredHeights
-                maxHeight.value = measuredHeights.maxOrNull() ?: 0.dp
-
+                val equalizedHeight = tallestPageHeight
                 val pagerPlaceable = subcompose(pagerState) {
                     HorizontalPager(
                         modifier = modifierFactory
@@ -215,8 +201,12 @@ internal class CarouselDistributionComponent(
                     ) { page ->
                         factory.CreateComposable(
                             model = LayoutSchemaUiModel.MarketingUiModel(),
-                            modifier = Modifier
-                                .height(maxHeight.value),
+                            modifier = Modifier.layout { measurable, incomingConstraints ->
+                                val placeable = measurable.measure(
+                                    incomingConstraints.fixedCarouselPageHeight(equalizedHeight),
+                                )
+                                layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
+                            },
                             isPressed = isPressed,
                             offerState = offerState.copy(currentOfferIndex = page, viewableItems = viewableItems),
                             isDarkModeEnabled = isDarkModeEnabled,
@@ -249,6 +239,12 @@ internal class CarouselDistributionComponent(
             }
         }
     }
+}
+
+// Use the pager's actual page width: width and height share space in Compose Constraints.
+internal fun Constraints.fixedCarouselPageHeight(measuredHeight: Int): Constraints {
+    val height = measuredHeight.coerceIn(minHeight, maxHeight).coerceAtMost(Constraints.Infinity - 1)
+    return Constraints.fitPrioritizingWidth(minWidth, maxWidth, height, height)
 }
 
 @Composable

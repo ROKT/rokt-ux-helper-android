@@ -1,0 +1,80 @@
+{
+  "session_id": "",
+  "session_token": {
+    "token": "session-token",
+    "expires_at": 0
+  },
+  "page_instance_guid": "",
+  "page_context": {
+    "page_instance_guid": "",
+    "page_id": "",
+    "language": "en",
+    "is_page_detected": true,
+    "page_variant_name": "",
+    "token": ""
+  },
+  "plugins": [
+    {
+      "plugin": {
+        "id": "EmbeddedCarouselUnequalOffers",
+        "name": "EmbeddedCarouselUnequalOffers",
+        "target_element_selector": "Location1",
+        "config": {
+          "instance_guid": "carousel-instance",
+          "token": "token",
+          "outer_layout_schema": "{\"layout\":{\"type\":\"CarouselDistribution\",\"node\":{\"viewableItems\":[1],\"peekThroughSize\":[]}},\"display\":\"EMBEDDED\",\"settings\":{\"closeOnComplete\":true},\"breakpoints\":{}}",
+          "slots": [
+            {
+              "instance_guid": "slot-1",
+              "token": "token",
+              "layout_variant": {
+                "layout_variant_id": "layout-1",
+                "module_name": "standard-marketing",
+                "layout_variant_schema": "{\"type\":\"Column\",\"node\":{\"children\":[{\"type\":\"BasicText\",\"node\":{\"value\":\"Short offer\",\"styles\":{\"elements\":{\"own\":[{\"default\":{\"dimension\":{\"height\":{\"type\":\"percentage\",\"value\":50}}}}]}}}}]}}"
+              },
+              "offer": {
+                "campaign_id": "campaign-1",
+                "creative": {
+                  "referral_creative_id": "creative-1",
+                  "instance_guid": "creative-guid-1",
+                  "token": "token",
+                  "copy": {
+                    "creative.title": "Short offer"
+                  },
+                  "images": {},
+                  "links": {},
+                  "icons": {},
+                  "response_options_map": {}
+                }
+              }
+            },
+            {
+              "instance_guid": "slot-2",
+              "token": "token",
+              "layout_variant": {
+                "layout_variant_id": "layout-2",
+                "module_name": "standard-marketing",
+                "layout_variant_schema": "{\"type\":\"Column\",\"node\":{\"children\":[{\"type\":\"BasicText\",\"node\":{\"value\":\"Tall offer\",\"styles\":{\"elements\":{\"own\":[{\"default\":{\"dimension\":{\"height\":{\"type\":\"fixed\",\"value\":720}}}}]}}}}]}}"
+              },
+              "offer": {
+                "campaign_id": "campaign-2",
+                "creative": {
+                  "referral_creative_id": "creative-2",
+                  "instance_guid": "creative-guid-2",
+                  "token": "token",
+                  "copy": {
+                    "creative.title": "Tall offer"
+                  },
+                  "images": {},
+                  "links": {},
+                  "icons": {},
+                  "response_options_map": {}
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
