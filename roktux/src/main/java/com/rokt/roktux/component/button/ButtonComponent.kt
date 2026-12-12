@@ -3,7 +3,6 @@ package com.rokt.roktux.component.button
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
@@ -16,9 +15,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import com.rokt.modelmapper.uimodel.ButtonUiModel
+import com.rokt.roktux.component.BoundedScrollRow
 import com.rokt.roktux.component.LayoutUiModelFactory
 import com.rokt.roktux.component.ModifierFactory
 import com.rokt.roktux.component.findWrappedChild
+import com.rokt.roktux.component.scrollChildModifier
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 
@@ -47,7 +48,11 @@ internal fun ButtonComponent(
         index = breakpointIndex,
         isPressed = isPressed,
     )
-    Row(
+    BoundedScrollRow(
+        arrangement = container.horizontalArrangement,
+        alignment = BiasAlignment.Vertical(
+            container.alignmentBias,
+        ),
         modifier = modifier
             .clickable(
                 interactionSource = interactionSource,
@@ -68,29 +73,21 @@ internal fun ButtonComponent(
                     offerState = offerState,
                 ),
             ),
-        verticalAlignment = BiasAlignment.Vertical(
-            container.alignmentBias,
-        ),
-        horizontalArrangement = container.horizontalArrangement,
     ) {
         model.children.forEach { child ->
             child?.let {
                 val nonWhenChild = findWrappedChild(child)
-                var childModifier: Modifier = Modifier
-                modifierFactory.createContainerUiProperties(
+                val childContainer = modifierFactory.createContainerUiProperties(
                     containerProperties = nonWhenChild.containerProperties,
                     index = breakpointIndex,
                     isPressed = isPressed,
-                ).also { container ->
-                    container.weight?.let {
-                        childModifier = childModifier.then(Modifier.weight(it))
-                    }
-                    container.selfAlignmentBias?.let {
-                        childModifier = childModifier.then(Modifier.align(BiasAlignment.Vertical(it)))
-                    }
-                    if (ignoreChildrenForAccessibility) {
-                        childModifier = childModifier.semantics { hideFromAccessibility() }
-                    }
+                )
+                var childModifier = scrollChildModifier(
+                    childContainer.weight,
+                    childContainer.selfAlignmentBias,
+                )
+                if (ignoreChildrenForAccessibility) {
+                    childModifier = childModifier.semantics { hideFromAccessibility() }
                 }
                 CompositionLocalProvider(LocalIsButtonContent provides true) {
                     factory.CreateComposable(

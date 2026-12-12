@@ -1,6 +1,5 @@
 package com.rokt.roktux.component
 
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -49,54 +48,48 @@ internal class ColumnComponent(
         val groupContent = remember(model.accessibilityGrouped) {
             if (model.accessibilityGrouped) AccessibilityGroupContent() else null
         }
-        Column(
-            modifier = modifierFactory
-                .createModifier(
-                    modifierPropertiesList = model.ownModifiers,
-                    conditionalTransitionModifier = model.conditionalTransitionModifiers,
-                    breakpointIndex = breakpointIndex,
-                    isPressed = isPressed,
-                    isDarkModeEnabled = isDarkModeEnabled,
-                    offerState = offerState,
-                )
-                .then(modifier)
-                .then(
-                    // A group with nothing to read is left unmerged, so it never becomes an empty screen-reader stop.
-                    if (groupContent?.hasReadableContent == true &&
-                        !LocalIsButtonContent.current
-                    ) {
-                        Modifier.semantics(mergeDescendants = true) {}
-                    } else {
-                        Modifier
-                    },
-                )
-                .then(
-                    if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
-                        canUseIntrinsicSize
-                    ) {
-                        Modifier.boundedMinIntrinsicWidth()
-                    } else {
-                        Modifier
-                    },
-                )
-                .then(
-                    if (model.isScrollable) {
-                        Modifier.boundedHeightWhenUnbounded().verticalScroll(rememberScrollState())
-                    } else {
-                        Modifier
-                    },
-                ),
-            horizontalAlignment = BiasAlignment.Horizontal(
-                if (container.alignmentBias ==
-                    AlignmentUiModel.Stretch.bias
-                ) {
-                    AlignmentUiModel.Start.bias
+        val columnModifier = modifierFactory
+            .createModifier(
+                modifierPropertiesList = model.ownModifiers,
+                conditionalTransitionModifier = model.conditionalTransitionModifiers,
+                breakpointIndex = breakpointIndex,
+                isPressed = isPressed,
+                isDarkModeEnabled = isDarkModeEnabled,
+                offerState = offerState,
+            )
+            .then(modifier)
+            .then(
+                // A group with nothing to read is left unmerged, so it never becomes an empty screen-reader stop.
+                if (groupContent?.hasReadableContent == true && !LocalIsButtonContent.current) {
+                    Modifier.semantics(mergeDescendants = true) {}
                 } else {
-                    container.alignmentBias
+                    Modifier
                 },
-            ),
-            verticalArrangement = container.verticalArrangement,
-        ) {
+            )
+            .then(
+                if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
+                    canUseIntrinsicSize
+                ) {
+                    Modifier.boundedMinIntrinsicWidth()
+                } else {
+                    Modifier
+                },
+            )
+            .then(
+                if (model.isScrollable) {
+                    Modifier.boundedHeightWhenUnbounded().verticalScroll(rememberScrollState())
+                } else {
+                    Modifier
+                },
+            )
+        val alignment = BiasAlignment.Horizontal(
+            if (container.alignmentBias == AlignmentUiModel.Stretch.bias) {
+                AlignmentUiModel.Start.bias
+            } else {
+                container.alignmentBias
+            },
+        )
+        BoundedScrollColumn(container.verticalArrangement, alignment, modifier = columnModifier) {
             // Inside a group, children's semantics merge into one node, so icons must clear their glyph text.
             CompositionLocalProvider(
                 LocalInAccessibilityGroup provides (model.accessibilityGrouped || LocalInAccessibilityGroup.current),
@@ -104,29 +97,22 @@ internal class ColumnComponent(
             ) {
                 model.children.forEach { child ->
                     child?.let {
-                        val nonWhenChild = findWrappedChild(child)
-                        var childModifier: Modifier = Modifier
-                        modifierFactory.createContainerUiProperties(
-                            containerProperties = nonWhenChild.containerProperties,
+                        val childContainer = modifierFactory.createContainerUiProperties(
+                            containerProperties = findWrappedChild(child).containerProperties,
                             index = breakpointIndex,
                             isPressed = isPressed,
-                        ).also { childContainer ->
-                            childContainer.weight?.let {
-                                childModifier = childModifier.then(Modifier.weight(it))
-                            }
-                            childContainer.selfAlignmentBias?.let {
-                                if (it == AlignmentUiModel.Stretch.bias) {
-                                    anyStretchChild = true
-                                    if (canUseIntrinsicSize) {
-                                        childModifier = childModifier.then(Modifier.fillMaxWidth())
-                                    }
-                                } else {
-                                    childModifier = childModifier.then(Modifier.align(BiasAlignment.Horizontal(it)))
-                                }
-                            }
-                            if (container.alignmentBias == AlignmentUiModel.Stretch.bias && canUseIntrinsicSize) {
-                                childModifier = childModifier.then(Modifier.fillMaxWidth())
-                            }
+                        )
+                        val bias = childContainer.selfAlignmentBias
+                        val childStretches = bias == AlignmentUiModel.Stretch.bias
+                        if (childStretches) anyStretchChild = true
+                        var childModifier = scrollChildModifier(
+                            childContainer.weight,
+                            bias.takeUnless { childStretches },
+                        )
+                        if (canUseIntrinsicSize &&
+                            (childStretches || container.alignmentBias == AlignmentUiModel.Stretch.bias)
+                        ) {
+                            childModifier = childModifier.fillMaxWidth()
                         }
                         factory.CreateComposable(
                             model = child,

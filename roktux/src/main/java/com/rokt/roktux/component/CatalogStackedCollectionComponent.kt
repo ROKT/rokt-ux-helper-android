@@ -1,6 +1,5 @@
 package com.rokt.roktux.component
 
-import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,7 +39,15 @@ internal class CatalogStackedCollectionComponent(
             !model.hostsSubcomposition(offerLayoutsHostSubcomposition)
         }
 
-        Column(
+        BoundedScrollColumn(
+            arrangement = container.verticalArrangement,
+            alignment = BiasAlignment.Horizontal(
+                if (container.alignmentBias == AlignmentUiModel.Stretch.bias) {
+                    AlignmentUiModel.Start.bias
+                } else {
+                    container.alignmentBias
+                },
+            ),
             modifier = modifierFactory
                 .createModifier(
                     modifierPropertiesList = model.ownModifiers,
@@ -60,37 +67,21 @@ internal class CatalogStackedCollectionComponent(
                         Modifier
                     },
                 ),
-            horizontalAlignment = BiasAlignment.Horizontal(
-                if (container.alignmentBias ==
-                    AlignmentUiModel.Stretch.bias
-                ) {
-                    AlignmentUiModel.Start.bias
-                } else {
-                    container.alignmentBias
-                },
-            ),
-            verticalArrangement = container.verticalArrangement,
         ) {
             model.children.forEach { child ->
                 child?.let {
-                    val nonWhenChild = findWrappedChild(child)
-                    var childModifier: Modifier = Modifier
-                    modifierFactory.createContainerUiProperties(
-                        containerProperties = nonWhenChild.containerProperties,
+                    val childContainer = modifierFactory.createContainerUiProperties(
+                        containerProperties = findWrappedChild(child).containerProperties,
                         index = breakpointIndex,
                         isPressed = isPressed,
-                    ).also { container ->
-                        container.weight?.let {
-                            childModifier = childModifier.then(Modifier.weight(it))
-                        }
-                        container.selfAlignmentBias?.let {
-                            if (it == AlignmentUiModel.Stretch.bias) {
-                                anyStretchChild = true
-                            } else {
-                                childModifier = childModifier.then(Modifier.align(BiasAlignment.Horizontal(it)))
-                            }
-                        }
-                    }
+                    )
+                    val bias = childContainer.selfAlignmentBias
+                    val childStretches = bias == AlignmentUiModel.Stretch.bias
+                    if (childStretches) anyStretchChild = true
+                    val childModifier = scrollChildModifier(
+                        childContainer.weight,
+                        bias.takeUnless { childStretches },
+                    )
                     factory.CreateComposable(
                         model = child,
                         modifier = childModifier,

@@ -1,7 +1,7 @@
 package com.rokt.roktux.component
 
 import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
@@ -77,7 +78,9 @@ internal class GroupedDistributionComponent(
             )
         }
 
-        Column(
+        BoundedScrollColumn(
+            arrangement = Arrangement.Top,
+            alignment = Alignment.Start,
             modifier = modifierFactory
                 .createModifier(
                     modifierPropertiesList = model.ownModifiers,
@@ -118,7 +121,7 @@ internal class GroupedDistributionComponent(
                     OfferScopedViewModelStoreOwner(offerIndex = offerIndex, cache = storeCache) {
                         factory.CreateComposable(
                             model = LayoutSchemaUiModel.MarketingUiModel(),
-                            modifier = modifier,
+                            modifier = clearScrollChildModifier().then(modifier),
                             isPressed = isPressed,
                             offerState = offerState.copy(
                                 currentOfferIndex = offerIndex,

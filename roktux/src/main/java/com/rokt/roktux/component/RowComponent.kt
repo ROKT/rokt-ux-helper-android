@@ -1,7 +1,6 @@
 package com.rokt.roktux.component
 
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
@@ -46,54 +45,48 @@ internal class RowComponent(private val factory: LayoutUiModelFactory, private v
         val groupContent = remember(model.accessibilityGrouped) {
             if (model.accessibilityGrouped) AccessibilityGroupContent() else null
         }
-        Row(
-            modifier = modifierFactory
-                .createModifier(
-                    modifierPropertiesList = model.ownModifiers,
-                    conditionalTransitionModifier = model.conditionalTransitionModifiers,
-                    breakpointIndex = breakpointIndex,
-                    isPressed = isPressed,
-                    isDarkModeEnabled = isDarkModeEnabled,
-                    offerState = offerState,
-                )
-                .then(modifier)
-                .then(
-                    // A group with nothing to read is left unmerged, so it never becomes an empty screen-reader stop.
-                    if (groupContent?.hasReadableContent == true &&
-                        !LocalIsButtonContent.current
-                    ) {
-                        Modifier.semantics(mergeDescendants = true) {}
-                    } else {
-                        Modifier
-                    },
-                )
-                .then(
-                    if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
-                        canUseIntrinsicSize
-                    ) {
-                        Modifier.boundedMinIntrinsicHeight()
-                    } else {
-                        Modifier
-                    },
-                )
-                .then(
-                    if (model.isScrollable) {
-                        Modifier.boundedWidthWhenUnbounded().horizontalScroll(rememberScrollState())
-                    } else {
-                        Modifier
-                    },
-                ),
-            verticalAlignment = BiasAlignment.Vertical(
-                if (container.alignmentBias ==
-                    AlignmentUiModel.Stretch.bias
-                ) {
-                    AlignmentUiModel.Start.bias
+        val rowModifier = modifierFactory
+            .createModifier(
+                modifierPropertiesList = model.ownModifiers,
+                conditionalTransitionModifier = model.conditionalTransitionModifiers,
+                breakpointIndex = breakpointIndex,
+                isPressed = isPressed,
+                isDarkModeEnabled = isDarkModeEnabled,
+                offerState = offerState,
+            )
+            .then(modifier)
+            .then(
+                // A group with nothing to read is left unmerged, so it never becomes an empty screen-reader stop.
+                if (groupContent?.hasReadableContent == true && !LocalIsButtonContent.current) {
+                    Modifier.semantics(mergeDescendants = true) {}
                 } else {
-                    container.alignmentBias
+                    Modifier
                 },
-            ),
-            horizontalArrangement = container.horizontalArrangement,
-        ) {
+            )
+            .then(
+                if ((container.alignmentBias == AlignmentUiModel.Stretch.bias || anyStretchChild) &&
+                    canUseIntrinsicSize
+                ) {
+                    Modifier.boundedMinIntrinsicHeight()
+                } else {
+                    Modifier
+                },
+            )
+            .then(
+                if (model.isScrollable) {
+                    Modifier.boundedWidthWhenUnbounded().horizontalScroll(rememberScrollState())
+                } else {
+                    Modifier
+                },
+            )
+        val alignment = BiasAlignment.Vertical(
+            if (container.alignmentBias == AlignmentUiModel.Stretch.bias) {
+                AlignmentUiModel.Start.bias
+            } else {
+                container.alignmentBias
+            },
+        )
+        BoundedScrollRow(container.horizontalArrangement, alignment, modifier = rowModifier) {
             // Inside a group, children's semantics merge into one node, so icons must clear their glyph text.
             CompositionLocalProvider(
                 LocalInAccessibilityGroup provides (model.accessibilityGrouped || LocalInAccessibilityGroup.current),
@@ -101,29 +94,22 @@ internal class RowComponent(private val factory: LayoutUiModelFactory, private v
             ) {
                 model.children.forEach { child ->
                     child?.let {
-                        val nonWhenChild = findWrappedChild(child)
-                        var childModifier: Modifier = Modifier
-                        modifierFactory.createContainerUiProperties(
-                            containerProperties = nonWhenChild.containerProperties,
+                        val childContainer = modifierFactory.createContainerUiProperties(
+                            containerProperties = findWrappedChild(child).containerProperties,
                             index = breakpointIndex,
                             isPressed = isPressed,
-                        ).also { childContainer ->
-                            childContainer.weight?.let {
-                                childModifier = childModifier.then(Modifier.weight(it))
-                            }
-                            childContainer.selfAlignmentBias?.let {
-                                if (it == AlignmentUiModel.Stretch.bias) {
-                                    anyStretchChild = true
-                                    if (canUseIntrinsicSize) {
-                                        childModifier = childModifier.then(Modifier.fillMaxHeight())
-                                    }
-                                } else {
-                                    childModifier = childModifier.then(Modifier.align(BiasAlignment.Vertical(it)))
-                                }
-                            }
-                            if (container.alignmentBias == AlignmentUiModel.Stretch.bias && canUseIntrinsicSize) {
-                                childModifier = childModifier.then(Modifier.fillMaxHeight())
-                            }
+                        )
+                        val bias = childContainer.selfAlignmentBias
+                        val childStretches = bias == AlignmentUiModel.Stretch.bias
+                        if (childStretches) anyStretchChild = true
+                        var childModifier = scrollChildModifier(
+                            childContainer.weight,
+                            bias.takeUnless { childStretches },
+                        )
+                        if (canUseIntrinsicSize &&
+                            (childStretches || container.alignmentBias == AlignmentUiModel.Stretch.bias)
+                        ) {
+                            childModifier = childModifier.fillMaxHeight()
                         }
                         factory.CreateComposable(
                             model = child,
