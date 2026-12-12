@@ -18,6 +18,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import com.rokt.modelmapper.data.BindData
+import com.rokt.modelmapper.data.renderKey
 import com.rokt.modelmapper.hmap.HMap
 import com.rokt.network.model.PaymentProvider
 import com.rokt.network.model.TransitionSpeedSetting
@@ -38,7 +39,18 @@ sealed class LayoutSchemaUiModel(
         val conditionalTransitionTextStyling: ConditionalTransitionTextStyling?,
         val textStyles: ImmutableList<StateBlock<TextStylingUiProperties>>?,
         val value: BindData,
-    ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
+    ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is BasicTextUiModel) return false
+            return ownModifiers == other.ownModifiers &&
+                containerProperties == other.containerProperties &&
+                conditionalTransitionModifiers == other.conditionalTransitionModifiers &&
+                conditionalTransitionTextStyling == other.conditionalTransitionTextStyling &&
+                textStyles == other.textStyles &&
+                value.renderKey() == other.value.renderKey()
+        }
+    }
 
     data class RichTextUiModel(
         override val ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
@@ -49,7 +61,20 @@ sealed class LayoutSchemaUiModel(
         val linkStyles: ImmutableList<StateBlock<TextStylingUiProperties>>?,
         val openLinks: OpenLinks,
         val value: BindData,
-    ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
+    ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is RichTextUiModel) return false
+            return ownModifiers == other.ownModifiers &&
+                containerProperties == other.containerProperties &&
+                conditionalTransitionModifiers == other.conditionalTransitionModifiers &&
+                conditionalTransitionTextStyling == other.conditionalTransitionTextStyling &&
+                textStyles == other.textStyles &&
+                linkStyles == other.linkStyles &&
+                openLinks == other.openLinks &&
+                value.renderKey() == other.value.renderKey()
+        }
+    }
 
     data class ColumnUiModel(
         override val ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
@@ -612,13 +637,22 @@ sealed class WhenUiPredicate {
         WhenUiPredicate()
 
     data class PlaceholderTextValue(val condition: StringWhenUiCondition, val input: BindData, val value: String) :
-        WhenUiPredicate()
+        WhenUiPredicate() {
+        override fun equals(other: Any?): Boolean = other is PlaceholderTextValue &&
+            condition == other.condition && input.renderKey() == other.input.renderKey() && value == other.value
+    }
 
     data class PlaceholderTextLength(val condition: OrderableWhenUiCondition, val input: BindData, val value: String) :
-        WhenUiPredicate()
+        WhenUiPredicate() {
+        override fun equals(other: Any?): Boolean = other is PlaceholderTextLength &&
+            condition == other.condition && input.renderKey() == other.input.renderKey() && value == other.value
+    }
 
     data class PlaceholderNumeric(val condition: OrderableWhenUiCondition, val input: BindData, val value: String) :
-        WhenUiPredicate()
+        WhenUiPredicate() {
+        override fun equals(other: Any?): Boolean = other is PlaceholderNumeric &&
+            condition == other.condition && input.renderKey() == other.input.renderKey() && value == other.value
+    }
 }
 
 enum class OrderableWhenUiCondition {

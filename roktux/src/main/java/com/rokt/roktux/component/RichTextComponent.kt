@@ -44,7 +44,7 @@ import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.TextUiTransform
 import com.rokt.modelmapper.utils.boundTextFontSize
 import com.rokt.roktux.component.button.LocalIsButtonContent
-import com.rokt.roktux.utils.getValue
+import com.rokt.roktux.utils.getRichTextValue
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import java.util.Locale
@@ -78,7 +78,7 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        val value = model.value.getValue(offerState, offerState.viewableItems) ?: return
+        val value = model.value.getRichTextValue(offerState, offerState.viewableItems) ?: return
         val textStyleUiState = modifierFactory.createTextStyle(
             text = value,
             textStyles = model.textStyles,

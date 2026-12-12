@@ -40,9 +40,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.window.layout.WindowMetricsCalculator
 import com.rokt.modelmapper.data.BindData
+import com.rokt.modelmapper.data.DATA_CATALOG_RUNTIME_PREFIX
+import com.rokt.modelmapper.data.catalogRuntimePlaceholderRegex
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.utils.CURRENT_POSITION_PLACEHOLDER
 import com.rokt.modelmapper.utils.TOTAL_OFFERS_PLACEHOLDER
+import com.rokt.modelmapper.utils.escapeHtmlText
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.coroutines.Job
@@ -86,28 +89,47 @@ internal fun String.safeCapitalize(): String = replaceFirstChar {
     if (it.isLowerCase()) it.titlecase(Locale.ENGLISH) else it.toString()
 }
 
-internal fun BindData.getValue(offerState: OfferUiState, viewableItems: Int): String? = when (this) {
-    is BindData.Value -> this.text.replaceStates(
-        offerState.currentOfferIndex,
-        offerState.lastOfferIndex,
-        viewableItems,
-    ).replaceCatalogRuntimePlaceholders(
-        catalogRuntimeData = offerState.catalogRuntimeData,
-    )
+internal fun BindData.getValue(offerState: OfferUiState, viewableItems: Int): String? =
+    resolveValue(offerState, viewableItems, richText = false)
 
-    is BindData.State -> (offerState.currentOfferIndex + 1).toString()
+@JvmSynthetic
+internal fun BindData.getRichTextValue(offerState: OfferUiState, viewableItems: Int): String? =
+    resolveValue(offerState, viewableItems, richText = true)
 
-    else -> null
-}
+private fun BindData.resolveValue(offerState: OfferUiState, viewableItems: Int, richText: Boolean): String? {
+    if (this is BindData.State) return (offerState.currentOfferIndex + 1).toString()
+    if (this !is BindData.Value) return null
 
-private fun String.replaceCatalogRuntimePlaceholders(catalogRuntimeData: Map<String, String>): String {
-    if (!contains(DATA_CATALOG_RUNTIME_PREFIX)) return this
-    return catalogRuntimePlaceholderRegex.replace(this) { match ->
-        resolveCatalogRuntimePlaceholder(match.value, catalogRuntimeData)
+    val catalogRuntimeData = offerState.catalogRuntimeData
+    fun resolveStates(text: String): String =
+        text.replaceStates(offerState.currentOfferIndex, offerState.lastOfferIndex, viewableItems)
+
+    return render(
+        richText = richText,
+        catalogValue = { key ->
+            val resolvedKey = if ('%' in key) resolveStates(key) else key
+            catalogRuntimeData[resolvedKey]?.takeIf(String::isNotEmpty)
+        },
+    ) { template ->
+        resolveStates(template).replaceCatalogRuntimePlaceholders(catalogRuntimeData, richText)
     }
 }
 
-private fun resolveCatalogRuntimePlaceholder(token: String, catalogRuntimeData: Map<String, String>): String {
+private fun String.replaceCatalogRuntimePlaceholders(
+    catalogRuntimeData: Map<String, String>,
+    richText: Boolean,
+): String {
+    if (!contains(DATA_CATALOG_RUNTIME_PREFIX)) return this
+    return catalogRuntimePlaceholderRegex.replace(this) { match ->
+        resolveCatalogRuntimePlaceholder(match.value, catalogRuntimeData, richText)
+    }
+}
+
+private fun resolveCatalogRuntimePlaceholder(
+    token: String,
+    catalogRuntimeData: Map<String, String>,
+    richText: Boolean,
+): String {
     val chain = token.removePrefix("%^").removeSuffix("^%")
     if (!chain.contains(DATA_CATALOG_RUNTIME_PREFIX)) return token
     val parts = chain.split('|').map { it.trim() }
@@ -115,9 +137,8 @@ private fun resolveCatalogRuntimePlaceholder(token: String, catalogRuntimeData: 
     for (part in parts) {
         when {
             part.startsWith(DATA_CATALOG_RUNTIME_PREFIX) -> {
-                catalogRuntimeData[part.removePrefix(DATA_CATALOG_RUNTIME_PREFIX)]
-                    ?.takeIf { it.isNotEmpty() }
-                    ?.let { return it }
+                val label = catalogRuntimeData[part.removePrefix(DATA_CATALOG_RUNTIME_PREFIX)]
+                if (!label.isNullOrEmpty()) return if (richText) label.escapeHtmlText() else label
             }
 
             part.isNotEmpty() || fallback == null -> fallback = part
@@ -613,5 +634,3 @@ private tailrec fun <T> ReceiveChannel<T>.drainAll(
 }
 
 private const val COMPONENT_VISIBILITY_THRESHOLD_RATIO = 0.5f
-private const val DATA_CATALOG_RUNTIME_PREFIX = "DATA.catalogRuntime."
-private val catalogRuntimePlaceholderRegex = Regex("%\\^([a-zA-Z0-9 .|_$\\-]*)\\^%")

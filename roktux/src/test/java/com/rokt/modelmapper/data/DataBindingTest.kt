@@ -9,6 +9,7 @@ import com.rokt.modelmapper.uimodel.Address
 import com.rokt.modelmapper.uimodel.CatalogImageWrapperModel
 import com.rokt.modelmapper.uimodel.CatalogItemModel
 import com.rokt.modelmapper.uimodel.CreativeLink
+import com.rokt.modelmapper.uimodel.CreativeModel
 import com.rokt.modelmapper.uimodel.Module
 import com.rokt.modelmapper.uimodel.OfferImageModel
 import com.rokt.modelmapper.uimodel.OfferModel
@@ -19,6 +20,7 @@ import io.mockk.mockk
 import junit.framework.TestCase.assertTrue
 import junitparams.JUnitParamsRunner
 import junitparams.Parameters
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 import org.hamcrest.CoreMatchers.instanceOf
@@ -139,6 +141,39 @@ class DataBindingImplTest : MockkUnitTest() {
                 }
             },
         ).toImmutableList()
+    }
+
+    @Test
+    fun `binding passes only template slots to the render resolver`() {
+        val literalCopy = "Example: %^TOTAL_OFFERS^%"
+        val offerWithLiteralCopy = OfferModel(
+            campaignId = "example",
+            creative = CreativeModel(
+                referralCreativeId = "example",
+                instanceGuid = "example",
+                token = "",
+                responseOptions = persistentMapOf(),
+                copy = persistentMapOf("title" to literalCopy),
+                images = persistentMapOf(),
+                links = persistentMapOf("termsCondition" to CreativeLink("https://example.com", "Terms")),
+                icons = persistentMapOf(),
+            ),
+            catalogItems = persistentListOf(),
+        )
+        val value = dataBinding.bindValue(
+            "%^DATA.creativeCopy.title^% %^STATE.TotalOffers^% %^DATA.creativeLink.termsCondition^%",
+            offerModel = offerWithLiteralCopy,
+        )
+        check(value is BindData.Value)
+        val resolved = mutableListOf<String>()
+
+        val rendered = value.render { template ->
+            resolved.add(template)
+            template.replace("%^TOTAL_OFFERS^%", "3")
+        }
+
+        assertEquals(listOf("%^TOTAL_OFFERS^%"), resolved)
+        assertEquals("$literalCopy 3 <a href=\"https://example.com\">Terms</a>", rendered)
     }
 
     @Test
@@ -506,7 +541,7 @@ class DataBindingImplTest : MockkUnitTest() {
         val result = dataBinding.bindValue(text, offerModel = offer)
 
         // Assert
-        assertEquals(BindData.Value(text), result)
+        assertEquals(text, (result as BindData.Value).text)
     }
 
     @Test(timeout = 2000)
@@ -519,7 +554,7 @@ class DataBindingImplTest : MockkUnitTest() {
         val result = dataBinding.bindValue(text, offerModel = offer)
 
         // Assert
-        assertEquals(BindData.Value(text), result)
+        assertEquals(text, (result as BindData.Value).text)
     }
 
     @Test
@@ -528,7 +563,7 @@ class DataBindingImplTest : MockkUnitTest() {
         val result = dataBinding.bindValue("%^DATA.missing|fallback^%", offerModel = offer)
 
         // Assert
-        assertEquals(BindData.Value("fallback"), result)
+        assertEquals("fallback", (result as BindData.Value).text)
     }
 
     @Test
@@ -537,7 +572,7 @@ class DataBindingImplTest : MockkUnitTest() {
         val result = dataBinding.bindValue("%^DATA.x|a^b^%", offerModel = offer)
 
         // Assert - fallback text ends at the next caret, so this token is not a placeholder.
-        assertEquals(BindData.Value("%^DATA.x|a^b^%"), result)
+        assertEquals("%^DATA.x|a^b^%", (result as BindData.Value).text)
     }
 
     @Test
@@ -547,7 +582,7 @@ class DataBindingImplTest : MockkUnitTest() {
 
         // Assert - the unterminated token stays as text and does not swallow the token after it,
         // which resolves to its fallback.
-        assertEquals(BindData.Value("%^DATA.a|ok"), result)
+        assertEquals("%^DATA.a|ok", (result as BindData.Value).text)
     }
 
     @Test
