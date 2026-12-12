@@ -577,6 +577,7 @@ class ExperienceModelMapperImpl(
                     itemCount = minOf(offerModel?.catalogItems?.size ?: 0, MAX_STACKED_CATALOG_ITEMS),
                     responseContextKey = responseContextKey,
                     depth = frame.depth,
+                    inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                     scopeDropdowns = false,
                     collectionCache = collectionCache,
                     workStack = workStack,
@@ -591,6 +592,7 @@ class ExperienceModelMapperImpl(
                     itemCount = offerModel?.catalogItems?.size ?: 0,
                     responseContextKey = responseContextKey,
                     depth = frame.depth,
+                    inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                     scopeDropdowns = true,
                     collectionCache = collectionCache,
                     workStack = workStack,
@@ -616,6 +618,7 @@ class ExperienceModelMapperImpl(
                             itemIndex = itemIndex,
                             module = module,
                             depth = frame.depth + 1,
+                            inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                         ),
                     )
                 }
@@ -690,11 +693,17 @@ class ExperienceModelMapperImpl(
         itemCount: Int,
         responseContextKey: String?,
         depth: Int,
+        inCatalogCollectionTemplate: Boolean,
         scopeDropdowns: Boolean,
         collectionCache: Map<CatalogCollectionCacheKey, CachedCatalogCollection>,
         workStack: ArrayDeque<TransformFrame>,
         valueStack: ArrayDeque<MappedNode>,
     ) {
+        if (inCatalogCollectionTemplate) {
+            throw PluginLayoutBudgetExceededException(
+                "Nested catalog collections inside a collection template are not supported",
+            )
+        }
         val dropdownIndexBefore = nextCatalogDropdownAttributeIndex
         val cacheKey = CatalogCollectionCacheKey(
             nodeKey = IdentityNodeKey(node),
@@ -737,6 +746,7 @@ class ExperienceModelMapperImpl(
                     itemIndex = index,
                     module = Module.AddToCart,
                     depth = depth + 1,
+                    inCatalogCollectionTemplate = true,
                 ),
             )
             if (scope != null) {
@@ -767,6 +777,7 @@ class ExperienceModelMapperImpl(
                     itemIndex = frame.itemIndex,
                     module = frame.module,
                     depth = frame.depth + 1,
+                    inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                 ),
             )
         }
@@ -889,6 +900,7 @@ class ExperienceModelMapperImpl(
             val itemIndex: Int,
             val module: Module,
             val depth: Int,
+            val inCatalogCollectionTemplate: Boolean = false,
         ) : TransformFrame
 
         data class BuildContainer(val node: LayoutSchemaModel, val itemIndex: Int, val childCount: Int) : TransformFrame
