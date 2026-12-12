@@ -45,6 +45,7 @@ import com.rokt.modelmapper.uimodel.ResponseOptionModel
 import com.rokt.modelmapper.uimodel.SignalType
 import com.rokt.modelmapper.uimodel.SlotModel
 import com.rokt.modelmapper.uimodel.TransactionData
+import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
 import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.roktux.logging.RoktUXLogger
 import kotlinx.collections.immutable.ImmutableMap
@@ -91,6 +92,18 @@ class ExperienceModelMapperImpl(
 
     private fun SelectResponse.toExperienceModel(): ExperienceModel {
         val token = pageContext?.token ?: sessionToken.token
+        val nonNullPlugins = (plugins ?: emptyList()).mapNotNull { it.plugin }
+        val mappedPlugins = nonNullPlugins.mapIndexedNotNull { index, plugin ->
+            try {
+                plugin.toPluginModel()
+            } catch (e: PluginLayoutBudgetExceededException) {
+                if (index == 0) {
+                    throw e
+                }
+                RoktUXLogger.warning(error = e) { "Skipping plugin ${plugin.id.orEmpty()}: ${e.message}" }
+                null
+            }
+        }
         return ExperienceModel(
             sessionId = sessionId,
             token = token,
@@ -99,7 +112,7 @@ class ExperienceModelMapperImpl(
                 pageInstanceGuid = pageContext?.pageInstanceGuid ?: pageInstanceGuid,
                 token = token,
             ),
-            plugins = (plugins ?: emptyList()).mapNotNull { it.plugin?.toPluginModel() }.toImmutableList(),
+            plugins = mappedPlugins.toImmutableList(),
             // The v2 response carries no `options`; diagnostic events default on (matches
             // the previous SDK experience-response behaviour).
             options = OptionsModel(useDiagnosticEvents = true),
@@ -315,14 +328,14 @@ class ExperienceModelMapperImpl(
                     offerModel = offerModel,
                     module = Module.fromString(moduleName.orEmpty()),
                     allowDistribution = false,
-                )
+                ).uiModel
             },
         )
     }
 
     private fun transformOuterLayoutSchemaModel(layoutSchemaModel: LayoutSchemaModel): LayoutSchemaUiModel? {
         nextCatalogDropdownAttributeIndex = 0
-        return transformLayoutSchemaModel(layoutSchemaModel, allowDistribution = true)
+        return transformLayoutSchemaModel(layoutSchemaModel, allowDistribution = true).uiModel
     }
 
     private fun transformLayoutSchemaModel(
@@ -332,190 +345,503 @@ class ExperienceModelMapperImpl(
         itemIndex: Int = 0,
         module: Module = Module.StandardMarketing,
         allowDistribution: Boolean = false,
-    ): LayoutSchemaUiModel? = when (layoutSchemaModel) {
-        is LayoutSchemaModel.BasicText -> transformBasicText(layoutSchemaModel) { value ->
-            bindValue(value, responseContextKey, offerModel, itemIndex)
-        }
+    ): MappedNode {
+        val collectionCache = HashMap<CatalogCollectionCacheKey, CachedCatalogCollection>()
+        val workStack = ArrayDeque<TransformFrame>()
+        val valueStack = ArrayDeque<MappedNode>()
 
-        is LayoutSchemaModel.RichText -> transformRichText(layoutSchemaModel) { value ->
-            bindValue(value, responseContextKey, offerModel, itemIndex)
-        }
-
-        is LayoutSchemaModel.Column -> transformColumn(
-            layoutSchemaModel,
-            false,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.ScrollableColumn -> transformColumn(
-            layoutSchemaModel.toColumn(),
-            true,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.Row -> transformRow(
-            layoutSchemaModel,
-            false,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.ScrollableRow -> transformRow(
-            layoutSchemaModel.toRow(),
-            true,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.ZStack -> transformZStack(
-            layoutSchemaModel,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.ProgressIndicator -> transformProgressIndicator(layoutSchemaModel) { indicatorText ->
-            bindValue(indicatorText, responseContextKey, offerModel, itemIndex)
-        }
-
-        is LayoutSchemaModel.CreativeResponse -> transformCreativeResponse(
-            layoutSchemaModel,
-            offerModel,
-        ) { child, key ->
-            transformLayoutSchemaModel(child, offerModel, key, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.CloseButton -> transformCloseButton(
-            layoutSchemaModel,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.StaticLink -> transformStaticLink(
-            layoutSchemaModel,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.ToggleButtonStateTrigger -> transformToggleButtonStateTrigger(
-            layoutSchemaModel,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.ProgressControl -> transformProgressControl(
-            layoutSchemaModel,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.OneByOneDistribution -> {
-            require(allowDistribution) { "OneByOneDistribution is only allowed in outer layout" }
-            transformOneByOneDistribution(layoutSchemaModel)
-        }
-
-        is LayoutSchemaModel.GroupedDistribution -> {
-            require(allowDistribution) { "GroupedDistribution is only allowed in outer layout" }
-            transformGroupedDistribution(layoutSchemaModel)
-        }
-
-        is LayoutSchemaModel.CarouselDistribution -> {
-            require(allowDistribution) { "CarouselDistribution is only allowed in outer layout" }
-            transformCarouselDistribution(layoutSchemaModel)
-        }
-
-        is LayoutSchemaModel.Overlay -> transformOverlay(layoutSchemaModel) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.BottomSheet -> transformBottomSheet(layoutSchemaModel) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-        }
-
-        is LayoutSchemaModel.StaticImage -> transformStaticImage(layoutSchemaModel)
-
-        is LayoutSchemaModel.DataImage -> transformDataImage(layoutSchemaModel, offerModel, module, itemIndex)
-
-        is LayoutSchemaModel.When -> transformWhen(
-            layoutSchemaModel,
-            transformLayoutSchemaChildren = { child ->
-                transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
-            },
-            bindPlaceholderValue = { value ->
-                bindValue(value, responseContextKey, offerModel, itemIndex)
-            },
+        workStack.addLast(
+            TransformFrame.Enter(
+                node = layoutSchemaModel,
+                responseContextKey = responseContextKey,
+                itemIndex = itemIndex,
+                module = module,
+                depth = 0,
+            ),
         )
 
-        is LayoutSchemaModel.DataIcon -> transformDataIcon(layoutSchemaModel, offerModel, module, itemIndex)
+        while (workStack.isNotEmpty()) {
+            when (val frame = workStack.removeLast()) {
+                is TransformFrame.BeforeCollectionItem -> {
+                    nextCatalogDropdownAttributeIndex = frame.scope.dropdownIndexBefore
+                }
 
-        is LayoutSchemaModel.StaticIcon -> transformStaticIcon(layoutSchemaModel)
+                is TransformFrame.AfterCollectionItem -> {
+                    if (frame.scope.dropdownIndexAfterTemplate == null) {
+                        frame.scope.dropdownIndexAfterTemplate = nextCatalogDropdownAttributeIndex
+                    }
+                }
 
-        is LayoutSchemaModel.DataImageCarousel -> transformDataImageCarousel(
-            layoutSchemaModel,
-            offerModel,
+                is TransformFrame.BuildCollection -> {
+                    val mappedChildren = popChildren(valueStack, frame.itemCount)
+                    val maxRelativeDepth = mappedChildren.maxOfOrNull { it.maxRelativeDepth + 1 } ?: 0
+                    val uiModel: LayoutSchemaUiModel
+                    val stackedCost: Int
+                    when (val node = frame.node) {
+                        is LayoutSchemaModel.CatalogStackedCollection -> {
+                            var totalCost = addStackedCost(0, frame.itemCount)
+                            mappedChildren.forEach { child ->
+                                totalCost = addStackedCost(totalCost, child.stackedCost)
+                            }
+                            stackedCost = totalCost
+                            uiModel = transformCatalogStackedCollection(node, offerModel) { index, _, _ ->
+                                mappedChildren[index].uiModel
+                            }
+                        }
+
+                        is LayoutSchemaModel.CatalogCombinedCollection -> {
+                            stackedCost = mappedChildren.maxOfOrNull { it.stackedCost } ?: 0
+                            uiModel = transformCatalogCombinedCollection(node, offerModel) { index, _, _ ->
+                                mappedChildren[index].uiModel
+                            }
+                        }
+
+                        else -> error("Unexpected collection frame node: $node")
+                    }
+                    val scope = frame.scope
+                    if (scope != null) {
+                        val nextIndex = scope.dropdownIndexAfterTemplate ?: scope.dropdownIndexBefore
+                        nextCatalogDropdownAttributeIndex = nextIndex
+                    }
+                    collectionCache[frame.cacheKey] = CachedCatalogCollection(
+                        uiModel = uiModel,
+                        nextDropdownIndexAfter = nextCatalogDropdownAttributeIndex,
+                        stackedCost = stackedCost,
+                        maxRelativeDepth = maxRelativeDepth,
+                    )
+                    valueStack.addLast(
+                        MappedNode(
+                            uiModel = uiModel,
+                            stackedCost = stackedCost,
+                            maxRelativeDepth = maxRelativeDepth,
+                        ),
+                    )
+                }
+
+                is TransformFrame.BuildWhen -> {
+                    val mappedChildren = popChildren(valueStack, frame.childCount)
+                    var totalCost = 0
+                    var maxRelativeDepth = 0
+                    mappedChildren.forEach { child ->
+                        totalCost = addStackedCost(totalCost, child.stackedCost)
+                        maxRelativeDepth = maxOf(maxRelativeDepth, child.maxRelativeDepth + 1)
+                    }
+                    var childCursor = 0
+                    val uiModel = transformWhen(
+                        whenModel = frame.node,
+                        transformLayoutSchemaChildren = { mappedChildren[childCursor++].uiModel },
+                        bindPlaceholderValue = { value ->
+                            bindValue(value, frame.responseContextKey, offerModel, frame.itemIndex)
+                        },
+                    )
+                    valueStack.addLast(
+                        MappedNode(
+                            uiModel = uiModel,
+                            stackedCost = totalCost,
+                            maxRelativeDepth = maxRelativeDepth,
+                        ),
+                    )
+                }
+
+                is TransformFrame.BuildContainer -> {
+                    val mappedChildren = popChildren(valueStack, frame.childCount)
+                    var totalCost = 0
+                    var maxRelativeDepth = 0
+                    mappedChildren.forEach { child ->
+                        totalCost = addStackedCost(totalCost, child.stackedCost)
+                        maxRelativeDepth = maxOf(maxRelativeDepth, child.maxRelativeDepth + 1)
+                    }
+                    val uiModel = buildContainerUiModel(
+                        node = frame.node,
+                        offerModel = offerModel,
+                        mappedChildren = mappedChildren,
+                        itemIndex = frame.itemIndex,
+                    )
+                    valueStack.addLast(
+                        MappedNode(
+                            uiModel = uiModel,
+                            stackedCost = totalCost,
+                            maxRelativeDepth = maxRelativeDepth,
+                        ),
+                    )
+                }
+
+                is TransformFrame.Enter -> {
+                    handleEnterFrame(
+                        frame = frame,
+                        offerModel = offerModel,
+                        allowDistribution = allowDistribution,
+                        collectionCache = collectionCache,
+                        workStack = workStack,
+                        valueStack = valueStack,
+                    )
+                }
+            }
+        }
+
+        return valueStack.removeLast()
+    }
+
+    private fun handleEnterFrame(
+        frame: TransformFrame.Enter,
+        offerModel: OfferModel?,
+        allowDistribution: Boolean,
+        collectionCache: MutableMap<CatalogCollectionCacheKey, CachedCatalogCollection>,
+        workStack: ArrayDeque<TransformFrame>,
+        valueStack: ArrayDeque<MappedNode>,
+    ) {
+        if (frame.depth > MAX_LAYOUT_NESTING_DEPTH) {
+            throw PluginLayoutBudgetExceededException("Layout nesting depth exceeds maximum supported depth")
+        }
+        val node = frame.node
+        val responseContextKey = frame.responseContextKey
+        val itemIndex = frame.itemIndex
+        val module = frame.module
+
+        when (node) {
+            is LayoutSchemaModel.BasicText -> {
+                val mapped = transformBasicText(node) { value ->
+                    bindValue(value, responseContextKey, offerModel, itemIndex)
+                }
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.RichText -> {
+                val mapped = transformRichText(node) { value ->
+                    bindValue(value, responseContextKey, offerModel, itemIndex)
+                }
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.ProgressIndicator -> {
+                val mapped = transformProgressIndicator(node) { indicatorText ->
+                    bindValue(indicatorText, responseContextKey, offerModel, itemIndex)
+                }
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.OneByOneDistribution -> {
+                require(allowDistribution) { "OneByOneDistribution is only allowed in outer layout" }
+                valueStack.addLast(MappedNode(uiModel = transformOneByOneDistribution(node), stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.GroupedDistribution -> {
+                require(allowDistribution) { "GroupedDistribution is only allowed in outer layout" }
+                valueStack.addLast(MappedNode(uiModel = transformGroupedDistribution(node), stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.CarouselDistribution -> {
+                require(allowDistribution) { "CarouselDistribution is only allowed in outer layout" }
+                valueStack.addLast(MappedNode(uiModel = transformCarouselDistribution(node), stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.StaticImage -> {
+                valueStack.addLast(MappedNode(uiModel = transformStaticImage(node), stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.DataImage -> {
+                val mapped = transformDataImage(node, offerModel, module, itemIndex)
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.DataIcon -> {
+                val mapped = transformDataIcon(node, offerModel, module, itemIndex)
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.StaticIcon -> {
+                valueStack.addLast(MappedNode(uiModel = transformStaticIcon(node), stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.DataImageCarousel -> {
+                val mapped = transformDataImageCarousel(node, offerModel)
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.CatalogDropdown -> {
+                val mapped = transformCatalogDropdown(node, offerModel, nextCatalogDropdownAttributeIndex++)
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.CatalogImageGallery -> {
+                val mapped = transformCatalogImageGallery(node, offerModel, itemIndex, module)
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
+            }
+
+            is LayoutSchemaModel.SlideStateTrigger -> TODO("SlideStateTrigger mapping is not implemented")
+
+            is LayoutSchemaModel.CatalogStackedCollection -> {
+                scheduleCatalogCollection(
+                    node = node,
+                    template = node.node.template.toLayoutSchemaModel(),
+                    itemCount = minOf(offerModel?.catalogItems?.size ?: 0, MAX_STACKED_CATALOG_ITEMS),
+                    responseContextKey = responseContextKey,
+                    depth = frame.depth,
+                    scopeDropdowns = false,
+                    collectionCache = collectionCache,
+                    workStack = workStack,
+                    valueStack = valueStack,
+                )
+            }
+
+            is LayoutSchemaModel.CatalogCombinedCollection -> {
+                scheduleCatalogCollection(
+                    node = node,
+                    template = node.node.template.toLayoutSchemaModel(),
+                    itemCount = offerModel?.catalogItems?.size ?: 0,
+                    responseContextKey = responseContextKey,
+                    depth = frame.depth,
+                    scopeDropdowns = true,
+                    collectionCache = collectionCache,
+                    workStack = workStack,
+                    valueStack = valueStack,
+                )
+            }
+
+            is LayoutSchemaModel.When -> {
+                val children = node.node.children
+                workStack.addLast(
+                    TransformFrame.BuildWhen(
+                        node = node,
+                        responseContextKey = responseContextKey,
+                        itemIndex = itemIndex,
+                        childCount = children.size,
+                    ),
+                )
+                for (index in children.lastIndex downTo 0) {
+                    workStack.addLast(
+                        TransformFrame.Enter(
+                            node = children[index],
+                            responseContextKey = responseContextKey,
+                            itemIndex = itemIndex,
+                            module = module,
+                            depth = frame.depth + 1,
+                        ),
+                    )
+                }
+            }
+
+            is LayoutSchemaModel.Column -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.ScrollableColumn -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.Row -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.ScrollableRow -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.ZStack -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.CreativeResponse -> {
+                pushContainerFrames(node, node.node.children, node.node.responseKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.CloseButton -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.StaticLink -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.ToggleButtonStateTrigger -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.ProgressControl -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.Overlay -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.BottomSheet -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.CatalogResponseButton -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.CatalogDevicePayButton -> {
+                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+            }
+
+            is LayoutSchemaModel.AccessibilityGrouped -> {
+                val children = listOf(node.node.child.toLayoutSchemaModel())
+                pushContainerFrames(node, children, responseContextKey, frame, workStack)
+            }
+        }
+    }
+
+    private fun scheduleCatalogCollection(
+        node: LayoutSchemaModel,
+        template: LayoutSchemaModel,
+        itemCount: Int,
+        responseContextKey: String?,
+        depth: Int,
+        scopeDropdowns: Boolean,
+        collectionCache: Map<CatalogCollectionCacheKey, CachedCatalogCollection>,
+        workStack: ArrayDeque<TransformFrame>,
+        valueStack: ArrayDeque<MappedNode>,
+    ) {
+        val dropdownIndexBefore = nextCatalogDropdownAttributeIndex
+        val cacheKey = CatalogCollectionCacheKey(
+            nodeKey = IdentityNodeKey(node),
+            responseContextKey = responseContextKey,
+            dropdownIndexBefore = dropdownIndexBefore,
         )
+        val cached = collectionCache[cacheKey]
+        if (cached != null) {
+            if (depth + cached.maxRelativeDepth > MAX_LAYOUT_NESTING_DEPTH) {
+                throw PluginLayoutBudgetExceededException("Layout nesting depth exceeds maximum supported depth")
+            }
+            nextCatalogDropdownAttributeIndex = cached.nextDropdownIndexAfter
+            valueStack.addLast(
+                MappedNode(
+                    uiModel = cached.uiModel,
+                    stackedCost = cached.stackedCost,
+                    maxRelativeDepth = cached.maxRelativeDepth,
+                ),
+            )
+            return
+        }
 
-        is LayoutSchemaModel.CatalogStackedCollection -> transformCatalogStackedCollection(
-            layoutSchemaModel,
-            offerModel,
-        ) { index, catalogItemModule, child ->
-            transformLayoutSchemaModel(
-                child,
-                offerModel,
-                responseContextKey,
-                index,
-                catalogItemModule,
-                allowDistribution,
+        val scope = if (scopeDropdowns) CollectionDropdownScope(dropdownIndexBefore) else null
+        workStack.addLast(
+            TransformFrame.BuildCollection(
+                node = node,
+                cacheKey = cacheKey,
+                scope = scope,
+                itemCount = itemCount,
+            ),
+        )
+        for (index in itemCount - 1 downTo 0) {
+            if (scope != null) {
+                workStack.addLast(TransformFrame.AfterCollectionItem(scope))
+            }
+            workStack.addLast(
+                TransformFrame.Enter(
+                    node = template,
+                    responseContextKey = responseContextKey,
+                    itemIndex = index,
+                    module = Module.AddToCart,
+                    depth = depth + 1,
+                ),
+            )
+            if (scope != null) {
+                workStack.addLast(TransformFrame.BeforeCollectionItem(scope))
+            }
+        }
+    }
+
+    private fun pushContainerFrames(
+        node: LayoutSchemaModel,
+        children: List<LayoutSchemaModel>,
+        childResponseContextKey: String?,
+        frame: TransformFrame.Enter,
+        workStack: ArrayDeque<TransformFrame>,
+    ) {
+        workStack.addLast(
+            TransformFrame.BuildContainer(
+                node = node,
+                itemIndex = frame.itemIndex,
+                childCount = children.size,
+            ),
+        )
+        for (index in children.lastIndex downTo 0) {
+            workStack.addLast(
+                TransformFrame.Enter(
+                    node = children[index],
+                    responseContextKey = childResponseContextKey,
+                    itemIndex = frame.itemIndex,
+                    module = frame.module,
+                    depth = frame.depth + 1,
+                ),
             )
         }
+    }
 
-        is LayoutSchemaModel.CatalogCombinedCollection -> transformCatalogCombinedCollectionWithScopedDropdowns(
-            layoutSchemaModel,
-            offerModel,
-            responseContextKey,
-            allowDistribution,
-        )
-
-        is LayoutSchemaModel.CatalogResponseButton -> transformCatalogResponseButton(
-            layoutSchemaModel,
-            offerModel,
-            itemIndex,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+    private fun popChildren(valueStack: ArrayDeque<MappedNode>, count: Int): List<MappedNode> {
+        val children = ArrayList<MappedNode>(count)
+        repeat(count) {
+            children.add(valueStack.removeLast())
         }
+        children.reverse()
+        return children
+    }
 
-        is LayoutSchemaModel.AccessibilityGrouped -> transformLayoutSchemaModel(
-            layoutSchemaModel.node.child.toLayoutSchemaModel(),
-            offerModel,
-            responseContextKey,
-            itemIndex,
-            module,
-            allowDistribution,
-        )?.asAccessibilityGrouped()
-
-        is LayoutSchemaModel.CatalogDevicePayButton -> transformCatalogDevicePayButton(
-            layoutSchemaModel,
-            offerModel,
-            itemIndex,
-        ) { child ->
-            transformLayoutSchemaModel(child, offerModel, responseContextKey, itemIndex, module, allowDistribution)
+    private fun addStackedCost(base: Int, delta: Int): Int {
+        if (delta > MAX_STACKED_CATALOG_COMPOSITION_INSTANCES - base) {
+            throw PluginLayoutBudgetExceededException("Nested CatalogStackedCollection exceeds composition budget")
         }
+        return base + delta
+    }
 
-        is LayoutSchemaModel.CatalogDropdown -> transformCatalogDropdown(
-            layoutSchemaModel,
-            offerModel,
-            nextCatalogDropdownAttributeIndex++,
-        )
+    private fun buildContainerUiModel(
+        node: LayoutSchemaModel,
+        offerModel: OfferModel?,
+        mappedChildren: List<MappedNode>,
+        itemIndex: Int,
+    ): LayoutSchemaUiModel? {
+        var childCursor = 0
+        val nextChild: (LayoutSchemaModel) -> LayoutSchemaUiModel? = { mappedChildren[childCursor++].uiModel }
 
-        is LayoutSchemaModel.CatalogImageGallery -> transformCatalogImageGallery(
-            layoutSchemaModel,
-            offerModel,
-            itemIndex,
-            module,
-        )
+        return when (node) {
+            is LayoutSchemaModel.Column -> transformColumn(node, false, nextChild)
 
-        is LayoutSchemaModel.SlideStateTrigger -> TODO("SlideStateTrigger mapping is not implemented")
+            is LayoutSchemaModel.ScrollableColumn -> transformColumn(node.toColumn(), true, nextChild)
+
+            is LayoutSchemaModel.Row -> transformRow(node, false, nextChild)
+
+            is LayoutSchemaModel.ScrollableRow -> transformRow(node.toRow(), true, nextChild)
+
+            is LayoutSchemaModel.ZStack -> transformZStack(node, nextChild)
+
+            is LayoutSchemaModel.CreativeResponse -> transformCreativeResponse(node, offerModel) { _, _ ->
+                mappedChildren[childCursor++].uiModel
+            }
+
+            is LayoutSchemaModel.CloseButton -> transformCloseButton(node, nextChild)
+
+            is LayoutSchemaModel.StaticLink -> transformStaticLink(node, nextChild)
+
+            is LayoutSchemaModel.ToggleButtonStateTrigger -> transformToggleButtonStateTrigger(node, nextChild)
+
+            is LayoutSchemaModel.ProgressControl -> transformProgressControl(node, nextChild)
+
+            is LayoutSchemaModel.Overlay -> transformOverlay(node, nextChild)
+
+            is LayoutSchemaModel.BottomSheet -> transformBottomSheet(node, nextChild)
+
+            is LayoutSchemaModel.CatalogResponseButton -> transformCatalogResponseButton(
+                node,
+                offerModel,
+                itemIndex,
+                nextChild,
+            )
+
+            is LayoutSchemaModel.CatalogDevicePayButton -> transformCatalogDevicePayButton(
+                node,
+                offerModel,
+                itemIndex,
+                nextChild,
+            )
+
+            is LayoutSchemaModel.AccessibilityGrouped -> mappedChildren.firstOrNull()?.uiModel?.asAccessibilityGrouped()
+
+            else -> error("Unexpected container frame node: $node")
+        }
     }
 
     private fun bindValue(
@@ -527,40 +853,68 @@ class ExperienceModelMapperImpl(
 
     private var nextCatalogDropdownAttributeIndex = 0
 
-    private fun transformCatalogCombinedCollectionWithScopedDropdowns(
-        layoutSchemaModel: LayoutSchemaModel.CatalogCombinedCollection,
-        offerModel: OfferModel?,
-        responseContextKey: String?,
-        allowDistribution: Boolean,
-    ): LayoutSchemaUiModel.CatalogCombinedCollectionUiModel {
-        val dropdownIndexBeforeCollection = nextCatalogDropdownAttributeIndex
-        var dropdownIndexAfterTemplate: Int? = null
+    private class PluginLayoutBudgetExceededException(message: String) : IllegalArgumentException(message)
 
-        val result = transformCatalogCombinedCollection(
-            layoutSchemaModel,
-            offerModel,
-        ) { index, catalogItemModule, child ->
-            nextCatalogDropdownAttributeIndex = dropdownIndexBeforeCollection
-            transformLayoutSchemaModel(
-                child,
-                offerModel,
-                responseContextKey,
-                index,
-                catalogItemModule,
-                allowDistribution,
-            )
-                .also {
-                    if (dropdownIndexAfterTemplate == null) {
-                        dropdownIndexAfterTemplate = nextCatalogDropdownAttributeIndex
-                    }
-                }
-        }
+    private data class MappedNode(
+        val uiModel: LayoutSchemaUiModel?,
+        val stackedCost: Int,
+        val maxRelativeDepth: Int = 0,
+    )
 
-        nextCatalogDropdownAttributeIndex = dropdownIndexAfterTemplate ?: dropdownIndexBeforeCollection
-        return result
+    private class IdentityNodeKey(private val node: LayoutSchemaModel) {
+        override fun equals(other: Any?): Boolean = other is IdentityNodeKey && node === other.node
+
+        override fun hashCode(): Int = System.identityHashCode(node)
+    }
+
+    private data class CatalogCollectionCacheKey(
+        val nodeKey: IdentityNodeKey,
+        val responseContextKey: String?,
+        val dropdownIndexBefore: Int,
+    )
+
+    private data class CachedCatalogCollection(
+        val uiModel: LayoutSchemaUiModel,
+        val nextDropdownIndexAfter: Int,
+        val stackedCost: Int,
+        val maxRelativeDepth: Int,
+    )
+
+    private class CollectionDropdownScope(val dropdownIndexBefore: Int, var dropdownIndexAfterTemplate: Int? = null)
+
+    private sealed interface TransformFrame {
+        data class Enter(
+            val node: LayoutSchemaModel,
+            val responseContextKey: String?,
+            val itemIndex: Int,
+            val module: Module,
+            val depth: Int,
+        ) : TransformFrame
+
+        data class BuildContainer(val node: LayoutSchemaModel, val itemIndex: Int, val childCount: Int) : TransformFrame
+
+        data class BuildWhen(
+            val node: LayoutSchemaModel.When,
+            val responseContextKey: String?,
+            val itemIndex: Int,
+            val childCount: Int,
+        ) : TransformFrame
+
+        data class BeforeCollectionItem(val scope: CollectionDropdownScope) : TransformFrame
+
+        data class AfterCollectionItem(val scope: CollectionDropdownScope) : TransformFrame
+
+        data class BuildCollection(
+            val node: LayoutSchemaModel,
+            val cacheKey: CatalogCollectionCacheKey,
+            val scope: CollectionDropdownScope?,
+            val itemCount: Int,
+        ) : TransformFrame
     }
 
     companion object {
+        private const val MAX_STACKED_CATALOG_COMPOSITION_INSTANCES = 5_000
+        private const val MAX_LAYOUT_NESTING_DEPTH = 256
         private const val KEY_ID = "id"
         const val KEY_TOKEN = "token"
         private const val KEY_SHORT_LABEL = "shortLabel"

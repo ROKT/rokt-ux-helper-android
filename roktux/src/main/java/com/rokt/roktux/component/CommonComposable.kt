@@ -29,45 +29,62 @@ import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.WhenUiPredicate
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.ImmutableList
+import java.util.Collections
+import java.util.IdentityHashMap
 
 // Carousels and galleries measure through SubcomposeLayout, which cannot answer intrinsic size queries.
 // Distributions and layout variants count only when one of the experience's offer layouts holds one.
-internal fun LayoutSchemaUiModel.hostsSubcomposition(offerLayoutsHostSubcomposition: Boolean): Boolean = when (this) {
-    is LayoutSchemaUiModel.DataImageCarouselUiModel,
-    is LayoutSchemaUiModel.CatalogImageGalleryUiModel,
-    is LayoutSchemaUiModel.CarouselDistributionUiModel,
-    -> true
+internal fun LayoutSchemaUiModel.hostsSubcomposition(offerLayoutsHostSubcomposition: Boolean): Boolean {
+    val visited = Collections.newSetFromMap(IdentityHashMap<LayoutSchemaUiModel, Boolean>())
+    val stack = ArrayDeque<LayoutSchemaUiModel>()
+    stack.addLast(this)
+    while (stack.isNotEmpty()) {
+        val current = stack.removeLast()
+        if (!visited.add(current)) continue
+        when (current) {
+            is LayoutSchemaUiModel.DataImageCarouselUiModel,
+            is LayoutSchemaUiModel.CatalogImageGalleryUiModel,
+            is LayoutSchemaUiModel.CarouselDistributionUiModel,
+            -> return true
 
-    is LayoutSchemaUiModel.OneByOneDistributionUiModel,
-    is LayoutSchemaUiModel.GroupedDistributionUiModel,
-    is LayoutSchemaUiModel.MarketingUiModel,
-    -> offerLayoutsHostSubcomposition
+            is LayoutSchemaUiModel.OneByOneDistributionUiModel,
+            is LayoutSchemaUiModel.GroupedDistributionUiModel,
+            is LayoutSchemaUiModel.MarketingUiModel,
+            -> if (offerLayoutsHostSubcomposition) return true
 
-    is LayoutSchemaUiModel.RowUiModel -> children.anyHostsSubcomposition(offerLayoutsHostSubcomposition)
+            is LayoutSchemaUiModel.RowUiModel -> stack.pushNonNull(current.children)
 
-    is LayoutSchemaUiModel.ColumnUiModel -> children.anyHostsSubcomposition(offerLayoutsHostSubcomposition)
+            is LayoutSchemaUiModel.ColumnUiModel -> stack.pushNonNull(current.children)
 
-    is LayoutSchemaUiModel.BoxUiModel -> children.anyHostsSubcomposition(offerLayoutsHostSubcomposition)
+            is LayoutSchemaUiModel.BoxUiModel -> stack.pushNonNull(current.children)
 
-    is LayoutSchemaUiModel.WhenUiModel -> children.anyHostsSubcomposition(offerLayoutsHostSubcomposition)
+            is LayoutSchemaUiModel.WhenUiModel -> stack.pushNonNull(current.children)
 
-    is LayoutSchemaUiModel.CatalogStackedCollectionUiModel ->
-        children.anyHostsSubcomposition(offerLayoutsHostSubcomposition)
+            is LayoutSchemaUiModel.CatalogStackedCollectionUiModel -> stack.pushNonNull(current.children)
 
-    is ButtonUiModel -> children.anyHostsSubcomposition(offerLayoutsHostSubcomposition)
+            is ButtonUiModel -> stack.pushNonNull(current.children)
 
-    is LayoutSchemaUiModel.CatalogCombinedCollectionUiModel ->
-        childrenByCatalogItem.values.any { it.anyHostsSubcomposition(offerLayoutsHostSubcomposition) }
+            is LayoutSchemaUiModel.CatalogCombinedCollectionUiModel -> {
+                current.childrenByCatalogItem.values.forEach { children ->
+                    stack.pushNonNull(children)
+                }
+            }
 
-    is LayoutSchemaUiModel.OverlayUiModel -> child.hostsSubcomposition(offerLayoutsHostSubcomposition)
+            is LayoutSchemaUiModel.OverlayUiModel -> stack.addLast(current.child)
 
-    is LayoutSchemaUiModel.BottomSheetUiModel -> child.hostsSubcomposition(offerLayoutsHostSubcomposition)
+            is LayoutSchemaUiModel.BottomSheetUiModel -> stack.addLast(current.child)
 
-    else -> false
+            else -> Unit
+        }
+    }
+    return false
 }
 
-private fun List<LayoutSchemaUiModel?>.anyHostsSubcomposition(offerLayoutsHostSubcomposition: Boolean) =
-    any { it?.hostsSubcomposition(offerLayoutsHostSubcomposition) == true }
+private fun ArrayDeque<LayoutSchemaUiModel>.pushNonNull(children: List<LayoutSchemaUiModel?>) {
+    for (index in children.lastIndex downTo 0) {
+        children[index]?.let { addLast(it) }
+    }
+}
 
 // Whether any offer layout of the experience hosts subcomposition. Without a provider every distribution counts.
 internal val LocalOfferLayoutsHostSubcomposition = compositionLocalOf { true }

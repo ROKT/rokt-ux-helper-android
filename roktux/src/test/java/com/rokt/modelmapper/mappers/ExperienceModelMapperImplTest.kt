@@ -2,12 +2,23 @@ package com.rokt.modelmapper.mappers
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.rokt.core.testutils.TestJsonLoader
+import com.rokt.modelmapper.data.BindData
 import com.rokt.modelmapper.data.DataBindingImpl
+import com.rokt.modelmapper.model.txn.SelectCatalogItem
 import com.rokt.modelmapper.model.txn.SelectResponse
+import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
+import com.rokt.network.model.BasicTextModel
+import com.rokt.network.model.CatalogCombinedCollectionLayoutSchemaTemplateNode
+import com.rokt.network.model.CatalogCombinedCollectionModel
+import com.rokt.network.model.CatalogStackedCollectionLayoutSchemaTemplateNode
+import com.rokt.network.model.CatalogStackedCollectionModel
+import com.rokt.network.model.ColumnModel
 import com.rokt.network.model.LayoutDisplayPreset
 import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.network.model.LayoutSettings
 import com.rokt.network.model.RootSchemaModel
+import com.rokt.network.model.WhenPredicate
 import com.rokt.roktux.utils.getBreakpointIndex
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
@@ -17,6 +28,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -184,5 +196,548 @@ class ExperienceModelMapperImplTest {
                 result.exceptionOrNull() is IllegalArgumentException,
             )
         }
+    }
+
+    @Test
+    fun `transformResponse reuses nested CatalogStackedCollection templates within composition budget`() {
+        val catalogItems = List(25) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val titleText = LayoutSchemaModel.BasicText(BasicTextModel(value = "%^DATA.catalogItem.title^%"))
+        val inner = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = listOf(titleText),
+                    ),
+                ),
+            ),
+        )
+        val outer = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = listOf(titleText, inner),
+                    ),
+                ),
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = outer, catalogItems = catalogItems)
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+        val root = mapped.plugins.first().slots.first().layoutVariant?.layoutVariantSchema
+            as LayoutSchemaUiModel.CatalogStackedCollectionUiModel
+
+        assertEquals(MAX_STACKED_CATALOG_ITEMS, root.children.size)
+        val firstChildColumn = root.children[0] as LayoutSchemaUiModel.ColumnUiModel
+        val lastChildColumn = root.children[MAX_STACKED_CATALOG_ITEMS - 1] as LayoutSchemaUiModel.ColumnUiModel
+        assertEquals(
+            BindData.Value("Item 0"),
+            (firstChildColumn.children[0] as LayoutSchemaUiModel.BasicTextUiModel).value,
+        )
+        assertEquals(
+            BindData.Value("Item ${MAX_STACKED_CATALOG_ITEMS - 1}"),
+            (lastChildColumn.children[0] as LayoutSchemaUiModel.BasicTextUiModel).value,
+        )
+        assertSame(firstChildColumn.children[1], lastChildColumn.children[1])
+
+        val sharedInner = lastChildColumn.children[1] as LayoutSchemaUiModel.CatalogStackedCollectionUiModel
+        assertEquals(MAX_STACKED_CATALOG_ITEMS, sharedInner.children.size)
+        val firstInnerColumn = sharedInner.children[0] as LayoutSchemaUiModel.ColumnUiModel
+        val lastInnerColumn = sharedInner.children[MAX_STACKED_CATALOG_ITEMS - 1] as LayoutSchemaUiModel.ColumnUiModel
+        assertEquals(
+            BindData.Value("Item 0"),
+            (firstInnerColumn.children.single() as LayoutSchemaUiModel.BasicTextUiModel).value,
+        )
+        assertEquals(
+            BindData.Value("Item ${MAX_STACKED_CATALOG_ITEMS - 1}"),
+            (lastInnerColumn.children.single() as LayoutSchemaUiModel.BasicTextUiModel).value,
+        )
+    }
+
+    @Test
+    fun `transformResponse rejects deeply nested CatalogStackedCollection exceeding composition budget`() {
+        val catalogItems = List(25) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        var current: LayoutSchemaModel = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+        )
+        repeat(6) {
+            current = LayoutSchemaModel.CatalogStackedCollection(
+                CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                    styles = null,
+                    template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                        ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                            styles = null,
+                            children = listOf(current),
+                        ),
+                    ),
+                ),
+            )
+        }
+
+        val response = responseWithFirstSlot(schema = current, catalogItems = catalogItems)
+        val result = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse()
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun `transformResponse preserves sequential dropdown indices across CatalogStackedCollection items`() {
+        val catalogItems = List(3) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val dropdown = json.decodeFromString<LayoutSchemaModel>("""{"type":"CatalogDropdown","node":{}}""")
+        val stacked = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = listOf(dropdown),
+                    ),
+                ),
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = stacked, catalogItems = catalogItems)
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+        val root = mapped.plugins.first().slots.first().layoutVariant?.layoutVariantSchema
+            as LayoutSchemaUiModel.CatalogStackedCollectionUiModel
+
+        val indices = root.children.map { child ->
+            val column = child as LayoutSchemaUiModel.ColumnUiModel
+            (column.children.single() as LayoutSchemaUiModel.CatalogDropdownUiModel).attributeIndex
+        }
+        assertEquals(listOf(0, 1, 2), indices)
+    }
+
+    @Test
+    fun `transformResponse reuses nested CatalogCombinedCollection templates without truncating items`() {
+        val catalogItems = List(25) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val titleText = LayoutSchemaModel.BasicText(BasicTextModel(value = "%^DATA.catalogItem.title^%"))
+        var inner: LayoutSchemaModel = titleText
+        repeat(5) {
+            inner = LayoutSchemaModel.CatalogCombinedCollection(
+                CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                    styles = null,
+                    template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                        ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                            styles = null,
+                            children = listOf(inner),
+                        ),
+                    ),
+                ),
+            )
+        }
+        val outer = LayoutSchemaModel.CatalogCombinedCollection(
+            CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = listOf(titleText, inner),
+                    ),
+                ),
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = outer, catalogItems = catalogItems)
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+        val root = mapped.plugins.first().slots.first().layoutVariant?.layoutVariantSchema
+            as LayoutSchemaUiModel.CatalogCombinedCollectionUiModel
+
+        assertEquals((0 until 25).toSet(), root.childrenByCatalogItem.keys)
+        val firstChildColumn = root.childrenByCatalogItem[0]?.single() as LayoutSchemaUiModel.ColumnUiModel
+        val lastChildColumn = root.childrenByCatalogItem[24]?.single() as LayoutSchemaUiModel.ColumnUiModel
+        assertEquals(
+            BindData.Value("Item 0"),
+            (firstChildColumn.children[0] as LayoutSchemaUiModel.BasicTextUiModel).value,
+        )
+        assertEquals(
+            BindData.Value("Item 24"),
+            (lastChildColumn.children[0] as LayoutSchemaUiModel.BasicTextUiModel).value,
+        )
+        assertSame(firstChildColumn.children[1], lastChildColumn.children[1])
+
+        var innermost = lastChildColumn.children[1] as LayoutSchemaUiModel.CatalogCombinedCollectionUiModel
+        repeat(4) {
+            val column = innermost.childrenByCatalogItem[24]?.single() as LayoutSchemaUiModel.ColumnUiModel
+            innermost = column.children.single() as LayoutSchemaUiModel.CatalogCombinedCollectionUiModel
+        }
+        listOf(0, 12, 24).forEach { variantIndex ->
+            val leafColumn = innermost.childrenByCatalogItem[variantIndex]?.single()
+                as LayoutSchemaUiModel.ColumnUiModel
+            assertEquals(
+                BindData.Value("Item $variantIndex"),
+                (leafColumn.children.single() as LayoutSchemaUiModel.BasicTextUiModel).value,
+            )
+        }
+    }
+
+    @Test
+    fun `transformResponse rejects sibling nested CatalogStackedCollections exceeding aggregate budget`() {
+        val catalogItems = List(25) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val innerStack = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+                ),
+            ),
+        )
+        val outerStack = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = List(13) { innerStack },
+                    ),
+                ),
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = outerStack, catalogItems = catalogItems)
+        val result = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse()
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(result.exceptionOrNull()?.message?.contains("composition budget") == true)
+    }
+
+    @Test
+    fun `transformResponse keeps valid first plugin when a later plugin exceeds stacked budget`() {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val catalogItems = List(25) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        var excessive: LayoutSchemaModel = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+        )
+        repeat(4) {
+            excessive = LayoutSchemaModel.CatalogStackedCollection(
+                CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                    styles = null,
+                    template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                        ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = listOf(excessive)),
+                    ),
+                ),
+            )
+        }
+        val firstPlugin = baseResponse.plugins!!.first()
+        val secondPlugin = firstPlugin.copy(
+            plugin = firstPlugin.plugin!!.copy(
+                id = "second-plugin",
+                config = firstPlugin.plugin!!.config!!.copy(
+                    slots = firstPlugin.plugin!!.config!!.slots.mapIndexed { index, slot ->
+                        if (index == 0) {
+                            slot.copy(
+                                offer = slot.offer?.copy(catalogItems = catalogItems),
+                                layoutVariant = slot.layoutVariant?.copy(layoutVariantSchema = excessive),
+                            )
+                        } else {
+                            slot
+                        }
+                    },
+                ),
+            ),
+        )
+        val multiPluginResponse = baseResponse.copy(plugins = listOf(firstPlugin, secondPlugin))
+
+        val mapped = ExperienceModelMapperImpl(null, multiPluginResponse, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+
+        assertEquals(1, mapped.plugins.size)
+        assertEquals(firstPlugin.plugin!!.id, mapped.plugins.first().id)
+    }
+
+    @Test
+    fun `transformResponse fails when first plugin exceeds stacked budget even if a later plugin is valid`() {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val catalogItems = List(25) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        var excessive: LayoutSchemaModel = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+        )
+        repeat(4) {
+            excessive = LayoutSchemaModel.CatalogStackedCollection(
+                CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                    styles = null,
+                    template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                        ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = listOf(excessive)),
+                    ),
+                ),
+            )
+        }
+        val validPlugin = baseResponse.plugins!!.first()
+        val failingFirstPlugin = validPlugin.copy(
+            plugin = validPlugin.plugin!!.copy(
+                id = "first-failing-plugin",
+                config = validPlugin.plugin!!.config!!.copy(
+                    slots = validPlugin.plugin!!.config!!.slots.mapIndexed { index, slot ->
+                        if (index == 0) {
+                            slot.copy(
+                                offer = slot.offer?.copy(catalogItems = catalogItems),
+                                layoutVariant = slot.layoutVariant?.copy(layoutVariantSchema = excessive),
+                            )
+                        } else {
+                            slot
+                        }
+                    },
+                ),
+            ),
+        )
+        val multiPluginResponse = baseResponse.copy(plugins = listOf(failingFirstPlugin, validPlugin))
+
+        val result = ExperienceModelMapperImpl(null, multiPluginResponse, DataBindingImpl()).transformResponse()
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun `transformResponse rejects layouts exceeding maximum nesting depth`() {
+        var current: LayoutSchemaModel = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+        )
+        repeat(300) {
+            current = LayoutSchemaModel.Column(
+                ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = listOf(current)),
+            )
+        }
+
+        val response = responseWithFirstSlot(schema = current, catalogItems = emptyList())
+        val result = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse()
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun `transformResponse enforces nesting depth limit when reusing a cached collection deeper in the tree`() {
+        val catalogItems = listOf(
+            SelectCatalogItem(catalogItemId = "item-0", title = "Item 0"),
+        )
+        val titleText = LayoutSchemaModel.BasicText(BasicTextModel(value = "%^DATA.catalogItem.title^%"))
+        val sharedCollection = LayoutSchemaModel.CatalogCombinedCollection(
+            CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = listOf(titleText),
+                    ),
+                ),
+            ),
+        )
+
+        val atLimitResponse = responseWithFirstSlot(
+            schema = schemaWithCachedCollectionReusedAtDepth(sharedCollection, wrapperColumns = 253),
+            catalogItems = catalogItems,
+        )
+        val atLimitResult = ExperienceModelMapperImpl(null, atLimitResponse, DataBindingImpl()).transformResponse()
+        assertTrue(atLimitResult.isSuccess)
+
+        val overLimitResponse = responseWithFirstSlot(
+            schema = schemaWithCachedCollectionReusedAtDepth(sharedCollection, wrapperColumns = 254),
+            catalogItems = catalogItems,
+        )
+        val overLimitResult = ExperienceModelMapperImpl(null, overLimitResponse, DataBindingImpl()).transformResponse()
+        assertTrue(overLimitResult.isFailure)
+        assertTrue(overLimitResult.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun `transformResponse allows OneByOne sequential slots whose combined stacked cost exceeds single-slot budget`() {
+        val catalogItems = List(20) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val innerStack = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+                ),
+            ),
+        )
+        val twoLevelStack = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = listOf(innerStack)),
+                ),
+            ),
+        )
+        val oneByOneOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}""",
+        )
+
+        val response = responseWithMultiSlots(
+            outerLayout = oneByOneOuter,
+            slotCount = 13,
+            slotSchema = twoLevelStack,
+            catalogItems = catalogItems,
+        )
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+
+        assertEquals(13, mapped.plugins.first().slots.size)
+    }
+
+    @Test
+    fun `transformResponse allows GroupedDistribution with viewableItems 1 and thirteen stacked slots`() {
+        val catalogItems = List(20) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val innerStack = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+                ),
+            ),
+        )
+        val twoLevelStack = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = listOf(innerStack)),
+                ),
+            ),
+        )
+        val groupedSingleOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"GroupedDistribution","node":{"viewableItems":[1],""" +
+                """"transition":{"type":"FadeInOut","settings":{"duration":0}}}}""",
+        )
+
+        val response = responseWithMultiSlots(
+            outerLayout = groupedSingleOuter,
+            slotCount = 13,
+            slotSchema = twoLevelStack,
+            catalogItems = catalogItems,
+        )
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+
+        assertEquals(13, mapped.plugins.first().slots.size)
+    }
+
+    @Test
+    fun `transformResponse allows six theme and breakpoint When branches with nested stacks within budget`() {
+        val catalogItems = List(20) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val branchJson = listOf("small", "medium", "large").flatMap { bp ->
+            listOf(true, false).map { dark ->
+                """{"type":"When","node":{"predicates":[""" +
+                    """{"type":"DarkMode","predicate":{"condition":"is","value":$dark}},""" +
+                    """{"type":"Breakpoint","predicate":{"condition":"is","value":"$bp"}}],""" +
+                    """"children":[{"type":"CatalogStackedCollection","node":""" +
+                    """{"template":{"type":"Column","node":{"children":[]}}}}]}}"""
+            }
+        }
+        val branches = branchJson.map { json.decodeFromString<LayoutSchemaModel>(it) }
+        val outerStack = LayoutSchemaModel.CatalogStackedCollection(
+            CatalogStackedCollectionModel<CatalogStackedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogStackedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = branches),
+                ),
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = outerStack, catalogItems = catalogItems)
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+
+        assertEquals(1, mapped.plugins.size)
+    }
+
+    private fun responseWithMultiSlots(
+        outerLayout: LayoutSchemaModel,
+        slotCount: Int,
+        slotSchema: LayoutSchemaModel,
+        catalogItems: List<SelectCatalogItem>,
+    ): SelectResponse {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+            val plugin = selectPlugin.plugin ?: return@map selectPlugin
+            val config = plugin.config ?: return@map selectPlugin
+            val templateSlot = config.slots.first()
+            val updatedSlots = List(slotCount) { index ->
+                templateSlot.copy(
+                    instanceGuid = "slot-$index",
+                    offer = templateSlot.offer?.copy(catalogItems = catalogItems),
+                    layoutVariant = templateSlot.layoutVariant?.copy(layoutVariantSchema = slotSchema),
+                )
+            }
+            selectPlugin.copy(
+                plugin = plugin.copy(
+                    config = config.copy(
+                        outerLayoutSchema = config.outerLayoutSchema?.copy(layout = outerLayout),
+                        slots = updatedSlots,
+                    ),
+                ),
+            )
+        }
+        return baseResponse.copy(plugins = updatedPlugins)
+    }
+
+    private fun schemaWithCachedCollectionReusedAtDepth(
+        sharedCollection: LayoutSchemaModel,
+        wrapperColumns: Int,
+    ): LayoutSchemaModel {
+        var deep: LayoutSchemaModel = sharedCollection
+        repeat(wrapperColumns) {
+            deep = LayoutSchemaModel.Column(
+                ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                    styles = null,
+                    children = listOf(deep),
+                ),
+            )
+        }
+        return LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                styles = null,
+                children = listOf(sharedCollection, deep),
+            ),
+        )
+    }
+
+    private fun responseWithFirstSlot(
+        schema: LayoutSchemaModel,
+        catalogItems: List<SelectCatalogItem>,
+    ): SelectResponse {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+            val plugin = selectPlugin.plugin ?: return@map selectPlugin
+            val config = plugin.config ?: return@map selectPlugin
+            val updatedSlots = config.slots.mapIndexed { index, slot ->
+                if (index == 0) {
+                    slot.copy(
+                        offer = slot.offer?.copy(catalogItems = catalogItems),
+                        layoutVariant = slot.layoutVariant?.copy(layoutVariantSchema = schema),
+                    )
+                } else {
+                    slot
+                }
+            }
+            selectPlugin.copy(plugin = plugin.copy(config = config.copy(slots = updatedSlots)))
+        }
+        return baseResponse.copy(plugins = updatedPlugins)
     }
 }

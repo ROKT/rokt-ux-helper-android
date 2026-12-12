@@ -266,12 +266,12 @@ internal fun transformCatalogCombinedCollection(
     )
 }
 
-private fun CatalogStackedCollectionLayoutSchemaTemplateNode.toLayoutSchemaModel(): LayoutSchemaModel = when (this) {
+internal fun CatalogStackedCollectionLayoutSchemaTemplateNode.toLayoutSchemaModel(): LayoutSchemaModel = when (this) {
     is CatalogStackedCollectionLayoutSchemaTemplateNode.Column -> LayoutSchemaModel.Column(node = this.node)
     is CatalogStackedCollectionLayoutSchemaTemplateNode.Row -> LayoutSchemaModel.Row(node = this.node)
 }
 
-private fun CatalogCombinedCollectionLayoutSchemaTemplateNode.toLayoutSchemaModel(): LayoutSchemaModel = when (this) {
+internal fun CatalogCombinedCollectionLayoutSchemaTemplateNode.toLayoutSchemaModel(): LayoutSchemaModel = when (this) {
     is CatalogCombinedCollectionLayoutSchemaTemplateNode.Column -> LayoutSchemaModel.Column(node = this.node)
     is CatalogCombinedCollectionLayoutSchemaTemplateNode.Row -> LayoutSchemaModel.Row(node = this.node)
 }

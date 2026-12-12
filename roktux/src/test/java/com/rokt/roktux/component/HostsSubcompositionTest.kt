@@ -6,6 +6,8 @@ import com.rokt.modelmapper.uimodel.TransitionUiModel
 import com.rokt.modelmapper.uimodel.WhenUiTransition
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -46,6 +48,52 @@ class HostsSubcompositionTest {
     fun testLeafDoesNotHostSubcomposition() {
         assertHosts(text, offerLayoutsHostSubcomposition = true, expected = false)
         assertHosts(text, offerLayoutsHostSubcomposition = false, expected = false)
+    }
+
+    @Test
+    fun testSharedNestedCollectionsTraverseEachDistinctNodeOnce() {
+        var stackedNoGallery: LayoutSchemaUiModel = text
+        var stackedWithGallery: LayoutSchemaUiModel = gallery
+        repeat(20) {
+            stackedNoGallery = LayoutSchemaUiModel.CatalogStackedCollectionUiModel(
+                null,
+                null,
+                null,
+                children = List(20) { stackedNoGallery }.toImmutableList(),
+            )
+            stackedWithGallery = LayoutSchemaUiModel.CatalogStackedCollectionUiModel(
+                null,
+                null,
+                null,
+                children = List(20) { stackedWithGallery }.toImmutableList(),
+            )
+        }
+
+        assertHosts(stackedNoGallery, offerLayoutsHostSubcomposition = false, expected = false)
+        assertHosts(stackedWithGallery, offerLayoutsHostSubcomposition = false, expected = true)
+
+        var combinedNoGallery: LayoutSchemaUiModel = text
+        var combinedWithGallery: LayoutSchemaUiModel = gallery
+        repeat(20) {
+            combinedNoGallery = LayoutSchemaUiModel.CatalogCombinedCollectionUiModel(
+                null,
+                null,
+                null,
+                childrenByCatalogItem = (0 until 20).associateWith {
+                    persistentListOf(combinedNoGallery)
+                }.toImmutableMap(),
+            )
+            combinedWithGallery = LayoutSchemaUiModel.CatalogCombinedCollectionUiModel(
+                null,
+                null,
+                null,
+                childrenByCatalogItem = (0 until 20).associateWith {
+                    persistentListOf(combinedWithGallery)
+                }.toImmutableMap(),
+            )
+        }
+        assertHosts(combinedNoGallery, offerLayoutsHostSubcomposition = false, expected = false)
+        assertHosts(combinedWithGallery, offerLayoutsHostSubcomposition = false, expected = true)
     }
 
     private fun assertHosts(model: LayoutSchemaUiModel, offerLayoutsHostSubcomposition: Boolean, expected: Boolean) {
