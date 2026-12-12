@@ -28,6 +28,7 @@ import com.rokt.roktux.event.RoktUserInteractionContext
 import com.rokt.roktux.event.RoktUxEvent
 import com.rokt.roktux.logging.RoktUXLogger
 import com.rokt.roktux.state.LayoutRuntimeState
+import com.rokt.roktux.utils.InvalidUrlException
 import com.rokt.roktux.validation.ValidationCoordinator
 import com.rokt.roktux.validation.ValidationStatus
 import com.rokt.roktux.viewmodel.base.BaseContract
@@ -706,6 +707,112 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
         val effect = layoutViewModel.effect.first()
         assertThat(effect)
             .matches { (it as LayoutContract.LayoutEffect.OpenUrlExternal).url == "url" }
+    }
+
+    @Test
+    fun `OpenUrlExternal onError reports diagnostic and keeps layout in Success state without LayoutFailure`() = runTest {
+        // Arrange
+        every { mapper.getSavedExperience() } returns mockk(relaxed = true) {
+            every { sessionId } returns "sessionId"
+            every { options } returns OptionsModel(useDiagnosticEvents = true)
+            every { plugins } returns persistentListOf(
+                mockk(relaxed = true) {
+                    every { id } returns "pluginId"
+                    every { targetElementSelector } returns "location1"
+                    every { instanceGuid } returns "pluginInstanceGuid"
+                    every { outerLayoutSchema } returns mockk(relaxed = true)
+                    every { breakpoint } returns mockk(relaxed = true)
+                    every { slots } returns persistentListOf(
+                        mockk(relaxed = true) {
+                            every { offer } returns mockk(relaxed = true)
+                        },
+                    )
+                },
+            )
+        }
+        initialize(handleUrlByApp = false)
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.LayoutInitialised)
+        layoutViewModel.viewState.first { it is BaseContract.BaseViewState.Success }
+        clearMocks(uxEvent, platformEvent)
+
+        // Act
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.UrlSelected("javascript:alert(1)", OpenLinks.Externally))
+        val effect = layoutViewModel.effect.first() as LayoutContract.LayoutEffect.OpenUrlExternal
+        effect.onError(effect.id, InvalidUrlException("URL scheme is not allowed"))
+
+        // Assert
+        assertThat(layoutViewModel.viewState.value).isInstanceOf(BaseContract.BaseViewState.Success::class.java)
+        verify(exactly = 0) {
+            uxEvent.invoke(match { it is RoktUxEvent.LayoutFailure })
+        }
+        verify(timeout = 2000) {
+            platformEvent.invoke(match { events -> events.any { it.isDiagnosticFor("URL scheme is not allowed") } })
+        }
+    }
+
+    @Test
+    fun `OpenUrlExternal onError redacts non-validation exception messages from diagnostics`() = runTest {
+        // Arrange
+        every { mapper.getSavedExperience() } returns mockk(relaxed = true) {
+            every { sessionId } returns "sessionId"
+            every { options } returns OptionsModel(useDiagnosticEvents = true)
+            every { plugins } returns persistentListOf(
+                mockk(relaxed = true) {
+                    every { id } returns "pluginId"
+                    every { targetElementSelector } returns "location1"
+                    every { instanceGuid } returns "pluginInstanceGuid"
+                    every { outerLayoutSchema } returns mockk(relaxed = true)
+                    every { breakpoint } returns mockk(relaxed = true)
+                    every { slots } returns persistentListOf(
+                        mockk(relaxed = true) {
+                            every { offer } returns mockk(relaxed = true)
+                        },
+                    )
+                },
+            )
+        }
+        initialize(handleUrlByApp = false)
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.LayoutInitialised)
+        layoutViewModel.viewState.first { it is BaseContract.BaseViewState.Success }
+        clearMocks(uxEvent, platformEvent)
+
+        // Act
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.UrlSelected("myapp://offer/1", OpenLinks.Externally))
+        val effect = layoutViewModel.effect.first() as LayoutContract.LayoutEffect.OpenUrlExternal
+        effect.onError(effect.id, IllegalStateException("No Activity found for dat=myapp://offer?token=secret-value"))
+
+        // Assert
+        assertThat(layoutViewModel.viewState.value).isInstanceOf(BaseContract.BaseViewState.Success::class.java)
+        verify(timeout = 2000) {
+            platformEvent.invoke(
+                match { events ->
+                    events.any {
+                        it.isDiagnosticFor("Failed to open URL (IllegalStateException)") &&
+                            !it.isDiagnosticFor("secret-value")
+                    }
+                },
+            )
+        }
+    }
+
+    @Test
+    fun `OpenUrlInternal onError keeps layout in Success state without LayoutFailure`() = runTest {
+        // Arrange
+        initialize(handleUrlByApp = false)
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.LayoutInitialised)
+        layoutViewModel.viewState.first { it is BaseContract.BaseViewState.Success }
+        clearMocks(uxEvent)
+
+        // Act
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.UrlSelected("myapp://offer/1", OpenLinks.Internally))
+        val effect = layoutViewModel.effect.first() as LayoutContract.LayoutEffect.OpenUrlInternal
+        effect.onError(effect.id, IllegalArgumentException("URL scheme must be http or https"))
+
+        // Assert
+        assertThat(layoutViewModel.viewState.value).isInstanceOf(BaseContract.BaseViewState.Success::class.java)
+        verify(exactly = 0) {
+            uxEvent.invoke(match { it is RoktUxEvent.LayoutFailure })
+        }
     }
 
     @Test

@@ -37,6 +37,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.window.layout.WindowMetricsCalculator
 import com.rokt.modelmapper.data.BindData
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
@@ -53,6 +54,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.whileSelect
+import java.net.IDN
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.min
@@ -172,13 +174,16 @@ internal fun getBreakpointIndex(width: Int, breakpoints: ImmutableMap<String, In
     return index.coerceAtLeast(0)
 }
 
-internal fun Context.findActivity(): Activity {
-    var context = this
+internal fun Context.findActivity(): Activity =
+    checkNotNull(findActivityOrNull()) { "Should be called in the context of an Activity" }
+
+private fun Context.findActivityOrNull(): Activity? {
+    var context: Context? = this
     while (context is ContextWrapper) {
         if (context is Activity) return context
         context = context.baseContext
     }
-    throw IllegalStateException("Should be called in the context of an Activity")
+    return null
 }
 
 @Composable
@@ -405,6 +410,151 @@ internal enum class AnimationState {
     Show,
 }
 
+private val allowedWebSchemes = setOf("http", "https")
+private val disallowedExternalSchemes = setOf("javascript", "data", "file", "intent", "content")
+private val validSchemeRegex = Regex("^[a-z][a-z0-9+.-]*$")
+private val validHostCharRegex = Regex("^[A-Za-z0-9._-]+$")
+
+internal class InvalidUrlException(message: String) : IllegalArgumentException(message)
+
+private fun requireValidUrl(condition: Boolean, lazyMessage: () -> String) {
+    if (!condition) throw InvalidUrlException(lazyMessage())
+}
+
+private fun String.isValidIpv4Address(): Boolean {
+    val octets = split('.')
+    if (octets.size != 4) return false
+    return octets.all { octet ->
+        octet.length in 1..3 &&
+            (octet.length == 1 || !octet.startsWith('0')) &&
+            octet.all { it in '0'..'9' } &&
+            octet.toInt() in 0..255
+    }
+}
+
+private fun String.isValidIpv6Hextet(): Boolean =
+    length in 1..4 && all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+private fun parseIpv6GroupCount(part: String, allowTrailingIpv4: Boolean): Int {
+    if (part.isEmpty()) return 0
+    val tokens = part.split(':')
+    var groups = 0
+    tokens.forEachIndexed { index, token ->
+        val isLast = index == tokens.lastIndex
+        groups += if (allowTrailingIpv4 && isLast && '.' in token) {
+            if (!token.isValidIpv4Address()) return -1
+            2
+        } else {
+            if (!token.isValidIpv6Hextet()) return -1
+            1
+        }
+    }
+    return groups
+}
+
+private fun String.isValidIpv6Host(): Boolean {
+    if (length !in 4..47 || !startsWith("[") || !endsWith("]")) return false
+    val inner = substring(1, length - 1)
+    val parts = inner.split("::")
+    if (parts.size > 2) return false
+    val hasCompression = parts.size == 2
+    val totalGroups = if (hasCompression) {
+        val leftGroups = parseIpv6GroupCount(parts[0], allowTrailingIpv4 = false)
+        val rightGroups = parseIpv6GroupCount(parts[1], allowTrailingIpv4 = true)
+        if (leftGroups < 0 || rightGroups < 0) return false
+        leftGroups + rightGroups
+    } else {
+        val groups = parseIpv6GroupCount(parts[0], allowTrailingIpv4 = true)
+        if (groups < 0) return false
+        groups
+    }
+    return if (hasCompression) totalGroups < 8 else totalGroups == 8
+}
+
+private fun String.parseAndValidateScheme(): Pair<Uri, String> {
+    val trimmed = trim()
+    requireValidUrl(trimmed.isNotEmpty()) { "URL must not be blank" }
+    requireValidUrl(trimmed.none { it.isISOControl() || (it.isWhitespace() && it != ' ') }) {
+        "URL must not contain control characters"
+    }
+    val uri = trimmed.toUri()
+    val rawScheme = uri.scheme?.takeIf { it.isNotEmpty() }
+        ?: throw InvalidUrlException("URL must include a valid scheme")
+    requireValidUrl(rawScheme.all { it.code < 128 }) {
+        "URL must include a valid scheme"
+    }
+    val normalizedScheme = rawScheme.lowercase(Locale.ROOT)
+    requireValidUrl(validSchemeRegex.matches(normalizedScheme)) {
+        "URL must include a valid scheme"
+    }
+    requireValidUrl(!uri.schemeSpecificPart.isNullOrBlank()) {
+        "URL must include a scheme-specific part"
+    }
+    return uri to normalizedScheme
+}
+
+private fun Uri.validateWebAuthority() {
+    requireValidUrl(isHierarchical) { "URL must be hierarchical" }
+    requireValidUrl(encodedUserInfo == null) { "URL must not include user info" }
+    val authority = encodedAuthority?.takeIf { it.isNotBlank() }
+        ?: throw InvalidUrlException("URL must include an authority")
+    requireValidUrl(authority.none { it.isWhitespace() } && '@' !in authority && '\\' !in authority) {
+        "URL authority contains disallowed characters"
+    }
+    val hostValue = host?.takeIf { it.isNotBlank() }
+        ?: throw InvalidUrlException("URL must include a host")
+    val isValidHost = if (hostValue.startsWith("[")) {
+        hostValue.isValidIpv6Host()
+    } else {
+        val asciiHost = runCatching { IDN.toASCII(hostValue) }.getOrNull()
+        !asciiHost.isNullOrBlank() &&
+            validHostCharRegex.matches(asciiHost) &&
+            asciiHost.split('.').filter { it.isNotEmpty() }.all { !it.startsWith('-') && !it.endsWith('-') }
+    }
+    requireValidUrl(isValidHost) { "URL host contains invalid characters" }
+    val portText = if (authority.startsWith("[")) {
+        val closingBracket = authority.indexOf(']')
+        requireValidUrl(closingBracket > 1) { "URL IPv6 host is malformed" }
+        val afterBracket = authority.substring(closingBracket + 1)
+        when {
+            afterBracket.isEmpty() -> null
+            afterBracket.startsWith(":") -> afterBracket.substring(1)
+            else -> throw InvalidUrlException("URL authority after IPv6 host is invalid")
+        }
+    } else {
+        val colonIndex = authority.indexOf(':')
+        if (colonIndex >= 0) {
+            requireValidUrl(authority.indexOf(':', colonIndex + 1) < 0) {
+                "URL authority contains multiple colons"
+            }
+            authority.substring(colonIndex + 1)
+        } else {
+            null
+        }
+    }
+    if (portText != null) {
+        requireValidUrl(portText.isNotEmpty() && portText.all { it in '0'..'9' }) { "URL port is invalid" }
+        val port = portText.toIntOrNull()
+        requireValidUrl(port != null && port in 1..65535) { "URL port must be between 1 and 65535" }
+    }
+}
+
+internal fun String.toAllowedWebUri(): Uri {
+    val (uri, normalizedScheme) = parseAndValidateScheme()
+    requireValidUrl(normalizedScheme in allowedWebSchemes) { "URL scheme must be http or https" }
+    uri.validateWebAuthority()
+    return uri.normalizeScheme()
+}
+
+internal fun String.toAllowedExternalUri(): Uri {
+    val (uri, normalizedScheme) = parseAndValidateScheme()
+    requireValidUrl(normalizedScheme !in disallowedExternalSchemes) { "URL scheme is not allowed" }
+    if (normalizedScheme in allowedWebSchemes) {
+        uri.validateWebAuthority()
+    }
+    return uri.normalizeScheme()
+}
+
 @SuppressLint("QueryPermissionsNeeded")
 internal fun Context.openUrl(
     url: String,
@@ -413,7 +563,13 @@ internal fun Context.openUrl(
     errorCallback: (e: Throwable) -> Unit,
 ) {
     try {
-        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val uri = url.toAllowedExternalUri()
+        val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            if (findActivityOrNull() == null) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
         ContextCompat.startActivity(this, browserIntent, null)
         successCallback.invoke(id)
     } catch (e: Exception) {

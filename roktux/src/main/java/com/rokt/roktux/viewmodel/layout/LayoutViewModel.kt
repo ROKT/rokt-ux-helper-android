@@ -35,6 +35,7 @@ import com.rokt.roktux.event.UrlEventState
 import com.rokt.roktux.event.toEventType
 import com.rokt.roktux.logging.RoktUXLogger
 import com.rokt.roktux.state.LayoutRuntimeState
+import com.rokt.roktux.utils.InvalidUrlException
 import com.rokt.roktux.utils.chunk
 import com.rokt.roktux.utils.isEmbedded
 import com.rokt.roktux.validation.ValidationCoordinator
@@ -948,8 +949,7 @@ internal class LayoutViewModel(
                 type = openLinks,
                 onClose = { urlId -> onUrlClosed(urlId, shouldProgress) }, // Pass the id to handle closure
                 onError = { _, throwable ->
-                    onUrlClosed(id, shouldProgress)
-                    handleError(throwable)
+                    handleOpenUrlError(id, shouldProgress, throwable)
                 },
             )
             // Send the event to the application
@@ -963,8 +963,7 @@ internal class LayoutViewModel(
                             id,
                             { urlId -> onUrlClosed(urlId, shouldProgress) },
                         ) { _, throwable ->
-                            onUrlClosed(id, shouldProgress)
-                            handleError(throwable)
+                            handleOpenUrlError(id, shouldProgress, throwable)
                         }
                     }
                 }
@@ -977,8 +976,7 @@ internal class LayoutViewModel(
                         type = openLinks,
                         onClose = { urlId -> onUrlClosed(urlId, shouldProgress) }, // Pass the id to handle closure
                         onError = { _, throwable ->
-                            onUrlClosed(id, shouldProgress)
-                            handleError(throwable)
+                            handleOpenUrlError(id, shouldProgress, throwable)
                         },
                     )
                     // Send the event to the application
@@ -992,13 +990,25 @@ internal class LayoutViewModel(
                             id,
                             { urlId -> onUrlClosed(urlId, shouldProgress) },
                         ) { _, throwable ->
-                            onUrlClosed(id, shouldProgress)
-                            handleError(throwable)
+                            handleOpenUrlError(id, shouldProgress, throwable)
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun handleOpenUrlError(urlId: String, shouldProgress: Boolean, exception: Throwable) {
+        val safeException = if (exception is InvalidUrlException) {
+            exception
+        } else {
+            IllegalStateException("Failed to open URL (${exception::class.java.simpleName})")
+        }
+        RoktUXLogger.error(error = safeException) {
+            "Failed to open URL: ${safeException.message ?: "unexpected error"}"
+        }
+        sendDiagnosticIfEnabled(safeException)
+        onUrlClosed(urlId, shouldProgress)
     }
 
     // Function to handle URL closure
