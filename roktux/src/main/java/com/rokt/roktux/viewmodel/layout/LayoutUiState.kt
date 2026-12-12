@@ -2,7 +2,9 @@ package com.rokt.roktux.viewmodel.layout
 
 import androidx.compose.runtime.Immutable
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.roktux.component.ParsedRichText
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableMap
 
 internal data class LayoutUiState(
@@ -31,4 +33,5 @@ internal data class OfferUiState(
     val offerCustomStates: ImmutableMap<String, ImmutableMap<String, Int>> =
         emptyMap<String, ImmutableMap<String, Int>>().toImmutableMap(),
     val activeCatalogItemIndex: Int = 0,
+    val preparedRichText: ImmutableMap<String, ParsedRichText> = persistentMapOf(),
 )

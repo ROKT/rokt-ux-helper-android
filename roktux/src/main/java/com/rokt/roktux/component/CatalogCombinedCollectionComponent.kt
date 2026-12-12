@@ -13,6 +13,10 @@ import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 
+internal fun LayoutSchemaUiModel.CatalogCombinedCollectionUiModel.visibleChildren(
+    index: Int,
+): List<LayoutSchemaUiModel?> = childrenByCatalogItem[index] ?: childrenByCatalogItem.values.firstOrNull().orEmpty()
+
 internal class CatalogCombinedCollectionComponent(
     private val factory: LayoutUiModelFactory,
     private val modifierFactory: ModifierFactory,
@@ -39,9 +43,7 @@ internal class CatalogCombinedCollectionComponent(
         val canUseIntrinsicSize = remember(model, offerLayoutsHostSubcomposition) {
             !model.hostsSubcomposition(offerLayoutsHostSubcomposition)
         }
-        val activeChildren = model.childrenByCatalogItem[offerState.activeCatalogItemIndex]
-            ?: model.childrenByCatalogItem.values.firstOrNull()
-            ?: emptyList()
+        val activeChildren = model.visibleChildren(offerState.activeCatalogItemIndex)
 
         Column(
             modifier = modifierFactory

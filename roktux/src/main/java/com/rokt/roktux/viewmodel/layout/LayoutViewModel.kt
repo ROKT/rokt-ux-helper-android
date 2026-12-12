@@ -24,6 +24,7 @@ import com.rokt.modelmapper.utils.FIRST_OFFER_INDEX
 import com.rokt.modelmapper.utils.roktDateFormat
 import com.rokt.roktux.RoktViewState
 import com.rokt.roktux.component.hostsSubcomposition
+import com.rokt.roktux.component.prepareInitialRichText
 import com.rokt.roktux.event.DevicePayResult
 import com.rokt.roktux.event.EventNameValue
 import com.rokt.roktux.event.EventType
@@ -190,21 +191,29 @@ internal class LayoutViewModel(
 
         if (layoutSchema != null && lastOfferIndex >= FIRST_OFFER_INDEX) {
             sendViewState(currentOffer)
+            val offerState = OfferUiState(
+                currentOfferIndex = currentOffer,
+                lastOfferIndex = lastOfferIndex,
+                viewableItems = viewableItems,
+                targetOfferIndex = currentOffer,
+                creativeCopy = persistentMapOf(),
+                breakpoints = pluginModel.breakpoint,
+                customState = runtimeState.globalCustomStates().toImmutableMap(),
+                catalogRuntimeData = runtimeState.catalogRuntimeData().toImmutableMap(),
+                domainStates = runtimeState.domainStates().toImmutableMap(),
+                offerCustomStates = runtimeState.immutableOfferCustomStates(),
+            )
+            // This runs on the response dispatcher, before Compose sees the first layout.
+            val preparedRichText = prepareInitialRichText(
+                layoutSchema,
+                pluginModel.slots.getOrNull(currentOffer)?.layoutVariant?.layoutVariantSchema,
+                offerState,
+                nextOffer = pluginModel.slots.getOrNull(currentOffer + 1)?.layoutVariant?.layoutVariantSchema,
+            )
             setSuccessState(
                 LayoutUiState(
                     layoutSchema,
-                    OfferUiState(
-                        currentOfferIndex = currentOffer,
-                        lastOfferIndex = lastOfferIndex,
-                        viewableItems = viewableItems,
-                        targetOfferIndex = currentOffer,
-                        creativeCopy = persistentMapOf(),
-                        breakpoints = pluginModel.breakpoint,
-                        customState = runtimeState.globalCustomStates().toImmutableMap(),
-                        catalogRuntimeData = runtimeState.catalogRuntimeData().toImmutableMap(),
-                        domainStates = runtimeState.domainStates().toImmutableMap(),
-                        offerCustomStates = runtimeState.immutableOfferCustomStates(),
-                    ),
+                    offerState.copy(preparedRichText = preparedRichText),
                     // Offer layouts hold no distributions, so they are checked with the flag off.
                     offerLayoutsHostSubcomposition = pluginModel.slots.any { slot ->
                         slot.layoutVariant?.layoutVariantSchema?.hostsSubcomposition(
