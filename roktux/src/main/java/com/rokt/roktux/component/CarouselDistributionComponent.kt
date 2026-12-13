@@ -15,7 +15,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -26,12 +25,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
@@ -66,8 +65,6 @@ internal class CarouselDistributionComponent(
         val focusManager = LocalFocusManager.current
         val focusRequester = remember { FocusRequester() }
         val coroutineScope = rememberCoroutineScope()
-        var viewWidth by remember { mutableIntStateOf(0) }
-
         val viewableItems = getViewableItems(
             breakpointIndex = breakpointIndex,
             viewableItemsList = model.viewableItems,
@@ -105,22 +102,23 @@ internal class CarouselDistributionComponent(
             }
         }
 
-        // Calculate the content padding and page spacing that will be applied
-        val contentPadding = getPeekThroughDimension(
-            breakpointIndex = breakpointIndex,
-            viewWidth = viewWidth,
-            peekThroughSizeItems = model.peekThroughSizeUiModel,
-            viewableItems = viewableItems,
-        )
         val pageSpacing = container.gap ?: 0.dp
+        val pagerModifier = modifierFactory.createModifier(
+            modifierPropertiesList = model.ownModifiers,
+            conditionalTransitionModifier = model.conditionalTransitionModifiers,
+            breakpointIndex = breakpointIndex,
+            isPressed = isPressed,
+            isDarkModeEnabled = isDarkModeEnabled,
+            offerState = offerState,
+        )
 
         // Get the layout direction for calculations
         val layoutDirection = LocalLayoutDirection.current
 
         Box(
             modifier = Modifier
-                // A one-pixel row above the offer for the position announcement: composed first so screen readers read
-                // it first, and outside the offer, which would otherwise cover it and drop it from the accessibility tree.
+                // Reserve a pixel for the position announcement above the offer so screen readers find it first
+                // and the offer cannot cover it.
                 .padding(top = with(LocalDensity.current) { 1.toDp() }),
         ) {
             OfferPositionAnnouncement(
@@ -129,24 +127,19 @@ internal class CarouselDistributionComponent(
                 modifier = Modifier.offset { IntOffset(0, -1) },
             )
             SubcomposeLayout(
-                modifier = Modifier.fillMaxWidth().boundedWidthWhenUnbounded(),
+                modifier = Modifier.fillMaxWidth().boundedWidthWhenUnbounded().then(pagerModifier),
             ) { constraints ->
-                // Calculate the actual available width for each page content
-                val totalHorizontalPadding = (
-                    contentPadding.calculateStartPadding(layoutDirection) +
-                        contentPadding.calculateEndPadding(layoutDirection)
-                    ).toPx()
-                val totalPageSpacing = (pageSpacing * (viewableItems - 1)).toPx()
-                val availableWidthForContent = calculateAvailableWidthForContent(
+                val contentPadding = getPeekThroughDimension(
+                    breakpointIndex = breakpointIndex,
+                    peekThroughSizeItems = model.peekThroughSizeUiModel,
                     maxWidth = constraints.maxWidth,
-                    totalHorizontalPaddingPx = totalHorizontalPadding,
-                    totalPageSpacingPx = totalPageSpacing,
                     viewableItems = viewableItems,
+                    pageSpacing = pageSpacing,
                 )
-
-                val pageWidth = availableWidthForContent.toInt()
-                // Preserve the parent's height mode so percentage heights still wrap when it is unbounded.
-                val preMeasureConstraints = constraints.copy(minWidth = pageWidth, maxWidth = pageWidth)
+                val totalHorizontalPadding = contentPadding.calculateStartPadding(layoutDirection).roundToPx() +
+                    contentPadding.calculateEndPadding(layoutDirection).roundToPx()
+                val pageWidth = carouselPageWidth(constraints.maxWidth - totalHorizontalPadding, viewableItems)
+                val preMeasureConstraints = constraints.carouselPageProbeConstraints(pageWidth)
 
                 var tallestPageHeight = 0
                 for (pageIndex in 0 until pagerState.pageCount) {
@@ -158,7 +151,7 @@ internal class CarouselDistributionComponent(
                             offerState = offerState.copy(currentOfferIndex = pageIndex, viewableItems = viewableItems),
                             isDarkModeEnabled = isDarkModeEnabled,
                             breakpointIndex = breakpointIndex,
-                        ) { event -> }
+                        ) {}
                     }
 
                     val placeable = subcomposables.firstOrNull()?.measure(preMeasureConstraints)
@@ -168,31 +161,13 @@ internal class CarouselDistributionComponent(
                 val equalizedHeight = tallestPageHeight
                 val pagerPlaceable = subcompose(pagerState) {
                     HorizontalPager(
-                        modifier = modifierFactory
-                            .createModifier(
-                                modifierPropertiesList = model.ownModifiers,
-                                conditionalTransitionModifier = model.conditionalTransitionModifiers,
-                                breakpointIndex = breakpointIndex,
-                                isPressed = isPressed,
-                                isDarkModeEnabled = isDarkModeEnabled,
-                                offerState = offerState,
-                            )
-                            .then(Modifier)
-                            .onSizeChanged {
-                                viewWidth = it.width
-                            },
                         verticalAlignment = BiasAlignment.Vertical(
                             container.alignmentBias,
                         ),
                         state = pagerState,
                         pageSize = carouselPageSize(viewableItems),
-                        contentPadding = getPeekThroughDimension(
-                            breakpointIndex = breakpointIndex,
-                            viewWidth = viewWidth,
-                            peekThroughSizeItems = model.peekThroughSizeUiModel,
-                            viewableItems = viewableItems,
-                        ),
-                        pageSpacing = container.gap ?: 0.dp,
+                        contentPadding = contentPadding,
+                        pageSpacing = pageSpacing,
                         flingBehavior = PagerDefaults.flingBehavior(
                             state = pagerState,
                             pagerSnapDistance = PagerSnapDistance.atMost(viewableItems),
@@ -247,54 +222,43 @@ internal fun Constraints.fixedCarouselPageHeight(measuredHeight: Int): Constrain
     return Constraints.fitPrioritizingWidth(minWidth, maxWidth, height, height)
 }
 
-@Composable
-internal fun getPeekThroughDimension(
+internal fun Density.getPeekThroughDimension(
     breakpointIndex: Int,
-    viewWidth: Int,
     peekThroughSizeItems: ImmutableList<PeekThroughSizeUiModel>,
+    maxWidth: Int,
     viewableItems: Int,
-): PaddingValues = remember(breakpointIndex, viewWidth, viewableItems) {
-    if (peekThroughSizeItems.isEmpty()) {
-        PaddingValues(0.dp)
-    } else {
-        // Coerce into range rather than only clamping the upper bound, so an unexpected
-        // negative breakpoint index (e.g. from a malformed breakpoints payload) can never
-        // index out of bounds.
-        val peekThroughBreakpointIndex = breakpointIndex.coerceIn(0, peekThroughSizeItems.size - 1)
-        val transformedPeekThroughSize = when (val peekThroughSize = peekThroughSizeItems[peekThroughBreakpointIndex]) {
-            is PeekThroughSizeUiModel.Fixed -> peekThroughSize.value.dp
+    pageSpacing: Dp,
+): PaddingValues {
+    if (peekThroughSizeItems.isEmpty()) return PaddingValues(0.dp)
 
-            is PeekThroughSizeUiModel.Percentage ->
-                (viewWidth.toFloat() * (peekThroughSize.value / 100)).dp
-        }
-            // Defensive clamp: PaddingValues/HorizontalPager require non-negative padding.
-            .coerceAtLeast(0.dp)
-        PaddingValues(
-            start = transformedPeekThroughSize,
-            end = transformedPeekThroughSize,
-        )
+    val index = breakpointIndex.coerceIn(0, peekThroughSizeItems.lastIndex)
+    // Keep the existing percentage inset for layouts where it fits.
+    val requested = when (val size = peekThroughSizeItems[index]) {
+        is PeekThroughSizeUiModel.Fixed -> size.value.dp
+        is PeekThroughSizeUiModel.Percentage -> (maxWidth * (size.value / 100)).dp
     }
+    // Leave room for rounded spacing and at least one pixel per visible page. When the
+    // requested padding does not fit, show the pages without a peek-through inset.
+    val spacingPx = pageSpacing.roundToPx().coerceAtLeast(0).toLong()
+    val pageBudget = viewableItems + spacingPx * (viewableItems - 1)
+    val maxPaddingPx = (maxWidth - pageBudget).coerceAtLeast(0L) / 2
+    val requestedPx = requested.toPx()
+    val fits = requestedPx.isFinite() && requestedPx >= 0f && requestedPx < maxPaddingPx + 0.5f
+    val padding = if (fits) requested else 0.dp
+    return PaddingValues(start = padding, end = padding)
 }
 
-/**
- * Computes the width available to a single page's content once peek-through padding and
- * inter-page spacing are accounted for.
- *
- * A peek-through size at the edge of its valid range (e.g. a 100% peek-through, or a very
- * large fixed value) can make the combined padding meet or exceed [maxWidth]. Coercing the
- * result to a minimum of zero keeps it a valid width that can be fed into [androidx.compose.ui.unit.Constraints],
- * which throws if given a negative value, instead of crashing composition.
- */
-internal fun calculateAvailableWidthForContent(
-    maxWidth: Int,
-    totalHorizontalPaddingPx: Float,
-    totalPageSpacingPx: Float,
-    viewableItems: Int,
-): Float = ((maxWidth - totalHorizontalPaddingPx - totalPageSpacingPx) / viewableItems).coerceAtLeast(0f)
+// Keep the height limit (including unbounded height) without imposing a container minimum on the offer.
+internal fun Constraints.carouselPageProbeConstraints(pageWidth: Int): Constraints =
+    copy(minWidth = pageWidth, maxWidth = pageWidth, minHeight = 0)
+
+// Match the pager's sizing: padding reduces the viewport, and spacing separates pages after sizing.
+internal fun carouselPageWidth(availableSpace: Int, viewableItems: Int): Int =
+    availableSpace.coerceAtLeast(0) / viewableItems
 
 private fun carouselPageSize(viewableItems: Int) = object : PageSize {
     override fun Density.calculateMainAxisPageSize(availableSpace: Int, pageSpacing: Int): Int =
-        availableSpace / viewableItems
+        carouselPageWidth(availableSpace, viewableItems)
 }
 
 private fun getAccessibilityDescription(offerState: OfferUiState): String = ACCESSIBILITY_READOUT_TEXT.format(

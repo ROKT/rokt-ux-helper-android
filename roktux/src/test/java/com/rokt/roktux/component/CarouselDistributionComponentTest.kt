@@ -1,7 +1,6 @@
 package com.rokt.roktux.component
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.rememberScrollState
@@ -9,8 +8,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.test.SemanticsMatcher
-import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
@@ -68,46 +65,60 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
     }
 
     @Test
-    fun `getPeekThroughDimension clamps negative breakpoint index`() {
-        var result: PaddingValues? = null
-        composeTestRule.setContent { result = getPeekThroughDimension(-1, 1000, persistentListOf(PeekThroughSizeUiModel.Fixed(10f), PeekThroughSizeUiModel.Fixed(20f)), 1) }
-        composeTestRule.waitForIdle()
-        assertEquals(10f, result!!.calculateStartPadding(LayoutDirection.Ltr).value)
+    fun `peek through uses the nearest breakpoint and preserves padding that fits`() {
+        val density = Density(1.5f)
+        val sizes = persistentListOf(PeekThroughSizeUiModel.Fixed(10f), PeekThroughSizeUiModel.Percentage(20f))
+
+        val first = density.getPeekThroughDimension(-1, sizes, 100, 1, 0.dp)
+        val last = density.getPeekThroughDimension(10, sizes, 100, 1, 0.dp)
+
+        assertEquals(10.dp, first.calculateStartPadding(LayoutDirection.Ltr))
+        assertEquals(20.dp, last.calculateStartPadding(LayoutDirection.Ltr))
     }
 
     @Test
-    fun `getPeekThroughDimension clamps positive breakpoint index`() {
-        var result: PaddingValues? = null
-        composeTestRule.setContent { result = getPeekThroughDimension(10, 1000, persistentListOf(PeekThroughSizeUiModel.Fixed(10f), PeekThroughSizeUiModel.Fixed(20f)), 1) }
-        composeTestRule.waitForIdle()
-        assertEquals(20f, result!!.calculateStartPadding(LayoutDirection.Ltr).value)
-    }
+    fun `negative peek through values produce zero padding`() {
+        val density = Density(1f)
+        val sizes = persistentListOf(PeekThroughSizeUiModel.Fixed(-24f), PeekThroughSizeUiModel.Percentage(-50f))
 
-    @Test
-    fun `negative peek through values produce non-negative padding`() {
-        var fixed: PaddingValues? = null
-        var percentage: PaddingValues? = null
-        composeTestRule.setContent {
-            fixed = getPeekThroughDimension(0, 1000, persistentListOf(PeekThroughSizeUiModel.Fixed(-24f)), 1)
-            percentage = getPeekThroughDimension(1, 1000, persistentListOf(PeekThroughSizeUiModel.Fixed(10f), PeekThroughSizeUiModel.Percentage(-50f)), 1)
+        for (breakpoint in sizes.indices) {
+            val padding = density.getPeekThroughDimension(breakpoint, sizes, 100, 1, 0.dp)
+            assertEquals(0.dp, padding.calculateStartPadding(LayoutDirection.Ltr))
+            assertEquals(0.dp, padding.calculateEndPadding(LayoutDirection.Ltr))
         }
-        composeTestRule.waitForIdle()
-        assertNonNegativePadding(requireNotNull(fixed))
-        assertNonNegativePadding(requireNotNull(percentage))
     }
 
     @Test
-    fun `available content width never becomes negative`() {
-        assertTrue(calculateAvailableWidthForContent(800, 1600f, 0f, 1) >= 0f)
-        assertTrue(calculateAvailableWidthForContent(800, 200_000f, 0f, 1) >= 0f)
-        assertEquals(480f, calculateAvailableWidthForContent(800, 320f, 0f, 1), 0f)
+    fun `page width divides the padded viewport and rounds down`() {
+        assertEquals(240, carouselPageWidth(800 - 320, 2))
+        assertEquals(26, carouselPageWidth(80, 3))
+        assertEquals(0, carouselPageWidth(0, 2))
     }
 
     @Test
-    fun `100 percent peek through never yields negative width`() = assertFullPeekThroughWidthIsNonNegative(PeekThroughSizeUiModel.Percentage(100f))
+    fun `page probe uses the exact page width without the container minimum height`() {
+        val constraints = Constraints(minWidth = 800, maxWidth = 800, minHeight = 120, maxHeight = 640)
+
+        assertEquals(
+            Constraints(minWidth = 240, maxWidth = 240, maxHeight = 640),
+            constraints.carouselPageProbeConstraints(240),
+        )
+        assertEquals(
+            Constraints(minWidth = 240, maxWidth = 240),
+            constraints.copy(maxHeight = Constraints.Infinity).carouselPageProbeConstraints(240),
+        )
+    }
 
     @Test
-    fun `very large fixed peek through never yields negative width`() = assertFullPeekThroughWidthIsNonNegative(PeekThroughSizeUiModel.Fixed(100_000f))
+    fun `both rounded padding sides fit an odd pixel width`() {
+        val sizes = persistentListOf(PeekThroughSizeUiModel.Fixed(33.4f))
+
+        with(Density(1.5f)) {
+            val padding = getPeekThroughDimension(0, sizes, 101, 1, 0.dp)
+            assertEquals(50, padding.calculateStartPadding(LayoutDirection.Ltr).roundToPx())
+            assertEquals(50, padding.calculateEndPadding(LayoutDirection.Ltr).roundToPx())
+        }
+    }
 
     @Test
     fun `unequal offers share the taller height in a vertical scroll`() {
@@ -187,6 +198,50 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
     }
 
     @Test
+    fun `padding gives way to page content and spacing`() {
+        val sizes = persistentListOf(PeekThroughSizeUiModel.Fixed(45f), PeekThroughSizeUiModel.Percentage(50f))
+        val density = Density(1f)
+
+        val withSpacing = density.getPeekThroughDimension(0, sizes, 100, 2, 10.dp)
+        val fullWidth = density.getPeekThroughDimension(1, sizes, 100, 1, 0.dp)
+
+        assertEquals(0.dp, withSpacing.calculateStartPadding(LayoutDirection.Ltr))
+        assertEquals(0.dp, fullWidth.calculateEndPadding(LayoutDirection.Ltr))
+    }
+
+    @Test
+    fun `zero width leaves no room for peek through padding`() {
+        val sizes = persistentListOf(PeekThroughSizeUiModel.Fixed(10f))
+        val padding = Density(1f).getPeekThroughDimension(0, sizes, 0, 1, 0.dp)
+
+        assertEquals(0.dp, padding.calculateStartPadding(LayoutDirection.Ltr))
+        assertEquals(0.dp, padding.calculateEndPadding(LayoutDirection.Ltr))
+    }
+
+    @Test
+    fun `non-finite and overflowing peek through values produce zero padding`() {
+        val sizes = persistentListOf(
+            PeekThroughSizeUiModel.Fixed(Float.NaN),
+            PeekThroughSizeUiModel.Fixed(Float.POSITIVE_INFINITY),
+            PeekThroughSizeUiModel.Fixed(Float.NEGATIVE_INFINITY),
+            PeekThroughSizeUiModel.Fixed(Float.MAX_VALUE),
+            PeekThroughSizeUiModel.Fixed(Float.MAX_VALUE * 0.75f),
+            PeekThroughSizeUiModel.Percentage(Float.NaN),
+            PeekThroughSizeUiModel.Percentage(Float.POSITIVE_INFINITY),
+            PeekThroughSizeUiModel.Percentage(Float.NEGATIVE_INFINITY),
+            PeekThroughSizeUiModel.Percentage(Float.MAX_VALUE),
+        )
+
+        for (density in listOf(Density(1f), Density(2f))) {
+            for (breakpoint in sizes.indices) {
+                val padding = density.getPeekThroughDimension(breakpoint, sizes, 100, 1, 0.dp)
+                assertEquals(0.dp, padding.calculateStartPadding(LayoutDirection.Ltr))
+                assertEquals(0.dp, padding.calculateEndPadding(LayoutDirection.Ltr))
+            }
+        }
+    }
+
+    @Test
     fun `page height preserves the measured size within the parent bounds`() {
         val constraints = Constraints(maxWidth = 800, minHeight = 120, maxHeight = 640)
 
@@ -214,22 +269,5 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
             constraints.copy(minHeight = 8_190, maxHeight = 8_190),
             constraints.fixedCarouselPageHeight(9_000),
         )
-    }
-
-    private fun assertFullPeekThroughWidthIsNonNegative(size: PeekThroughSizeUiModel) {
-        var width = 0f
-        composeTestRule.setContent {
-            val density = LocalDensity.current
-            val padding = getPeekThroughDimension(0, 800, persistentListOf(size), 1)
-            val total = with(density) { (padding.calculateStartPadding(LayoutDirection.Ltr) + padding.calculateEndPadding(LayoutDirection.Ltr)).toPx() }
-            width = calculateAvailableWidthForContent(800, total, 0f, 1)
-        }
-        composeTestRule.waitForIdle()
-        assertTrue(width >= 0f)
-    }
-
-    private fun assertNonNegativePadding(padding: PaddingValues) {
-        assertTrue(padding.calculateStartPadding(LayoutDirection.Ltr) >= 0.dp)
-        assertTrue(padding.calculateEndPadding(LayoutDirection.Ltr) >= 0.dp)
     }
 }
