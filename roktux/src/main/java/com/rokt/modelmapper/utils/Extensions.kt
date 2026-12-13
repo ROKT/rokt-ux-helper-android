@@ -11,36 +11,62 @@ internal fun CreativeLink.toRichTextAnchorTag(): String {
     return "<a href=\"$href\">${title.escapeLinkTitle()}</a>"
 }
 
-// Link titles may use balanced inline styles, but cannot introduce links or arbitrary attributes.
+// Link titles may use inline formatting, but cannot introduce links or arbitrary attributes.
+// Unknown tags and unmatched closing tags are dropped while keeping inner text.
 private fun String.escapeLinkTitle(): String {
-    val openTags = mutableListOf<String>()
-    val formatted = buildString(length) {
+    val openTags = mutableListOf<LinkTitleOpenTag>()
+    val openTagCounts = mutableMapOf<String, Int>()
+    var hasVisibleText = false
+    val sanitized = buildString(length) {
         var start = 0
-        for (match in linkTitleFormattingTag.findAll(this@escapeLinkTitle)) {
-            append(this@escapeLinkTitle.substring(start, match.range.first).escapeAngles())
-            start = match.range.last + 1
-            if (match.groups[9] != null) {
+        for (tagMatch in linkTitleHtmlTag.findAll(this@escapeLinkTitle)) {
+            val text = this@escapeLinkTitle.substring(start, tagMatch.range.first)
+            if (!hasVisibleText && text.any { !it.isWhitespace() }) hasVisibleText = true
+            append(text.escapeAngles())
+            start = tagMatch.range.last + 1
+            val allowed = linkTitleFormattingTag.matchEntire(tagMatch.value)
+            if (allowed == null) {
+                if (tagMatch.groupValues[1].isEmpty() && !tagMatch.value.dropLast(1).trimEnd().endsWith('/')) {
+                    val droppedTag = tagMatch.groupValues[2].lowercase()
+                    if (droppedTag in linkTitleTrackedTagNames) {
+                        openTags.add(LinkTitleOpenTag(droppedTag, emitted = false))
+                        openTagCounts[droppedTag] = (openTagCounts[droppedTag] ?: 0) + 1
+                    }
+                }
+                continue
+            }
+            if (allowed.groups[9] != null) {
                 append("<br>")
                 continue
             }
-            val color = match.groups[3]?.value ?: match.groups[4]?.value ?: match.groups[5]?.value
-            val style = match.groups[6]?.value ?: match.groups[7]?.value
-            val closingStyleTag = match.groups[8]?.value
+            val color = allowed.groups[3]?.value ?: allowed.groups[4]?.value ?: allowed.groups[5]?.value
+            val style = allowed.groups[6]?.value ?: allowed.groups[7]?.value
+            val closingStyleTag = allowed.groups[8]?.value
             val tag = when {
                 closingStyleTag != null -> closingStyleTag.lowercase()
                 style != null -> "span"
                 color != null -> "font"
-                else -> match.groupValues[2].lowercase()
+                else -> allowed.groupValues[2].lowercase()
             }
-            val closesTag = match.groupValues[1].isNotEmpty() || closingStyleTag != null
+            val closesTag = allowed.groupValues[1].isNotEmpty() || closingStyleTag != null
             if (closesTag) {
-                if (openTags.removeLastOrNull() != tag) return escapeAngles()
-            } else {
-                openTags.add(tag)
+                if ((openTagCounts[tag] ?: 0) == 0) continue
+                while (openTags.isNotEmpty()) {
+                    val popped = openTags.removeAt(openTags.lastIndex)
+                    val remaining = (openTagCounts[popped.name] ?: 0) - 1
+                    if (remaining <= 0) {
+                        openTagCounts.remove(popped.name)
+                    } else {
+                        openTagCounts[popped.name] = remaining
+                    }
+                    if (popped.emitted) append("</").append(popped.name).append('>')
+                    if (popped.name == tag) break
+                }
+                continue
             }
-            append('<')
-            if (closesTag) append('/')
-            append(tag)
+            openTags.add(LinkTitleOpenTag(tag, emitted = true))
+            openTagCounts[tag] = (openTagCounts[tag] ?: 0) + 1
+            append('<').append(tag)
             if (color != null) append(" color=\"").append(color).append('"')
             if (style != null) {
                 val normalizedStyle = style.lowercase().split(';').joinToString("; ") { it.trim() }
@@ -48,10 +74,41 @@ private fun String.escapeLinkTitle(): String {
             }
             append('>')
         }
-        append(this@escapeLinkTitle.substring(start).escapeAngles())
+        val trailing = this@escapeLinkTitle.substring(start)
+        if (!hasVisibleText && trailing.any { !it.isWhitespace() }) hasVisibleText = true
+        append(trailing.escapeAngles())
+        while (openTags.isNotEmpty()) {
+            val popped = openTags.removeAt(openTags.lastIndex)
+            if (popped.emitted) append("</").append(popped.name).append('>')
+        }
     }
-    return if (openTags.isEmpty()) formatted else escapeAngles()
+    if (!hasVisibleText && any { !it.isWhitespace() }) return escapeAngles()
+    return sanitized
 }
+
+private class LinkTitleOpenTag(val name: String, val emitted: Boolean)
+
+private val linkTitleTrackedTagNames = setOf(
+    "b",
+    "strong",
+    "i",
+    "em",
+    "u",
+    "s",
+    "strike",
+    "del",
+    "sup",
+    "sub",
+    "big",
+    "small",
+    "tt",
+    "font",
+    "span",
+)
+
+private val linkTitleHtmlTag = Regex(
+    "<(/?)([a-zA-Z][a-zA-Z0-9:-]*+)(?:\\s++(?:[^<>\"']|\"[^\"]*+\"|'[^']*+')*+|/\\s*+)?>",
+)
 
 private const val LINK_TITLE_COLOR = "#[0-9a-f]{6}|aqua|black|blue|cyan|darkgr[ae]y|fuchsia|gr[ae]y|green|" +
     "lightgr[ae]y|lime|magenta|maroon|navy|olive|purple|red|silver|teal|white|yellow"

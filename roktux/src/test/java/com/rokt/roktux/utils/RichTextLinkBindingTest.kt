@@ -91,10 +91,12 @@ class RichTextLinkBindingTest {
 
     @Test
     fun `rich text keeps line breaks within the link title`() {
-        val parsed = renderLinkTitle("Terms<BR />and conditions")
-        assertEquals("Read Terms\nand conditions today", parsed.toString())
-        val link = parsed.getSpans<URLSpan>(0, parsed.length).single()
-        assertEquals("Terms\nand conditions", parsed.subSequence(parsed.getSpanStart(link), parsed.getSpanEnd(link)).toString())
+        for (lineBreak in listOf("<BR />", "<br/ >", "<br/>", "<br>")) {
+            val parsed = renderLinkTitle("Terms${lineBreak}and conditions")
+            assertEquals("Read Terms\nand conditions today", parsed.toString())
+            val link = parsed.getSpans<URLSpan>(0, parsed.length).single()
+            assertEquals("Terms\nand conditions", parsed.subSequence(parsed.getSpanStart(link), parsed.getSpanEnd(link)).toString())
+        }
     }
 
     @Test
@@ -173,31 +175,137 @@ class RichTextLinkBindingTest {
     }
 
     @Test
-    fun `unsupported link label formatting is displayed as text`() {
+    fun `unsupported link label formatting is dropped while keeping inner text`() {
         val titles = listOf(
-            "<font color='#0182af'>Terms",
-            "<b><font color='#0182af'>Terms</b></font>",
+            "<font color='#f00'>Terms</font>",
+            "<font face='serif'>Terms</font>",
             "<font color='#0182af' size='2'>Terms</font>",
             "<font color=blue size='2'>Terms</font>",
             "<font color='#notrgb'>Terms</font>",
+            "<span style='text-decoration: underline'>Terms</span>",
             "<span style='background-color: blue; text-decoration: underline'>Terms</span>",
             "<span style='background-color: blue; color: red' class='cta'>Terms</span>",
             "<span style='background-color: blue; color: #notrgb'>Terms</span>",
+            "<span title='a > b'>Terms</span>",
+            "<p>Terms</p>",
+            "Terms</b>",
+            "<b onclick='alert(1)'>Terms</b>",
         )
         for (title in titles) {
             val parsed = renderLinkTitle(title)
-            assertEquals("Read $title today", parsed.toString())
+            assertEquals("Read Terms today", parsed.toString())
             assertTrue(parsed.getSpans<ForegroundColorSpan>(0, parsed.length).isEmpty())
             assertTrue(parsed.getSpans<BackgroundColorSpan>(0, parsed.length).isEmpty())
-            assertEquals(1, parsed.getSpans<URLSpan>(0, parsed.length).size)
+            assertTrue(parsed.getSpans<StyleSpan>(0, parsed.length).isEmpty())
+            val link = parsed.getSpans<URLSpan>(0, parsed.length).single()
+            assertEquals("https://example.com/terms", link.url)
+            assertEquals("Terms", parsed.subSequence(parsed.getSpanStart(link), parsed.getSpanEnd(link)).toString())
         }
     }
 
     @Test
-    fun `incomplete link title formatting is rendered as text`() {
-        val parsed = renderLinkTitle("<b>Terms")
-        assertEquals("Read <b>Terms today", parsed.toString())
-        assertTrue(parsed.getSpans<StyleSpan>(0, parsed.length).isEmpty())
+    fun `nested allowed formatting survives when an inner disallowed tag is dropped`() {
+        val parsed = renderLinkTitle("<b><span style='text-decoration: underline'>Terms</span></b>")
+        assertEquals("Read Terms today", parsed.toString())
+        val style = parsed.getSpans<StyleSpan>(0, parsed.length).single()
+        assertEquals(Typeface.BOLD, style.style)
+        assertEquals("Terms", parsed.subSequence(parsed.getSpanStart(style), parsed.getSpanEnd(style)).toString())
+        assertTrue(parsed.getSpans<ForegroundColorSpan>(0, parsed.length).isEmpty())
+        assertEquals(1, parsed.getSpans<URLSpan>(0, parsed.length).size)
+    }
+
+    @Test
+    fun `unclosed and misnested allow-listed tags stay balanced inside the link`() {
+        val unclosedBold = renderLinkTitle("<b>Terms")
+        assertEquals("Read Terms today", unclosedBold.toString())
+        val bold = unclosedBold.getSpans<StyleSpan>(0, unclosedBold.length).single()
+        assertEquals(Typeface.BOLD, bold.style)
+        assertEquals("Terms", unclosedBold.subSequence(unclosedBold.getSpanStart(bold), unclosedBold.getSpanEnd(bold)).toString())
+
+        val unclosedFont = renderLinkTitle("<font color='#0182af'>Terms")
+        assertEquals("Read Terms today", unclosedFont.toString())
+        val color = unclosedFont.getSpans<ForegroundColorSpan>(0, unclosedFont.length).single()
+        assertEquals(Color.rgb(1, 130, 175), color.foregroundColor)
+        assertEquals("Terms", unclosedFont.subSequence(unclosedFont.getSpanStart(color), unclosedFont.getSpanEnd(color)).toString())
+
+        val misnested = renderLinkTitle("<b><font color='#0182af'>Terms</b></font>")
+        assertEquals("Read Terms today", misnested.toString())
+        val misnestedBold = misnested.getSpans<StyleSpan>(0, misnested.length).single()
+        assertEquals("Terms", misnested.subSequence(misnested.getSpanStart(misnestedBold), misnested.getSpanEnd(misnestedBold)).toString())
+        val misnestedColor = misnested.getSpans<ForegroundColorSpan>(0, misnested.length).single()
+        assertEquals(Color.rgb(1, 130, 175), misnestedColor.foregroundColor)
+        assertEquals("Terms", misnested.subSequence(misnested.getSpanStart(misnestedColor), misnested.getSpanEnd(misnestedColor)).toString())
+        assertEquals(1, misnested.getSpans<URLSpan>(0, misnested.length).size)
+    }
+
+    @Test
+    fun `disallowed anchor tags in link titles are dropped without introducing links`() {
+        val parsed = renderLinkTitle("</a><a href=\"https://evil.example\">Terms</a>")
+        assertEquals("Read Terms today", parsed.toString())
+        val link = parsed.getSpans<URLSpan>(0, parsed.length).single()
+        assertEquals("https://example.com/terms", link.url)
+        assertEquals("Terms", parsed.subSequence(parsed.getSpanStart(link), parsed.getSpanEnd(link)).toString())
+    }
+
+    @Test
+    fun `literal angle-bracketed URLs and all-tag labels remain visible and clickable`() {
+        val cases = listOf(
+            "<https://example.com/terms>" to "<https://example.com/terms>",
+            "See <https://example.com/terms>" to "See <https://example.com/terms>",
+            "<Terms>" to "<Terms>",
+            "<Learn more>" to "<Learn more>",
+            "<b><Terms></b>" to "<b><Terms></b>",
+        )
+        for ((title, expectedLabel) in cases) {
+            val parsed = renderLinkTitle(title)
+            assertEquals("Read $expectedLabel today", parsed.toString())
+            val link = parsed.getSpans<URLSpan>(0, parsed.length).single()
+            assertEquals("https://example.com/terms", link.url)
+            assertEquals(expectedLabel, parsed.subSequence(parsed.getSpanStart(link), parsed.getSpanEnd(link)).toString())
+        }
+    }
+
+    @Test
+    fun `rejected inner same-name openers do not close outer formatting spans`() {
+        val bold = renderLinkTitle("<b>A<b class=\"x\">B</b>C</b>")
+        assertEquals("Read ABC today", bold.toString())
+        val boldSpan = bold.getSpans<StyleSpan>(0, bold.length).single()
+        assertEquals(Typeface.BOLD, boldSpan.style)
+        assertEquals("ABC", bold.subSequence(bold.getSpanStart(boldSpan), bold.getSpanEnd(boldSpan)).toString())
+
+        for (selfClosingTag in listOf("<b class=\"x\"/>", "<b class=\"x\"/ >", "<b/ >")) {
+            val selfClosing = renderLinkTitle("<b>${selfClosingTag}A</b>B")
+            assertEquals("Read AB today", selfClosing.toString())
+            val selfClosingSpan = selfClosing.getSpans<StyleSpan>(0, selfClosing.length).single()
+            assertEquals(Typeface.BOLD, selfClosingSpan.style)
+            assertEquals("A", selfClosing.subSequence(selfClosing.getSpanStart(selfClosingSpan), selfClosing.getSpanEnd(selfClosingSpan)).toString())
+        }
+
+        val span = renderLinkTitle("<span style='color: red'><span title='x'>Te</span>rms</span>")
+        assertEquals("Read Terms today", span.toString())
+        val spanColor = span.getSpans<ForegroundColorSpan>(0, span.length).single()
+        assertEquals(Color.RED, spanColor.foregroundColor)
+        assertEquals("Terms", span.subSequence(span.getSpanStart(spanColor), span.getSpanEnd(spanColor)).toString())
+
+        val font = renderLinkTitle("<font color='blue'><font face='serif'>Te</font>rms</font>")
+        assertEquals("Read Terms today", font.toString())
+        val fontColor = font.getSpans<ForegroundColorSpan>(0, font.length).single()
+        assertEquals(Color.BLUE, fontColor.foregroundColor)
+        assertEquals("Terms", font.subSequence(font.getSpanStart(fontColor), font.getSpanEnd(fontColor)).toString())
+    }
+
+    @Test
+    fun `many unclosed openers followed by unmatched closers stay balanced in linear time`() {
+        val count = 5_000
+        val title = "<b>".repeat(count) + "</i>".repeat(count) + "Terms"
+        val bound = DataBindingImpl().bindValue(
+            "Read %^DATA.creativeLink.terms^% today",
+            offerModel = offerWithLink(CreativeLink("https://example.com/terms", title)),
+        )
+        val rendered = checkNotNull(bound.getRichTextValue(offerState, viewableItems = 1))
+        val expected = "Read <a href=\"https://example.com/terms\">" +
+            "<b>".repeat(count) + "Terms" + "</b>".repeat(count) + "</a> today"
+        assertEquals(expected, rendered)
     }
 
     @Test
