@@ -65,6 +65,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -117,6 +119,7 @@ import coil3.ImageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
+import coil3.request.bitmapConfig
 import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import com.rokt.modelmapper.mappers.boundSpacingDp
@@ -845,7 +848,7 @@ internal class ModifierFactory {
                 } else {
                     CachePolicy.DISABLED
                 }
-                val request = buildBoundedImageRequest(
+                val request = buildBackgroundImageRequest(
                     context = currentSource.context,
                     imageLoader = currentSource.imageLoader,
                     url = currentSource.url,
@@ -854,7 +857,6 @@ internal class ModifierFactory {
                     } else {
                         MAX_SCALED_BACKGROUND_EDGE
                     },
-                    allowHardware = false,
                 ).newBuilder()
                     .memoryCachePolicy(memoryPolicy)
                     .maxBitmapSize(currentSource.decodeSize)
@@ -1862,6 +1864,89 @@ private fun paddingFromAnimationVector(vector: AnimationVector4D): PaddingValues
 // Compose FontWeight accepts weights from 1 through 1000, including animated frames.
 internal fun boundedFontWeight(weight: Int?): FontWeight? = weight?.let { FontWeight(it.coerceIn(1, 1000)) }
 
+internal fun buildBackgroundImageRequest(
+    context: Context,
+    imageLoader: ImageLoader,
+    url: String,
+    maxEdgePx: Int = MAX_INTRINSIC_BACKGROUND_EDGE,
+): ImageRequest {
+    val request = buildBoundedImageRequest(
+        context = context,
+        imageLoader = imageLoader,
+        url = url,
+        maxEdgePx = maxEdgePx,
+        allowHardware = false,
+    )
+    return request.newBuilder().bitmapConfig(Bitmap.Config.ARGB_8888).build()
+}
+
+private fun copySoftwareArgb8888(source: Bitmap): Bitmap? = try {
+    source.copy(Bitmap.Config.ARGB_8888, false)
+} catch (_: OutOfMemoryError) {
+    null
+}
+
+private fun renderBoundedArgb8888(source: Bitmap, targetSize: IntSize): Bitmap? {
+    val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && source.config == Bitmap.Config.HARDWARE
+    val drawSource = if (isHardware) {
+        copySoftwareArgb8888(source) ?: return null
+    } else {
+        source
+    }
+    return try {
+        val output = Bitmap.createBitmap(targetSize.width, targetSize.height, Bitmap.Config.ARGB_8888)
+        output.density = source.density
+        val canvas = Canvas(output)
+        val dstRect = AndroidRect(0, 0, targetSize.width, targetSize.height)
+        val paint = android.graphics.Paint()
+        paint.isFilterBitmap = false
+        canvas.drawBitmap(drawSource, null, dstRect, paint)
+        output
+    } catch (_: OutOfMemoryError) {
+        null
+    } finally {
+        if (drawSource !== source) {
+            drawSource.recycle()
+        }
+    }
+}
+
+private fun Bitmap.fitsDrawBudget(maxBytes: Long): Boolean {
+    if (isRecycled || maxBytes < 1L) return false
+    val baseBytes = rowBytes.toLong() * height
+    val baseAlloc = allocationByteCount.toLong()
+    if (baseBytes !in 1L..maxBytes || baseAlloc !in 1L..maxBytes) return false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && hasGainmap()) {
+        val gainmapBitmap = gainmap?.gainmapContents ?: return false
+        if (gainmapBitmap.isRecycled) return false
+        val gainmapBytes = gainmapBitmap.rowBytes.toLong() * gainmapBitmap.height
+        val gainmapAlloc = gainmapBitmap.allocationByteCount.toLong()
+        if (gainmapBytes < 0L || gainmapAlloc < 0L) return false
+        if (gainmapBytes > maxBytes - baseBytes || gainmapAlloc > maxBytes - baseAlloc) return false
+    }
+    return true
+}
+
+private fun IntSize.fitPixelBudget(maxPixels: Long): IntSize {
+    if (width.toLong() * height <= maxPixels) return this
+    val wide = width >= height
+    val longSide = maxOf(width, height)
+    val shortSide = minOf(width, height)
+    var low = 1
+    var high = minOf(longSide.toLong(), maxPixels).toInt()
+    while (low < high) {
+        val mid = high - (high - low) / 2
+        val midShort = (shortSide.toLong() * mid / longSide).toInt().coerceAtLeast(1)
+        if (mid.toLong() * midShort <= maxPixels) {
+            low = mid
+        } else {
+            high = mid - 1
+        }
+    }
+    val short = (shortSide.toLong() * low / longSide).toInt().coerceAtLeast(1)
+    return if (wide) IntSize(low, short) else IntSize(short, low)
+}
+
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 private fun observeWindowVisibility(observer: ViewTreeObserver, onChange: (Int) -> Unit): (ViewTreeObserver) -> Unit {
     val listener = ViewTreeObserver.OnWindowVisibilityChangeListener { onChange(it) }
@@ -1957,7 +2042,10 @@ internal fun DrawScope.drawBackgroundImage(
     alignment: Alignment,
     scale: ContentScale,
     intrinsicSize: IntSize = IntSize(image.width, image.height),
+    byteBudget: Long = MAX_BACKGROUND_IMAGE_BYTES,
 ) {
+    val source = image.asAndroidBitmap()
+    if (source.isRecycled || source.width <= 0 || source.height <= 0) return
     val geometry = computeBackgroundImageDrawGeometry(
         bitmapSize = intrinsicSize,
         containerSize = size,
@@ -1965,9 +2053,20 @@ internal fun DrawScope.drawBackgroundImage(
         scale = scale,
         layoutDirection = layoutDirection,
     )
+    val drawnImage = if (source.fitsDrawBudget(byteBudget)) {
+        image
+    } else {
+        val maxArgbPixels = byteBudget / ARGB_BYTES_PER_PIXEL
+        if (maxArgbPixels < 1L) return
+        val fallbackSize = IntSize(source.width, source.height).fitPixelBudget(maxArgbPixels)
+        val fallback = renderBoundedArgb8888(source, fallbackSize)?.takeIf {
+            it.fitsDrawBudget(byteBudget)
+        } ?: return
+        fallback.asImageBitmap().also { it.prepareToDraw() }
+    }
     // Scale on the canvas so redrawing never allocates a destination-sized bitmap.
     drawImage(
-        image = image,
+        image = drawnImage,
         dstOffset = geometry.dstOffset,
         dstSize = geometry.dstSize,
         filterQuality = FilterQuality.Low,
@@ -2041,3 +2140,8 @@ internal fun computeBackgroundImageDrawGeometry(
 }
 
 private const val MAX_BACKGROUND_IMAGE_DIMENSION_PX = 4096f
+private const val ARGB_BYTES_PER_PIXEL = 4L
+
+// 96 MiB keeps every drawn background strictly below Android's 100 MiB RecordingCanvas per-bitmap
+// draw limit while preserving identity reuse for in-budget bitmaps up to 96 MiB.
+private const val MAX_BACKGROUND_IMAGE_BYTES = 96L * 1024 * 1024
