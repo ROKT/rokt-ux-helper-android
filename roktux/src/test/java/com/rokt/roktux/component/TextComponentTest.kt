@@ -14,13 +14,19 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.resolveDefaults
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
+import androidx.compose.ui.unit.sp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.rokt.core.testutils.annotations.DCUI_COMPONENT_TAG
 import com.rokt.core.testutils.annotations.DcuiBreakpoint
@@ -56,6 +62,7 @@ import com.rokt.roktux.viewmodel.layout.LayoutContract
 import org.junit.Assert
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.ln
 
 @RunWith(AndroidJUnit4::class)
 class TextComponentTest : BaseDcuiEspressoTest() {
@@ -496,9 +503,6 @@ class TextComponentTest : BaseDcuiEspressoTest() {
             .assertTextEquals("Offers 1 of 3")
     }
 
-    // No "styles" are set on this node, so the surrounding font size is unresolved. Relative-size
-    // tags must still degrade gracefully instead of producing an invalid (NaN/infinite) span size
-    // that Compose's text layout cannot handle.
     @Test
     @DcuiNodeJson(
         jsonString = """
@@ -510,10 +514,50 @@ class TextComponentTest : BaseDcuiEspressoTest() {
             }
         """,
     )
-    fun testRichTextRelativeSizeTagsRenderSafelyWithoutExplicitFontSize() {
+    fun testRichTextRelativeSizeTagsScaleFromDefaultFontSize() {
+        val defaultFontSizeSp = resolveDefaults(TextStyle.Default, LayoutDirection.Ltr).fontSize.value
         composeTestRule.onNodeWithTag(DCUI_COMPONENT_TAG)
             .assertIsDisplayed()
-            .assertAllSpanFontSizesAreFinite()
+            .assertRelativeFontSizesScaleAroundBase(baseFontSizeSp = defaultFontSizeSp)
+    }
+
+    @Test
+    @DcuiNodeJson(
+        jsonString = """{"type": "RichText", "node": {"value": "A <small>small <small>smaller</small> small</small> B"}}""",
+    )
+    fun testRichTextNestedSmallTagsScaleAndRestoreDefaultFontSize() {
+        val defaultFontSizeSp = resolveDefaults(TextStyle.Default, LayoutDirection.Ltr).fontSize.value
+        val smallSizeSp = defaultFontSizeSp * 0.8f
+        val spans = composeTestRule.onNodeWithTag(DCUI_COMPONENT_TAG)
+            .assertIsDisplayed()
+            .getAbsoluteFontSizeSpans()
+        Assert.assertEquals(listOf(2 to 8, 8 to 15, 15 to 21), spans.map { it.start to it.end })
+        Assert.assertEquals(smallSizeSp, spans[0].item.fontSize.value, 0.01f)
+        Assert.assertEquals(smallSizeSp * 0.8f, spans[1].item.fontSize.value, 0.01f)
+        Assert.assertEquals(smallSizeSp, spans[2].item.fontSize.value, 0.01f)
+    }
+
+    @Test
+    @DcuiNodeJson(
+        jsonString = """{"type": "RichText", "node": {"value": "A <big>outer <big><big><big><big><big><big><big><big><big><big><big><big><big><big>capped</big></big></big></big></big></big></big></big></big></big></big></big></big></big> outer</big> B"}}""",
+    )
+    fun testRichTextNestedBigTagsCapAtMaxAndRestoreDefaultFontSize() {
+        val defaultFontSizeSp = resolveDefaults(TextStyle.Default, LayoutDirection.Ltr).fontSize.value
+        val bigSizeSp = defaultFontSizeSp * 1.25f
+        val spans = composeTestRule.onNodeWithTag(DCUI_COMPONENT_TAG)
+            .assertIsDisplayed()
+            .getAbsoluteFontSizeSpans()
+        Assert.assertEquals(listOf(2 to 8, 8 to 14, 14 to 20), spans.map { it.start to it.end })
+        Assert.assertEquals(bigSizeSp, spans[0].item.fontSize.value, 0.01f)
+        Assert.assertEquals(MAX_TEXT_FONT_SIZE_SP, spans[1].item.fontSize.value, 0.01f)
+        Assert.assertEquals(bigSizeSp, spans[2].item.fontSize.value, 0.01f)
+    }
+
+    @Test
+    fun testDefaultRelativeFontSizeCapsAtMaxFontSize() {
+        val defaultFontSizeSp = resolveDefaults(TextStyle.Default, LayoutDirection.Ltr).fontSize.value
+        val beyondCeiling = 2.0 * MAX_TEXT_FONT_SIZE_SP / defaultFontSizeSp
+        Assert.assertEquals(MAX_TEXT_FONT_SIZE_SP.sp, resolveDefaultRelativeFontSize(ln(beyondCeiling)))
     }
 
     @Test
@@ -521,7 +565,7 @@ class TextComponentTest : BaseDcuiEspressoTest() {
     fun testRichTextRelativeSizeTagsScaleFromExplicitBaseFontSize() {
         composeTestRule.onNodeWithTag(DCUI_COMPONENT_TAG)
             .assertIsDisplayed()
-            .assertRelativeFontSizesScaleAroundBase(baseFontSizeSp = 16)
+            .assertRelativeFontSizesScaleAroundBase(baseFontSizeSp = 16f)
     }
 
     @Test
@@ -564,38 +608,31 @@ class TextComponentTest : BaseDcuiEspressoTest() {
     }
 }
 
-private fun SemanticsNodeInteraction.getRelativeSizeSpanFontSizesSp(): List<Float> {
+private fun SemanticsNodeInteraction.getAbsoluteFontSizeSpans(): List<AnnotatedString.Range<SpanStyle>> {
     val textLayoutResults = mutableListOf<TextLayoutResult>()
     fetchSemanticsNode().config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(textLayoutResults)
     val annotatedString = textLayoutResults.getOrNull(0)?.layoutInput?.text ?: return emptyList()
     return annotatedString.spanStyles
         .sortedBy { it.start }
-        .mapNotNull { range -> range.item.fontSize.takeIf { it.isSpecified }?.value }
+        .filter { it.item.fontSize.isSpecified }
+        .onEach { range ->
+            val fontSize = range.item.fontSize
+            Assert.assertTrue("Expected an absolute span font size, got $fontSize", fontSize.isSp)
+            Assert.assertTrue("Expected a bounded span font size, got $fontSize", fontSize.value in 0f..MAX_TEXT_FONT_SIZE_SP)
+        }
 }
 
-// Regression coverage: relative-size tags (<big>, <small>, <h1>-<h6>) must never surface a
-// NaN/infinite font size in the rendered AnnotatedString, which crashes Compose text layout.
-private fun SemanticsNodeInteraction.assertAllSpanFontSizesAreFinite(): SemanticsNodeInteraction {
-    val spanFontSizes = getRelativeSizeSpanFontSizesSp()
-    Assert.assertTrue("Expected relative-size spans to be present", spanFontSizes.isNotEmpty())
-    spanFontSizes.forEach { fontSize ->
-        Assert.assertTrue(
-            "Relative-size span produced a non-finite font size: $fontSize",
-            fontSize.isFinite(),
-        )
-    }
-    return this
-}
+private fun SemanticsNodeInteraction.getRelativeSizeSpanFontSizesSp(): List<Float> = getAbsoluteFontSizeSpans().map { it.item.fontSize.value }
 
 private fun SemanticsNodeInteraction.assertRelativeFontSizesScaleAroundBase(
-    baseFontSizeSp: Int,
+    baseFontSizeSp: Float,
 ): SemanticsNodeInteraction {
     val spanFontSizes = getRelativeSizeSpanFontSizesSp()
     Assert.assertTrue("Expected 3 relative-size spans, got $spanFontSizes", spanFontSizes.size == 3)
     val (big, small, heading) = spanFontSizes
-    Assert.assertTrue("<big> ($big) should render larger than the base font size ($baseFontSizeSp)", big > baseFontSizeSp)
-    Assert.assertTrue("<small> ($small) should render smaller than the base font size ($baseFontSizeSp)", small < baseFontSizeSp)
-    Assert.assertTrue("<h1> ($heading) should render larger than <big> ($big)", heading > big)
+    Assert.assertEquals("<big> should use Android's scale factor", baseFontSizeSp * 1.25f, big, 0.01f)
+    Assert.assertEquals("<small> should use Android's scale factor", baseFontSizeSp * 0.8f, small, 0.01f)
+    Assert.assertEquals("<h1> should use Android's scale factor", baseFontSizeSp * 1.5f, heading, 0.01f)
     return this
 }
 

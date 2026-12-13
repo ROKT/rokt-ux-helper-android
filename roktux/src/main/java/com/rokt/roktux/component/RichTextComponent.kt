@@ -28,26 +28,30 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.resolveDefaults
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
-import androidx.compose.ui.unit.em
-import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 import androidx.core.text.HtmlCompat
 import androidx.core.text.getSpans
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.TextUiTransform
+import com.rokt.modelmapper.utils.MAX_TEXT_FONT_SIZE_SP
 import com.rokt.modelmapper.utils.boundTextFontSize
 import com.rokt.roktux.component.button.LocalIsButtonContent
 import com.rokt.roktux.utils.getRichTextValue
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import java.util.Locale
+import kotlin.math.exp
+import kotlin.math.ln
 
 internal const val MAX_CACHED_RICH_TEXT_ENTRIES = 32
 internal const val MAX_CACHED_RICH_TEXT_LENGTH = 4096
@@ -413,9 +417,12 @@ internal class ParsedRichText(spanned: Spanned) {
         urlSpanStyle: SpanStyle?,
         onClick: (url: String) -> Unit,
     ): AnnotatedString = buildAnnotatedString {
+        val baseFontSizeSp = boundTextFontSize(fontSize.takeIf { it.isSp }?.value)
         spans.forEach { (span, start, end) ->
             val style = when (span) {
-                is RelativeSizeSpan -> span.spanStyle(fontSize)
+                is RelativeSizeSpan -> baseFontSizeSp?.let { size ->
+                    SpanStyle(fontSize = boundTextFontSize(size * span.sizeChange)?.sp ?: TextUnit.Unspecified)
+                }
 
                 is StyleSpan -> span.spanStyle()
 
@@ -452,7 +459,35 @@ internal class ParsedRichText(spanned: Spanned) {
                 addStyle(style, start, end)
             }
         }
+        if (baseFontSizeSp == null && hasRelativeSizes) addDefaultRelativeFontSizes()
         append(text)
+    }
+
+    private fun AnnotatedString.Builder.addDefaultRelativeFontSizes() {
+        val events = mutableListOf<RelativeSizeEvent>()
+        for ((span, start, end) in spans) {
+            if (span !is RelativeSizeSpan) continue
+            val scale = span.sizeChange
+            if (start >= end || !scale.isFinite() || scale <= 0f) continue
+            val logScale = ln(scale.toDouble())
+            events.add(RelativeSizeEvent(start, logScale, 1))
+            events.add(RelativeSizeEvent(end, -logScale, -1))
+        }
+        events.sortBy { it.offset }
+
+        // Sum the active scales in log space so we can clip the result without losing the
+        // contribution of spans that end later. Emit one absolute size per non-overlapping run.
+        var activeCount = 0
+        var logScale = 0.0
+        var offset = 0
+        for (event in events) {
+            if (offset < event.offset && activeCount > 0) {
+                addStyle(SpanStyle(fontSize = resolveDefaultRelativeFontSize(logScale)), offset, event.offset)
+            }
+            offset = event.offset
+            activeCount += event.countDelta
+            logScale = if (activeCount == 0) 0.0 else logScale + event.logScaleDelta
+        }
     }
 
     private data class HtmlSpan(val value: Any, val start: Int, val end: Int)
@@ -466,18 +501,17 @@ private fun BackgroundColorSpan.spanStyle(): SpanStyle = SpanStyle(background = 
 
 private fun StrikethroughSpan.spanStyle(): SpanStyle = SpanStyle(textDecoration = TextDecoration.LineThrough)
 
-private fun RelativeSizeSpan.spanStyle(fontSize: TextUnit): SpanStyle = SpanStyle(
-    fontSize = if (fontSize.isSpecified && fontSize.value.isFinite()) {
-        // Base size is known, so scale it directly to an absolute size and keep it within the ceiling.
-        boundTextFontSize(fontSize.value * sizeChange)?.sp ?: TextUnit.Unspecified
-    } else {
-        // No usable base size (e.g. no surrounding font size was set). Express the change
-        // relative to whatever size Compose ultimately resolves for this text instead of
-        // multiplying an unspecified/non-finite value, which would produce a NaN/infinite
-        // Sp that Compose's text layout cannot handle.
-        sizeChange.em
-    },
-)
+// The default font size is the same for both layout directions.
+private val defaultFontSizeSp = resolveDefaults(TextStyle.Default, LayoutDirection.Ltr).fontSize.value
+private val maxDefaultRelativeScaleLog = ln(MAX_TEXT_FONT_SIZE_SP.toDouble() / defaultFontSizeSp)
+
+internal fun resolveDefaultRelativeFontSize(logScale: Double): TextUnit = if (logScale >= maxDefaultRelativeScaleLog) {
+    MAX_TEXT_FONT_SIZE_SP.sp
+} else {
+    (defaultFontSizeSp * exp(logScale)).toFloat().sp
+}
+
+private data class RelativeSizeEvent(val offset: Int, val logScaleDelta: Double, val countDelta: Int)
 
 private fun StyleSpan.spanStyle(): SpanStyle? = when (style) {
     Typeface.BOLD -> SpanStyle(fontWeight = FontWeight.Bold)
