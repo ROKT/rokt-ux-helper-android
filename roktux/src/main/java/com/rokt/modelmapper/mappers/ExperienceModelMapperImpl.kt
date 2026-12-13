@@ -384,6 +384,13 @@ class ExperienceModelMapperImpl(
                     if (frame.itemBudget.closeButtonReserveUsed > frame.scope.maxItemCloseButtonReserveUsed) {
                         frame.scope.maxItemCloseButtonReserveUsed = frame.itemBudget.closeButtonReserveUsed
                     }
+                    if (frame.itemBudget.backgroundUsed > frame.scope.maxItemBackgroundImagesUsed) {
+                        frame.scope.maxItemBackgroundImagesUsed = frame.itemBudget.backgroundUsed
+                    }
+                    val itemBackgroundReserveUsed = frame.itemBudget.closeButtonBackgroundReserveUsed
+                    if (itemBackgroundReserveUsed > frame.scope.maxItemCloseButtonBackgroundReserveUsed) {
+                        frame.scope.maxItemCloseButtonBackgroundReserveUsed = itemBackgroundReserveUsed
+                    }
                     if (frame.itemBudget.omittedAnyImage) {
                         frame.scope.omittedAnyImage = true
                     }
@@ -412,6 +419,10 @@ class ExperienceModelMapperImpl(
                 is TransformFrame.CommitChildBudget -> {
                     frame.parentBudget.consume(frame.childBudget.used)
                     frame.parentBudget.consumeCloseButtonReserve(frame.childBudget.closeButtonReserveUsed)
+                    frame.parentBudget.consumeBackground(frame.childBudget.backgroundUsed)
+                    frame.parentBudget.consumeCloseButtonBackgroundReserve(
+                        frame.childBudget.closeButtonBackgroundReserveUsed,
+                    )
                     if (frame.childBudget.omittedAnyImage) {
                         frame.parentBudget.recordOmission()
                     }
@@ -424,6 +435,8 @@ class ExperienceModelMapperImpl(
                     val stackedCost: Int
                     val imagesUsed: Int
                     val closeButtonReserveUsed: Int
+                    val backgroundImagesUsed: Int
+                    val closeButtonBackgroundReserveUsed: Int
                     val omittedAnyImage: Boolean
                     val scope = frame.scope
                     when (val node = frame.node) {
@@ -434,28 +447,46 @@ class ExperienceModelMapperImpl(
                             }
                             stackedCost = totalCost
                             val stackedBudget = requireNotNull(scope.stackedBudget)
+                            uiModel =
+                                transformCatalogStackedCollection(node, offerModel, stackedBudget) { index, _, _ ->
+                                    mappedChildren[index].uiModel
+                                }
                             imagesUsed = stackedBudget.used
                             closeButtonReserveUsed = stackedBudget.closeButtonReserveUsed
+                            backgroundImagesUsed = stackedBudget.backgroundUsed
+                            closeButtonBackgroundReserveUsed = stackedBudget.closeButtonBackgroundReserveUsed
                             omittedAnyImage = stackedBudget.omittedAnyImage
-                            uiModel = transformCatalogStackedCollection(node, offerModel) { index, _, _ ->
-                                mappedChildren[index].uiModel
-                            }
                         }
 
                         is LayoutSchemaModel.CatalogCombinedCollection -> {
                             stackedCost = mappedChildren.maxOfOrNull { it.stackedCost } ?: 0
-                            imagesUsed = scope.maxItemImagesUsed
-                            closeButtonReserveUsed = scope.maxItemCloseButtonReserveUsed
-                            omittedAnyImage = scope.omittedAnyImage
-                            uiModel = transformCatalogCombinedCollection(node, offerModel) { index, _, _ ->
-                                mappedChildren[index].uiModel
+                            val collectionBudget = scope.parentBudget.fork()
+                            collectionBudget.consume(scope.maxItemImagesUsed)
+                            collectionBudget.consumeCloseButtonReserve(scope.maxItemCloseButtonReserveUsed)
+                            collectionBudget.consumeBackground(scope.maxItemBackgroundImagesUsed)
+                            collectionBudget.consumeCloseButtonBackgroundReserve(
+                                scope.maxItemCloseButtonBackgroundReserveUsed,
+                            )
+                            if (scope.omittedAnyImage) {
+                                collectionBudget.recordOmission()
                             }
+                            uiModel =
+                                transformCatalogCombinedCollection(node, offerModel, collectionBudget) { index, _, _ ->
+                                    mappedChildren[index].uiModel
+                                }
+                            imagesUsed = collectionBudget.used
+                            closeButtonReserveUsed = collectionBudget.closeButtonReserveUsed
+                            backgroundImagesUsed = collectionBudget.backgroundUsed
+                            closeButtonBackgroundReserveUsed = collectionBudget.closeButtonBackgroundReserveUsed
+                            omittedAnyImage = collectionBudget.omittedAnyImage
                         }
 
                         else -> error("Unexpected collection frame node: $node")
                     }
                     scope.parentBudget.consume(imagesUsed)
                     scope.parentBudget.consumeCloseButtonReserve(closeButtonReserveUsed)
+                    scope.parentBudget.consumeBackground(backgroundImagesUsed)
+                    scope.parentBudget.consumeCloseButtonBackgroundReserve(closeButtonBackgroundReserveUsed)
                     if (omittedAnyImage) {
                         scope.parentBudget.recordOmission()
                     }
@@ -464,7 +495,12 @@ class ExperienceModelMapperImpl(
                         nextCatalogDropdownAttributeIndex = nextIndex
                     }
                     val existing = collectionCache[frame.cacheKey]
-                    if (existing == null || existing.omittedAnyImage || existing.closeButtonReserveUsed > 0) {
+                    if (existing == null ||
+                        existing.omittedAnyImage ||
+                        existing.closeButtonReserveUsed > 0 ||
+                        existing.closeButtonBackgroundReserveUsed > 0
+                    ) {
+                        val backgroundReserveRemainingBefore = scope.closeButtonBackgroundReserveRemainingBefore
                         collectionCache[frame.cacheKey] = CachedCatalogCollection(
                             uiModel = uiModel,
                             nextDropdownIndexAfter = nextCatalogDropdownAttributeIndex,
@@ -472,9 +508,13 @@ class ExperienceModelMapperImpl(
                             maxRelativeDepth = maxRelativeDepth,
                             imagesUsed = imagesUsed,
                             closeButtonReserveUsed = closeButtonReserveUsed,
+                            backgroundImagesUsed = backgroundImagesUsed,
+                            closeButtonBackgroundReserveUsed = closeButtonBackgroundReserveUsed,
                             omittedAnyImage = omittedAnyImage,
                             remainingBefore = scope.remainingBefore,
                             closeButtonReserveRemainingBefore = scope.closeButtonReserveRemainingBefore,
+                            backgroundRemainingBefore = scope.backgroundRemainingBefore,
+                            closeButtonBackgroundReserveRemainingBefore = backgroundReserveRemainingBefore,
                             allowCloseButtonReserve = scope.allowCloseButtonReserve,
                         )
                     }
@@ -525,6 +565,7 @@ class ExperienceModelMapperImpl(
                         offerModel = offerModel,
                         mappedChildren = mappedChildren,
                         itemIndex = frame.itemIndex,
+                        imageNodeBudget = frame.imageNodeBudget,
                     )
                     valueStack.addLast(
                         MappedNode(
@@ -570,21 +611,21 @@ class ExperienceModelMapperImpl(
 
         when (node) {
             is LayoutSchemaModel.BasicText -> {
-                val mapped = transformBasicText(node) { value ->
+                val mapped = transformBasicText(node, imageNodeBudget) { value ->
                     bindValue(value, responseContextKey, offerModel, itemIndex)
                 }
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
             is LayoutSchemaModel.RichText -> {
-                val mapped = transformRichText(node) { value ->
+                val mapped = transformRichText(node, imageNodeBudget) { value ->
                     bindValue(value, responseContextKey, offerModel, itemIndex)
                 }
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
             is LayoutSchemaModel.ProgressIndicator -> {
-                val mapped = transformProgressIndicator(node) { indicatorText ->
+                val mapped = transformProgressIndicator(node, imageNodeBudget) { indicatorText ->
                     bindValue(indicatorText, responseContextKey, offerModel, itemIndex)
                 }
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
@@ -592,40 +633,47 @@ class ExperienceModelMapperImpl(
 
             is LayoutSchemaModel.OneByOneDistribution -> {
                 require(allowDistribution) { "OneByOneDistribution is only allowed in outer layout" }
-                valueStack.addLast(MappedNode(uiModel = transformOneByOneDistribution(node), stackedCost = 0))
+                valueStack.addLast(
+                    MappedNode(uiModel = transformOneByOneDistribution(node, imageNodeBudget), stackedCost = 0),
+                )
             }
 
             is LayoutSchemaModel.GroupedDistribution -> {
                 require(allowDistribution) { "GroupedDistribution is only allowed in outer layout" }
-                valueStack.addLast(MappedNode(uiModel = transformGroupedDistribution(node), stackedCost = 0))
+                valueStack.addLast(
+                    MappedNode(uiModel = transformGroupedDistribution(node, imageNodeBudget), stackedCost = 0),
+                )
             }
 
             is LayoutSchemaModel.CarouselDistribution -> {
                 require(allowDistribution) { "CarouselDistribution is only allowed in outer layout" }
-                valueStack.addLast(MappedNode(uiModel = transformCarouselDistribution(node), stackedCost = 0))
+                valueStack.addLast(
+                    MappedNode(uiModel = transformCarouselDistribution(node, imageNodeBudget), stackedCost = 0),
+                )
             }
 
             is LayoutSchemaModel.StaticImage -> {
-                val mapped = transformStaticImage(node).takeIf { image ->
-                    !image.hasRenderableUrl() || imageNodeBudget.tryAcquire()
+                val hasForegroundUrl = node.node.url.light.isNotBlank() || !node.node.url.dark.isNullOrBlank()
+                val mapped = if (!hasForegroundUrl || imageNodeBudget.tryAcquire()) {
+                    transformStaticImage(node, imageNodeBudget)
+                } else {
+                    null
                 }
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
             is LayoutSchemaModel.DataImage -> {
-                val mapped = transformDataImage(node, offerModel, module, itemIndex).takeIf { image ->
-                    !image.hasRenderableUrl() || imageNodeBudget.tryAcquire()
-                }
+                val mapped = transformDataImageOrNull(node, offerModel, module, itemIndex, imageNodeBudget)
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
             is LayoutSchemaModel.DataIcon -> {
-                val mapped = transformDataIcon(node, offerModel, module, itemIndex)
+                val mapped = transformDataIcon(node, offerModel, module, itemIndex, imageNodeBudget)
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
             is LayoutSchemaModel.StaticIcon -> {
-                valueStack.addLast(MappedNode(uiModel = transformStaticIcon(node), stackedCost = 0))
+                valueStack.addLast(MappedNode(uiModel = transformStaticIcon(node, imageNodeBudget), stackedCost = 0))
             }
 
             is LayoutSchemaModel.DataImageCarousel -> {
@@ -634,7 +682,12 @@ class ExperienceModelMapperImpl(
             }
 
             is LayoutSchemaModel.CatalogDropdown -> {
-                val mapped = transformCatalogDropdown(node, offerModel, nextCatalogDropdownAttributeIndex++)
+                val mapped = transformCatalogDropdown(
+                    node,
+                    offerModel,
+                    nextCatalogDropdownAttributeIndex++,
+                    imageNodeBudget,
+                )
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
@@ -840,6 +893,8 @@ class ExperienceModelMapperImpl(
             }
             imageNodeBudget.consume(cached.imagesUsed)
             imageNodeBudget.consumeCloseButtonReserve(cached.closeButtonReserveUsed)
+            imageNodeBudget.consumeBackground(cached.backgroundImagesUsed)
+            imageNodeBudget.consumeCloseButtonBackgroundReserve(cached.closeButtonBackgroundReserveUsed)
             if (cached.omittedAnyImage) {
                 imageNodeBudget.recordOmission()
             }
@@ -859,6 +914,8 @@ class ExperienceModelMapperImpl(
             parentBudget = imageNodeBudget,
             remainingBefore = imageNodeBudget.remaining,
             closeButtonReserveRemainingBefore = imageNodeBudget.closeButtonReserveRemaining,
+            backgroundRemainingBefore = imageNodeBudget.backgroundRemaining,
+            closeButtonBackgroundReserveRemainingBefore = imageNodeBudget.closeButtonBackgroundReserveRemaining,
             allowCloseButtonReserve = imageNodeBudget.allowCloseButtonReserve,
             dropdownIndexBefore = dropdownIndexBefore,
             stackedBudget = stackedBudget,
@@ -905,12 +962,18 @@ class ExperienceModelMapperImpl(
     }
 
     private fun canReuseCachedCollection(cached: CachedCatalogCollection, imageNodeBudget: ImageNodeBudget): Boolean {
+        val backgroundReserveMatch =
+            cached.closeButtonBackgroundReserveRemainingBefore == imageNodeBudget.closeButtonBackgroundReserveRemaining
         val exactBudgetMatch = cached.remainingBefore == imageNodeBudget.remaining &&
             cached.closeButtonReserveRemainingBefore == imageNodeBudget.closeButtonReserveRemaining &&
+            cached.backgroundRemainingBefore == imageNodeBudget.backgroundRemaining &&
+            backgroundReserveMatch &&
             cached.allowCloseButtonReserve == imageNodeBudget.allowCloseButtonReserve
         val fitsWithoutTruncation = !cached.omittedAnyImage &&
             cached.closeButtonReserveUsed == 0 &&
-            imageNodeBudget.remaining >= cached.imagesUsed
+            cached.closeButtonBackgroundReserveUsed == 0 &&
+            imageNodeBudget.remaining >= cached.imagesUsed &&
+            imageNodeBudget.backgroundRemaining >= cached.backgroundImagesUsed
         return exactBudgetMatch || fitsWithoutTruncation
     }
 
@@ -927,6 +990,7 @@ class ExperienceModelMapperImpl(
                 node = node,
                 itemIndex = frame.itemIndex,
                 childCount = children.size,
+                imageNodeBudget = frame.imageNodeBudget,
             ),
         )
         if (useWhenBudgetScope) {
@@ -982,41 +1046,51 @@ class ExperienceModelMapperImpl(
         offerModel: OfferModel?,
         mappedChildren: List<MappedNode>,
         itemIndex: Int,
+        imageNodeBudget: ImageNodeBudget,
     ): LayoutSchemaUiModel? {
         var childCursor = 0
         val nextChild: (LayoutSchemaModel) -> LayoutSchemaUiModel? = { mappedChildren[childCursor++].uiModel }
 
         return when (node) {
-            is LayoutSchemaModel.Column -> transformColumn(node, false, nextChild)
+            is LayoutSchemaModel.Column -> transformColumn(node, false, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.ScrollableColumn -> transformColumn(node.toColumn(), true, nextChild)
+            is LayoutSchemaModel.ScrollableColumn -> transformColumn(node.toColumn(), true, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.Row -> transformRow(node, false, nextChild)
+            is LayoutSchemaModel.Row -> transformRow(node, false, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.ScrollableRow -> transformRow(node.toRow(), true, nextChild)
+            is LayoutSchemaModel.ScrollableRow -> transformRow(node.toRow(), true, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.ZStack -> transformZStack(node, nextChild)
+            is LayoutSchemaModel.ZStack -> transformZStack(node, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.CreativeResponse -> transformCreativeResponse(node, offerModel) { _, _ ->
+            is LayoutSchemaModel.CreativeResponse -> transformCreativeResponse(
+                node,
+                offerModel,
+                imageNodeBudget,
+            ) { _, _ ->
                 mappedChildren[childCursor++].uiModel
             }
 
-            is LayoutSchemaModel.CloseButton -> transformCloseButton(node, nextChild)
+            is LayoutSchemaModel.CloseButton -> transformCloseButton(node, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.StaticLink -> transformStaticLink(node, nextChild)
+            is LayoutSchemaModel.StaticLink -> transformStaticLink(node, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.ToggleButtonStateTrigger -> transformToggleButtonStateTrigger(node, nextChild)
+            is LayoutSchemaModel.ToggleButtonStateTrigger -> transformToggleButtonStateTrigger(
+                node,
+                imageNodeBudget,
+                nextChild,
+            )
 
-            is LayoutSchemaModel.ProgressControl -> transformProgressControl(node, nextChild)
+            is LayoutSchemaModel.ProgressControl -> transformProgressControl(node, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.Overlay -> transformOverlay(node, nextChild)
+            is LayoutSchemaModel.Overlay -> transformOverlay(node, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.BottomSheet -> transformBottomSheet(node, nextChild)
+            is LayoutSchemaModel.BottomSheet -> transformBottomSheet(node, imageNodeBudget, nextChild)
 
             is LayoutSchemaModel.CatalogResponseButton -> transformCatalogResponseButton(
                 node,
                 offerModel,
                 itemIndex,
+                imageNodeBudget,
                 nextChild,
             )
 
@@ -1024,6 +1098,7 @@ class ExperienceModelMapperImpl(
                 node,
                 offerModel,
                 itemIndex,
+                imageNodeBudget,
                 nextChild,
             )
 
@@ -1069,9 +1144,13 @@ class ExperienceModelMapperImpl(
         val maxRelativeDepth: Int,
         val imagesUsed: Int,
         val closeButtonReserveUsed: Int,
+        val backgroundImagesUsed: Int,
+        val closeButtonBackgroundReserveUsed: Int,
         val omittedAnyImage: Boolean,
         val remainingBefore: Int,
         val closeButtonReserveRemainingBefore: Int,
+        val backgroundRemainingBefore: Int,
+        val closeButtonBackgroundReserveRemainingBefore: Int,
         val allowCloseButtonReserve: Boolean,
     )
 
@@ -1079,12 +1158,16 @@ class ExperienceModelMapperImpl(
         val parentBudget: ImageNodeBudget,
         val remainingBefore: Int,
         val closeButtonReserveRemainingBefore: Int,
+        val backgroundRemainingBefore: Int,
+        val closeButtonBackgroundReserveRemainingBefore: Int,
         val allowCloseButtonReserve: Boolean,
         val dropdownIndexBefore: Int,
         var dropdownIndexAfterTemplate: Int? = null,
         val stackedBudget: ImageNodeBudget? = null,
         var maxItemImagesUsed: Int = 0,
         var maxItemCloseButtonReserveUsed: Int = 0,
+        var maxItemBackgroundImagesUsed: Int = 0,
+        var maxItemCloseButtonBackgroundReserveUsed: Int = 0,
         var omittedAnyImage: Boolean = false,
     )
 
@@ -1114,7 +1197,12 @@ class ExperienceModelMapperImpl(
         data class CommitChildBudget(val parentBudget: ImageNodeBudget, val childBudget: ImageNodeBudget) :
             TransformFrame
 
-        data class BuildContainer(val node: LayoutSchemaModel, val itemIndex: Int, val childCount: Int) : TransformFrame
+        data class BuildContainer(
+            val node: LayoutSchemaModel,
+            val itemIndex: Int,
+            val childCount: Int,
+            val imageNodeBudget: ImageNodeBudget,
+        ) : TransformFrame
 
         data class BuildWhen(
             val node: LayoutSchemaModel.When,

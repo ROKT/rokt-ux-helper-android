@@ -3,6 +3,7 @@ package com.rokt.modelmapper.mappers
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.rokt.core.testutils.TestJsonLoader
 import com.rokt.modelmapper.data.DataBindingImpl
+import com.rokt.modelmapper.model.txn.SelectImage
 import com.rokt.modelmapper.model.txn.SelectOffer
 import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
@@ -16,6 +17,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -623,6 +625,563 @@ class ImageNodeBudgetTest {
         }
         assertEquals(listOf(1, 1, 0), closeImageCounts)
         assertEquals(MAX_CLOSE_BUTTON_IMAGE_NODES_PER_LAYOUT, closeImageCounts.sum())
+    }
+
+    @Test
+    fun `background images on ordinary nodes are capped by per-layout background budget`() {
+        val baseResponse = loadBaseResponse()
+        val totalNodes = MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT + 12
+        val textNodes = List(totalNodes) { index ->
+            basicTextWithBackgroundImageJson("Item $index", "https://example.com/bg-$index.png")
+        }
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson(textNodes.joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val mappedTexts = column.children.filterIsInstance<LayoutSchemaUiModel.BasicTextUiModel>()
+
+        assertEquals(totalNodes, mappedTexts.size)
+        val keptBackgroundCount = mappedTexts.count { it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null }
+        assertEquals(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT, keptBackgroundCount)
+        assertNull(mappedTexts.last().ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals("#ffffff", mappedTexts.last().ownModifiers?.firstOrNull()?.default?.backgroundColor?.light)
+    }
+
+    @Test
+    fun `decorative background images do not starve foreground product images`() {
+        val baseResponse = loadBaseResponse()
+        val backgroundColumns = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT + 4) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val foregroundImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/fg-$index.png")
+        }
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((backgroundColumns + foregroundImages).joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val mappedForeground = column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>()
+        val mappedBackgroundColumns = column.children.filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+        val keptBackgrounds = mappedBackgroundColumns.count {
+            it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null
+        }
+
+        assertEquals(MAX_IMAGE_NODES_PER_LAYOUT, mappedForeground.size)
+        assertEquals(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT, keptBackgrounds)
+    }
+
+    @Test
+    fun `CloseButton decorative background does not steal close button reserve from dismiss image`() {
+        val baseResponse = loadBaseResponse()
+        val contentImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/content-$index.png")
+        }
+        val fillerBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT) { index ->
+            columnWithBackgroundImageJson("https://example.com/filler-bg-$index.png")
+        }
+        val decorativeChildren = List(MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_LAYOUT) { index ->
+            basicTextWithBackgroundImageJson("Label $index", "https://example.com/decorative-bg-$index.png")
+        }
+        val dismissImage = staticImageJson("https://example.com/close-glyph.png")
+        val closeButtonStyles =
+            """{"elements":{"own":[{"default":{"background":{"backgroundImage":{"url":{"light":"https://example.com/close-bg.png"},"scaleType":"fit","position":"center"}}}}]}}"""
+        val closeButtonChildren = (decorativeChildren + dismissImage).joinToString(",")
+        val closeButtonJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$closeButtonStyles,"children":[$closeButtonChildren]}}"""
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((contentImages + fillerBackgrounds + closeButtonJson).joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val closeButton = column.children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        val decorativeTexts = closeButton.children.filterIsInstance<LayoutSchemaUiModel.BasicTextUiModel>()
+        val dismissImages = closeButton.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>()
+        val keptCloseBackgrounds = decorativeTexts.count {
+            it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null
+        } + if (closeButton.ownModifiers?.firstOrNull()?.default?.backgroundImage != null) 1 else 0
+
+        assertEquals(MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_LAYOUT, keptCloseBackgrounds)
+        assertNull(closeButton.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(1, dismissImages.size)
+        assertEquals("https://example.com/close-glyph.png", dismissImages.single().lightUrl)
+    }
+
+    @Test
+    fun `background-only CloseButton retains its dismiss background after background budget is exhausted`() {
+        val baseResponse = loadBaseResponse()
+        val fillerBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT) { index ->
+            columnWithBackgroundImageJson("https://example.com/filler-bg-$index.png")
+        }
+        val closeButtonStyles =
+            """{"elements":{"own":[{"default":{"background":{"backgroundImage":{"url":{"light":"https://example.com/close-glyph-bg.png"},"scaleType":"fit","position":"center"}}}}]}}"""
+        val closeButtonJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$closeButtonStyles,"children":[]}}"""
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((fillerBackgrounds + closeButtonJson).joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val closeButton = column.children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+
+        assertEquals(
+            "https://example.com/close-glyph-bg.png",
+            closeButton.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+
+        val exhausted = ImageNodeBudget(limit = 0, backgroundLimit = 0)
+        val closeBudget = exhausted.forkForCloseButton()
+        repeat(MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_LAYOUT) { assertTrue(closeBudget.tryAcquireBackground()) }
+        assertFalse(closeBudget.tryAcquireBackground())
+    }
+
+    @Test
+    fun `hidden DataImageCarousel indicators do not consume background budget`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_image_carousel_key.json")
+        val carouselOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val fillerBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 1) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val indicatorBg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/carousel-ind-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val carouselStyles =
+            """{"elements":{"own":[],"indicator":[{"default":{"background":$indicatorBg}}],""" +
+                """"activeIndicator":[{"default":{"background":$indicatorBg}}],""" +
+                """"seenIndicator":[{"default":{"background":$indicatorBg}}],""" +
+                """"progressIndicatorContainer":[{"default":{"background":$indicatorBg}}]}}"""
+        val trailingBackground = columnWithBackgroundImageJson("https://example.com/trailing-bg.png")
+
+        listOf(
+            "",
+            """"indicators":{"show":false,"activeIndicatorMode":"normal"},""",
+        ).forEach { indicatorsField ->
+            val carouselJson =
+                """{"type":"DataImageCarousel","node":{"imageKey":"creativeCarouselImageVertical","duration":0,$indicatorsField"styles":$carouselStyles}}"""
+            val schema = json.decodeFromString<LayoutSchemaModel>(
+                scrollableColumnJson((fillerBackgrounds + carouselJson + trailingBackground).joinToString(",")),
+            )
+            val response = replaceFirstSlotSchema(baseResponse, schema, offer = carouselOffer)
+
+            val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+                .transformResponse()
+                .getOrThrow()
+            val column = experience.plugins.first().slots.first().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            val carousel = column.children.filterIsInstance<LayoutSchemaUiModel.DataImageCarouselUiModel>().single()
+            val trailing = column.children.filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>().last()
+
+            assertNull(carousel.progressIndicatorContainer?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+            assertNull(carousel.indicatorStyle?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+            assertNull(carousel.activeIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+            assertNull(carousel.seenIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+            assertEquals(
+                "https://example.com/trailing-bg.png",
+                trailing.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+            )
+        }
+    }
+
+    @Test
+    fun `repeated indicator and dropdown option styles omit background images`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_catalog_item_images.json")
+        val baseOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val carouselImages = (1..20).associate { index ->
+            "creativeCarouselImageVertical.$index" to SelectImage(light = "https://example.com/slide-$index.png")
+        }
+        val offerWithManySlides = baseOffer.copy(
+            creative = baseOffer.creative?.copy(images = carouselImages),
+        )
+        val bg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/repeated-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val progressJson =
+            """{"type":"ProgressIndicator","node":{"indicator":"%^STATE.IndicatorPosition^%","styles":{"elements":{"own":[{"default":{"background":$bg}}],"indicator":[{"default":{"background":$bg}}],"activeIndicator":[{"default":{"background":$bg}}],"seenIndicator":[{"default":{"background":$bg}}]}}}}"""
+        val carouselJson =
+            """{"type":"DataImageCarousel","node":{"imageKey":"creativeCarouselImageVertical","duration":0,"indicators":{"show":true,"activeIndicatorMode":"normal"},"styles":{"elements":{"own":[],"indicator":[{"default":{"background":$bg}}],"activeIndicator":[{"default":{"background":$bg}}],"seenIndicator":[{"default":{"background":$bg}}],"progressIndicatorContainer":[{"default":{"background":$bg}}]}}}}"""
+        val galleryJson =
+            """{"type":"CatalogImageGallery","node":{"showIndicators":true,"styles":{"elements":{"own":[],"mainImage":[{"default":{"background":$bg}}],"indicator":[{"default":{"background":$bg}}],"activeIndicator":[{"default":{"background":$bg}}],"seenIndicator":[{"default":{"background":$bg}}],"progressIndicatorContainer":[{"default":{"background":$bg}}]}}}}"""
+        val dropdownJson =
+            """{"type":"CatalogDropdown","node":{"styles":{"elements":{"own":[],"head":[{"default":{"background":$bg}}],"option":[{"default":{"background":$bg}}]}}}}"""
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson(listOf(progressJson, carouselJson, galleryJson, dropdownJson).joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema, offer = offerWithManySlides)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val progress = column.children.filterIsInstance<LayoutSchemaUiModel.ProgressIndicatorUiModel>().single()
+        val carousel = column.children.filterIsInstance<LayoutSchemaUiModel.DataImageCarouselUiModel>().single()
+        val gallery = column.children.filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>().single()
+        val dropdown = column.children.filterIsInstance<LayoutSchemaUiModel.CatalogDropdownUiModel>().single()
+
+        assertEquals(20, carousel.images.size)
+        assertEquals(
+            "https://example.com/repeated-bg.png",
+            progress.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertNull(progress.indicator.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(progress.activeIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(progress.seenIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/repeated-bg.png",
+            carousel.progressIndicatorContainer?.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertNull(carousel.indicatorStyle?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(carousel.activeIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(carousel.seenIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/repeated-bg.png",
+            gallery.progressIndicatorContainer?.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertTrue(gallery.images.values.all { it.ownModifiers?.firstOrNull()?.default?.backgroundImage == null })
+        assertNull(gallery.indicatorStyle?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(gallery.activeIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(gallery.seenIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/repeated-bg.png",
+            dropdown.head?.default?.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertNull(dropdown.option?.default?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+    }
+
+    @Test
+    fun `single-photo CatalogImageGallery does not consume background budget for indicators or navigation`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_catalog_item_images.json")
+        val multiPhotoOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val singlePhotoOffer = multiPhotoOffer.copy(
+            catalogItems = listOf(requireNotNull(multiPhotoOffer.catalogItems)[1]),
+        )
+        val fillerBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 1) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val bg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/gallery-ind-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val galleryStyles =
+            """{"elements":{"own":[],"indicator":[{"default":{"background":$bg}}],""" +
+                """"progressIndicatorContainer":[{"default":{"background":$bg}}],""" +
+                """"controlButton":[{"default":{"background":$bg}}]}}"""
+        val galleryJson =
+            """{"type":"CatalogImageGallery","node":{"backwardIcon":"<","forwardIcon":">","styles":$galleryStyles}}"""
+        val trailingBackground = columnWithBackgroundImageJson("https://example.com/trailing-bg.png")
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((fillerBackgrounds + galleryJson + trailingBackground).joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema, offer = singlePhotoOffer)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val gallery = column.children.filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>().single()
+        val trailing = column.children.filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>().last()
+
+        assertEquals(1, gallery.images.size)
+        assertNull(gallery.progressIndicatorContainer?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(gallery.indicatorStyle?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(gallery.controlButton?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/trailing-bg.png",
+            trailing.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+
+        val missingIndicatorStyleGallery =
+            """{"type":"CatalogImageGallery","node":{"styles":{"elements":{"own":[],"progressIndicatorContainer":[{"default":{"background":$bg}}]}}}}"""
+        val missingStyleSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson(
+                (fillerBackgrounds + missingIndicatorStyleGallery + trailingBackground).joinToString(","),
+            ),
+        )
+        val missingStyleExperience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, missingStyleSchema, offer = multiPhotoOffer),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val missingStyleColumn = missingStyleExperience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val missingStyleGallery = missingStyleColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>()
+            .single()
+        val missingStyleTrailing = missingStyleColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+            .last()
+
+        assertNull(missingStyleGallery.progressIndicatorContainer?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/trailing-bg.png",
+            missingStyleTrailing.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+    }
+
+    @Test
+    fun `CatalogImageGallery without navigation icons does not consume background budget for controlButton`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_catalog_item_images.json")
+        val multiPhotoOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val fillerBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 1) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val bg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/nav-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val galleryStyles = """{"elements":{"own":[],"controlButton":[{"default":{"background":$bg}}]}}"""
+        val galleryJson = """{"type":"CatalogImageGallery","node":{"showIndicators":false,"styles":$galleryStyles}}"""
+        val trailingBackground = columnWithBackgroundImageJson("https://example.com/trailing-bg.png")
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((fillerBackgrounds + galleryJson + trailingBackground).joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema, offer = multiPhotoOffer)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val gallery = column.children.filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>().single()
+        val trailing = column.children.filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>().last()
+
+        assertEquals(2, gallery.images.size)
+        assertNull(gallery.controlButton?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/trailing-bg.png",
+            trailing.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+    }
+
+    @Test
+    fun `three-photo CatalogImageGallery with both navigation icons charges two background slots`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_catalog_item_images.json")
+        val multiPhotoOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val firstItem = requireNotNull(multiPhotoOffer.catalogItems).first()
+        val firstImages = requireNotNull(firstItem.images)
+        val baseImage = requireNotNull(firstImages["catalogItemImage0"])
+        val threePhotoOffer = multiPhotoOffer.copy(
+            catalogItems = listOf(firstItem.copy(images = firstImages + ("catalogItemImage2" to baseImage))),
+        )
+        val bg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/nav-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val galleryStyles = """{"elements":{"own":[],"controlButton":[{"default":{"background":$bg}}]}}"""
+        val galleryJson =
+            """{"type":"CatalogImageGallery","node":{"showIndicators":false,"backwardIcon":"<","forwardIcon":">","styles":$galleryStyles}}"""
+        val trailingBackground = columnWithBackgroundImageJson("https://example.com/trailing-bg.png")
+
+        val fifteenFillers = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 1) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val insufficientSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((fifteenFillers + galleryJson + trailingBackground).joinToString(",")),
+        )
+        val insufficientExperience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, insufficientSchema, offer = threePhotoOffer),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val insufficientColumn = insufficientExperience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val insufficientGallery = insufficientColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>()
+            .single()
+        val insufficientTrailing = insufficientColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+            .last()
+
+        assertEquals(3, insufficientGallery.images.size)
+        assertNull(insufficientGallery.controlButton?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/trailing-bg.png",
+            insufficientTrailing.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+
+        val fourteenFillers = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 2) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val sufficientSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((fourteenFillers + galleryJson + trailingBackground).joinToString(",")),
+        )
+        val sufficientExperience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, sufficientSchema, offer = threePhotoOffer),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val sufficientColumn = sufficientExperience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val sufficientGallery = sufficientColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>()
+            .single()
+        val sufficientTrailing = sufficientColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+            .last()
+
+        assertEquals(3, sufficientGallery.images.size)
+        assertEquals(
+            "https://example.com/nav-bg.png",
+            sufficientGallery.controlButton?.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertNull(sufficientTrailing.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+    }
+
+    @Test
+    fun `two light-only and one dark-only CatalogImageGallery photos charge one navigation slot`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_catalog_item_images.json")
+        val multiPhotoOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val firstItem = requireNotNull(multiPhotoOffer.catalogItems).first()
+        val firstImages = requireNotNull(firstItem.images)
+        val baseImage = requireNotNull(firstImages["catalogItemImage0"])
+        val darkOnlyImage = baseImage.copy(light = "", dark = baseImage.light)
+        val mixedThemeOffer = multiPhotoOffer.copy(
+            catalogItems = listOf(firstItem.copy(images = firstImages + ("catalogItemImage2" to darkOnlyImage))),
+        )
+        val bg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/nav-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val galleryStyles = """{"elements":{"own":[],"controlButton":[{"default":{"background":$bg}}]}}"""
+        val galleryJson =
+            """{"type":"CatalogImageGallery","node":{"showIndicators":false,"backwardIcon":"<","forwardIcon":">","styles":$galleryStyles}}"""
+        val trailingBackground = columnWithBackgroundImageJson("https://example.com/trailing-bg.png")
+
+        val fifteenFillers = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 1) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((fifteenFillers + galleryJson + trailingBackground).joinToString(",")),
+        )
+        val experience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, schema, offer = mixedThemeOffer),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val gallery = column.children
+            .filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>()
+            .single()
+        val trailing = column.children
+            .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+            .last()
+
+        assertEquals(3, gallery.images.size)
+        assertEquals(
+            "https://example.com/nav-bg.png",
+            gallery.controlButton?.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertNull(trailing.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+    }
+
+    @Test
+    fun `hidden CatalogImageGallery indicators do not consume background budget`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_catalog_items.json")
+        val catalogOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val fillerBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 1) { index ->
+            columnWithBackgroundImageJson("https://example.com/bg-$index.png")
+        }
+        val indicatorBg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/indicator-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val galleryStyles =
+            """{"elements":{"own":[],"indicator":[{"default":{"background":$indicatorBg}}],""" +
+                """ "activeIndicator":[{"default":{"background":$indicatorBg}}]}}"""
+        val galleryJson = """{"type":"CatalogImageGallery","node":{"showIndicators":false,"styles":$galleryStyles}}"""
+        val trailingBackground = columnWithBackgroundImageJson("https://example.com/trailing-bg.png")
+        val schema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((fillerBackgrounds + galleryJson + trailingBackground).joinToString(",")),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema, offer = catalogOffer)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val gallery = column.children.filterIsInstance<LayoutSchemaUiModel.CatalogImageGalleryUiModel>().single()
+        val trailing = column.children.filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>().last()
+
+        assertNull(gallery.indicatorStyle?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertNull(gallery.activeIndicator?.ownModifiers?.firstOrNull()?.default?.backgroundImage)
+        assertEquals(
+            "https://example.com/trailing-bg.png",
+            trailing.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+    }
+
+    @Test
+    fun `reused cached catalog collection charges its own background image on cache hit`() {
+        val baseResponse = loadBaseResponse()
+        val offerJson = TestJsonLoader.loadJsonFromAssetsDirectory("offer", "Offer_with_catalog_items.json")
+        val catalogOffer = json.decodeFromString<SelectOffer>(offerJson)
+        val fillerBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT - 2) { index ->
+            json.decodeFromString<LayoutSchemaModel>(columnWithBackgroundImageJson("https://example.com/bg-$index.png"))
+        }
+        val collectionStyles =
+            """{"elements":{"own":[{"default":{"background":{"backgroundImage":{"url":{"light":"https://example.com/collection-bg.png"},"scaleType":"fit","position":"center"}}}}]}}"""
+        val sharedCollection = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"CatalogCombinedCollection","node":{"styles":$collectionStyles,"template":{"type":"Column","node":{"children":[]}}}}""",
+        )
+        val schema = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                styles = null,
+                children = fillerBackgrounds + listOf(
+                    sharedCollection,
+                    sharedCollection,
+                    sharedCollection,
+                ),
+            ),
+        )
+        val response = replaceFirstSlotSchema(baseResponse, schema, offer = catalogOffer)
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val column = experience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val collections = column.children
+            .filterIsInstance<LayoutSchemaUiModel.CatalogCombinedCollectionUiModel>()
+
+        assertEquals(3, collections.size)
+        assertSame(collections[0], collections[1])
+        val keptBackgrounds = collections.count {
+            it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null
+        }
+        assertEquals(2, keptBackgrounds)
+    }
+
+    private fun basicTextWithBackgroundImageJson(value: String, url: String): String {
+        val background =
+            """{"backgroundColor":{"light":"#ffffff"},"backgroundImage":{"url":{"light":"$url"},"scaleType":"fit","position":"center"}}"""
+        val styles = """{"elements":{"own":[{"default":{"background":$background}}]}}"""
+        return """{"type":"BasicText","node":{"value":"$value","styles":$styles}}"""
+    }
+
+    private fun columnWithBackgroundImageJson(url: String): String {
+        val background =
+            """{"backgroundImage":{"url":{"light":"$url"},"scaleType":"fit","position":"center"}}"""
+        val styles = """{"elements":{"own":[{"default":{"background":$background}}]}}"""
+        return """{"type":"Column","node":{"styles":$styles,"children":[]}}"""
     }
 
     private fun breakpointWhenJson(condition: String, breakpoint: String, childrenJson: String): String {

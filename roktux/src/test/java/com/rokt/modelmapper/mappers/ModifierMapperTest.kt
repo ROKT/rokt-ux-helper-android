@@ -9,6 +9,7 @@ import com.rokt.modelmapper.uimodel.HeightUiModel
 import com.rokt.modelmapper.uimodel.ModifierProperties
 import com.rokt.modelmapper.uimodel.StateBlock
 import com.rokt.modelmapper.uimodel.WidthUiModel
+import com.rokt.network.model.BackgroundStylingProperties
 import com.rokt.network.model.BasicStateStylingBlock
 import com.rokt.network.model.BorderStylingProperties
 import com.rokt.network.model.ContainerStylingProperties
@@ -21,10 +22,16 @@ import com.rokt.network.model.SpacingStylingProperties
 import com.rokt.network.model.ThemeColor
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.Test
 
 class ModifierMapperTest {
+    private val json = Json {
+        ignoreUnknownKeys = true
+    }
+
     @Test
     fun `percentage width is bounded to zero to one`() {
         listOf(-100f to 0f, 200f to 1f, Float.MAX_VALUE to 1f).forEach { (value, expected) ->
@@ -390,4 +397,73 @@ class ModifierMapperTest {
     private fun ModifierProperties.minMax(): List<Dp?> = listOf(minWidth, minHeight, maxWidth, maxHeight)
 
     private fun shadow(blurRadius: Float) = Shadow(0f, 0f, blurRadius, 0f, ThemeColor(light = "#000000"))
+
+    @Test
+    fun `background image consumes one budget slot across breakpoints and pressed states`() {
+        val budget = ImageNodeBudget(limit = 1, backgroundLimit = 1)
+        val firstBlock = BasicStateStylingBlock<BackgroundStylingProperties?>(
+            default = backgroundWithImage("https://example.com/bg-mobile.png"),
+            pressed = backgroundWithImage("https://example.com/bg-mobile-pressed.png"),
+        )
+        val secondBlock = BasicStateStylingBlock<BackgroundStylingProperties?>(
+            default = backgroundWithImage("https://example.com/bg-tablet.png"),
+            pressed = backgroundWithImage("https://example.com/bg-tablet-pressed.png"),
+        )
+
+        val firstResult = persistentListOf(firstBlock, secondBlock).transformModifier(
+            transformBackground = { it },
+            imageNodeBudget = budget,
+        )
+
+        assertThat(budget.backgroundUsed).isEqualTo(1)
+        assertThat(budget.used).isEqualTo(0)
+        assertThat(firstResult?.get(0)?.default?.backgroundImage?.url?.light).isEqualTo("https://example.com/bg-mobile.png")
+        assertThat(firstResult?.get(0)?.pressed?.backgroundImage?.url?.light).isEqualTo("https://example.com/bg-mobile-pressed.png")
+        assertThat(firstResult?.get(1)?.default?.backgroundImage?.url?.light).isEqualTo("https://example.com/bg-tablet.png")
+        assertThat(firstResult?.get(1)?.pressed?.backgroundImage?.url?.light).isEqualTo("https://example.com/bg-tablet-pressed.png")
+
+        val exhaustedResult = persistentListOf(firstBlock).transformModifier(
+            transformBackground = { it },
+            imageNodeBudget = budget,
+        )
+
+        assertThat(exhaustedResult?.single()?.default?.backgroundImage).isNull()
+        assertThat(exhaustedResult?.single()?.pressed?.backgroundImage).isNull()
+        assertThat(exhaustedResult?.single()?.default?.backgroundColor?.light).isEqualTo("#ffffff")
+    }
+
+    @Test
+    fun `blank background image url does not consume image node budget`() {
+        val budget = ImageNodeBudget(limit = 1, backgroundLimit = 1)
+        val blankBlock = BasicStateStylingBlock<BackgroundStylingProperties?>(default = backgroundWithImage("   "))
+
+        val result = persistentListOf(blankBlock).transformModifier(
+            transformBackground = { it },
+            imageNodeBudget = budget,
+        )
+
+        assertThat(budget.backgroundUsed).isEqualTo(0)
+        assertThat(result?.single()?.default?.backgroundImage).isNotNull()
+    }
+
+    @Test
+    fun `single block transformModifier omits background image when budget is exhausted`() {
+        val budget = ImageNodeBudget(limit = 1, backgroundLimit = 0)
+        val result = transformModifier(
+            spacingProperties = null,
+            dimensionProperties = null,
+            backgroundProperties = backgroundWithImage("https://example.com/transition-bg.png"),
+            imageNodeBudget = budget,
+        )
+
+        assertThat(result.backgroundImage).isNull()
+        assertThat(result.backgroundColor?.light).isEqualTo("#ffffff")
+        assertThat(budget.omittedAnyImage).isTrue()
+    }
+
+    private fun backgroundWithImage(url: String): BackgroundStylingProperties {
+        val raw =
+            """{"backgroundColor":{"light":"#ffffff"},"backgroundImage":{"url":{"light":"$url"},"scaleType":"fit","position":"center"}}"""
+        return json.decodeFromString(raw)
+    }
 }

@@ -11,6 +11,7 @@ import kotlinx.collections.immutable.toImmutableList
 
 internal fun transformOneByOneDistribution(
     oneByOneDistributionModel: LayoutSchemaModel.OneByOneDistribution,
+    imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.OneByOneDistributionUiModel {
     val ownStyles =
         oneByOneDistributionModel.node.styles?.elements?.own?.toImmutableList().toBasicStateStylingBlock()
@@ -20,6 +21,7 @@ internal fun transformOneByOneDistribution(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = oneByOneDistributionModel.node.styles?.conditionalTransitions?.let {
@@ -30,6 +32,7 @@ internal fun transformOneByOneDistribution(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -49,6 +52,7 @@ internal fun transformOneByOneDistribution(
 
 internal fun transformGroupedDistribution(
     groupedDistributionModel: LayoutSchemaModel.GroupedDistribution,
+    imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.GroupedDistributionUiModel {
     val ownStyles =
         groupedDistributionModel.node.styles?.elements?.own?.toImmutableList().toBasicStateStylingBlock()
@@ -58,6 +62,7 @@ internal fun transformGroupedDistribution(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
     val conditionalStyleTransition = groupedDistributionModel.node.styles?.conditionalTransitions?.let {
         ConditionalTransitionModifier(
@@ -67,6 +72,7 @@ internal fun transformGroupedDistribution(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -87,6 +93,7 @@ internal fun transformGroupedDistribution(
 
 internal fun transformCarouselDistribution(
     carouselDistributionModel: LayoutSchemaModel.CarouselDistribution,
+    imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.CarouselDistributionUiModel {
     val ownStyles =
         carouselDistributionModel.node.styles?.elements?.own?.toImmutableList().toBasicStateStylingBlock()
@@ -96,6 +103,7 @@ internal fun transformCarouselDistribution(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = carouselDistributionModel.node.styles?.conditionalTransitions?.let {
@@ -106,6 +114,7 @@ internal fun transformCarouselDistribution(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),

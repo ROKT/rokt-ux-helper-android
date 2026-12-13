@@ -78,6 +78,7 @@ private const val catalogDropdownCustomStateKeyPrefix = "CatalogDropdown."
 
 internal fun transformProgressIndicator(
     progressIndicatorModel: LayoutSchemaModel.ProgressIndicator,
+    imageNodeBudget: ImageNodeBudget? = null,
     bindData: (value: String) -> BindData,
 ): LayoutSchemaUiModel.ProgressIndicatorUiModel {
     val ownStyles: ImmutableList<BasicStateStylingBlock<ProgressIndicatorStyles>>? =
@@ -88,6 +89,7 @@ internal fun transformProgressIndicator(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = progressIndicatorModel.node.styles?.conditionalTransitions?.let {
@@ -98,6 +100,7 @@ internal fun transformProgressIndicator(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -114,15 +117,20 @@ internal fun transformProgressIndicator(
         startPosition = progressIndicatorModel.node.startPosition ?: defaultStartPosition,
         accessibilityHidden = progressIndicatorModel.node.accessibilityHidden ?: defaultAccessibilityHidden,
         indicatorText = bindData(progressIndicatorModel.node.indicator),
-        indicator = transformProgressIndicatorItem(progressIndicatorModel.node.styles?.elements?.indicator),
+        indicator = transformProgressIndicatorItem(
+            indicator = progressIndicatorModel.node.styles?.elements?.indicator,
+            allowBackgroundImage = false,
+        ),
         activeIndicator = progressIndicatorModel.node.styles?.elements?.activeIndicator?.let {
             transformProgressIndicatorItem(
-                it,
+                indicator = it,
+                allowBackgroundImage = false,
             )
         },
         seenIndicator = progressIndicatorModel.node.styles?.elements?.seenIndicator?.let {
             transformProgressIndicatorItem(
-                it,
+                indicator = it,
+                allowBackgroundImage = false,
             )
         },
     )
@@ -130,6 +138,8 @@ internal fun transformProgressIndicator(
 
 internal fun transformProgressIndicatorItem(
     indicator: List<BasicStateStylingBlock<IndicatorStyles>>?,
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
 ): LayoutSchemaUiModel.ProgressIndicatorItemUiModel {
     val ownModifiers = indicator?.toImmutableList().transformModifier(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
@@ -137,6 +147,8 @@ internal fun transformProgressIndicatorItem(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = if (allowBackgroundImage) imageNodeBudget else null,
+        allowBackgroundImage = allowBackgroundImage,
     )
 
     return LayoutSchemaUiModel.ProgressIndicatorItemUiModel(
@@ -156,6 +168,7 @@ internal fun transformProgressIndicatorItem(
 internal fun transformCreativeResponse(
     responseModel: LayoutSchemaModel.CreativeResponse,
     offerModel: OfferModel?,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (model: LayoutSchemaModel, responseKey: String) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.CreativeResponseUiModel {
     val ownStyles = responseModel.node.styles?.elements?.own?.toImmutableList()
@@ -165,6 +178,7 @@ internal fun transformCreativeResponse(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
     val responseKey = responseModel.node.responseKey
 
@@ -176,6 +190,7 @@ internal fun transformCreativeResponse(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -204,6 +219,7 @@ internal fun transformCatalogResponseButton(
     catalogResponseModel: LayoutSchemaModel.CatalogResponseButton,
     offerModel: OfferModel?,
     itemIndex: Int,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.CatalogResponseButtonUiModel {
     val ownStyles = catalogResponseModel.node.styles?.elements?.own?.toImmutableList()
@@ -213,6 +229,7 @@ internal fun transformCatalogResponseButton(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
     val conditionalStyleTransition = catalogResponseModel.node.styles?.conditionalTransitions?.let {
         ConditionalTransitionModifier(
@@ -222,6 +239,7 @@ internal fun transformCatalogResponseButton(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -249,6 +267,7 @@ internal fun transformCatalogDevicePayButton(
     catalogDevicePayButton: LayoutSchemaModel.CatalogDevicePayButton,
     offerModel: OfferModel?,
     itemIndex: Int,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.CatalogDevicePayButtonUiModel {
     val ownStyles = catalogDevicePayButton.node.styles?.elements?.own?.toImmutableList()
@@ -258,6 +277,7 @@ internal fun transformCatalogDevicePayButton(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
     val conditionalStyleTransition = catalogDevicePayButton.node.styles?.conditionalTransitions?.let {
         ConditionalTransitionModifier(
@@ -267,6 +287,7 @@ internal fun transformCatalogDevicePayButton(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -296,6 +317,7 @@ internal fun transformCatalogDevicePayButton(
 
 internal fun transformCloseButton(
     closeButtonModel: LayoutSchemaModel.CloseButton,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.CloseButtonUiModel {
     val ownStyles = closeButtonModel.node.styles?.elements?.own?.toImmutableList()
@@ -305,6 +327,7 @@ internal fun transformCloseButton(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = closeButtonModel.node.styles?.conditionalTransitions?.let {
@@ -315,6 +338,7 @@ internal fun transformCloseButton(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -339,6 +363,7 @@ internal fun transformCloseButton(
 
 internal fun transformStaticLink(
     staticLinkModel: LayoutSchemaModel.StaticLink,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.StaticLinkUiModel {
     val ownStyles = staticLinkModel.node.styles?.elements?.own?.toImmutableList()
@@ -348,6 +373,7 @@ internal fun transformStaticLink(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
     val conditionalStyleTransition = staticLinkModel.node.styles?.conditionalTransitions?.let {
         ConditionalTransitionModifier(
@@ -357,6 +383,7 @@ internal fun transformStaticLink(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -382,6 +409,7 @@ internal fun transformStaticLink(
 
 internal fun transformToggleButtonStateTrigger(
     toggleButtonModel: LayoutSchemaModel.ToggleButtonStateTrigger,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.ToggleButtonStateTriggerUiModel {
     val ownStyles = toggleButtonModel.node.styles?.elements?.own?.toImmutableList()
@@ -391,6 +419,7 @@ internal fun transformToggleButtonStateTrigger(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = toggleButtonModel.node.styles?.conditionalTransitions?.let {
@@ -401,6 +430,7 @@ internal fun transformToggleButtonStateTrigger(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -425,6 +455,7 @@ internal fun transformToggleButtonStateTrigger(
 
 internal fun transformProgressControl(
     progressControlModel: LayoutSchemaModel.ProgressControl,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.ProgressControlUiModel {
     val ownStyles = progressControlModel.node.styles?.elements?.own?.toImmutableList()
@@ -434,6 +465,7 @@ internal fun transformProgressControl(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = progressControlModel.node.styles?.conditionalTransitions?.let {
@@ -444,6 +476,7 @@ internal fun transformProgressControl(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -596,12 +629,44 @@ internal fun transformDataImageCarousel(
         width is DimensionWidthValue.Fit && height is DimensionHeightValue.Fit -> ContentScale.Crop
         else -> ContentScale.FillWidth
     }
+    val images = buildMap {
+        val entries = getOfferImages(
+            inputKey = dataImageCarousel.node.imageKey,
+            offerModel = offerModel,
+        ).entries.sortedBy { it.key }
+        for (entry in entries) {
+            val lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty()
+            val darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK))
+            val hasUrl = lightUrl.isNotBlank() || !darkUrl.isNullOrBlank()
+            if (hasUrl && imageNodeBudget != null && !imageNodeBudget.tryAcquire()) {
+                continue
+            }
+            put(
+                entry.key,
+                LayoutSchemaUiModel.ImageUiModel(
+                    ownModifiers = null, // it uses the modifiers from the DataImageCarousel
+                    containerProperties = null,
+                    conditionalTransitionModifiers = null,
+                    alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
+                    darkUrl = darkUrl,
+                    lightUrl = lightUrl,
+                    title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
+                    scaleType = contentScale,
+                ),
+            )
+        }
+    }
+    val lightPageCount = images.values.count { it.lightUrl.isNotBlank() }
+    val darkPageCount = images.values.count { !it.darkUrl.isNullOrBlank() }
+    val maxThemePageCount = maxOf(lightPageCount, darkPageCount)
     val ownModifiers = ownStyles.transformModifier(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = if (maxThemePageCount > 0) imageNodeBudget else null,
+        allowBackgroundImage = maxThemePageCount > 0,
     )
 
     val conditionalStyleTransition = dataImageCarousel.node.styles?.conditionalTransitions?.let {
@@ -612,12 +677,15 @@ internal fun transformDataImageCarousel(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
         )
     }
 
+    val canShowIndicators = dataImageCarousel.node.indicators?.show == true && maxThemePageCount > 1
+    val indicatorContainerBudget = if (canShowIndicators) imageNodeBudget else null
     return LayoutSchemaUiModel.DataImageCarouselUiModel(
         ownModifiers = ownModifiers,
         containerProperties = ownStyles.transformContainer(
@@ -627,10 +695,10 @@ internal fun transformDataImageCarousel(
         conditionalTransitionModifiers = conditionalStyleTransition,
         duration = dataImageCarousel.node.duration.toLong(),
         activeIndicator = dataImageCarousel.node.styles?.elements?.activeIndicator?.let {
-            transformCarouselProgressIndicatorItem(it)
+            transformCarouselProgressIndicatorItem(it, allowBackgroundImage = false)
         },
         indicatorStyle = dataImageCarousel.node.styles?.elements?.indicator?.let {
-            transformCarouselProgressIndicatorItem(it)
+            transformCarouselProgressIndicatorItem(it, allowBackgroundImage = false)
         },
         indicator = dataImageCarousel.node.indicators?.let {
             transformCarouselIndicators(it)
@@ -639,38 +707,12 @@ internal fun transformDataImageCarousel(
             transformCarouselTransition(it)
         },
         seenIndicator = dataImageCarousel.node.styles?.elements?.seenIndicator?.let {
-            transformCarouselProgressIndicatorItem(it)
+            transformCarouselProgressIndicatorItem(it, allowBackgroundImage = false)
         },
         progressIndicatorContainer = dataImageCarousel.node.styles?.elements?.progressIndicatorContainer?.let {
-            transformCarouselProgressIndicatorItem(it)
+            transformCarouselProgressIndicatorItem(it, indicatorContainerBudget, canShowIndicators)
         },
-        images = buildMap {
-            val entries = getOfferImages(
-                inputKey = dataImageCarousel.node.imageKey,
-                offerModel = offerModel,
-            ).entries.sortedBy { it.key }
-            for (entry in entries) {
-                val lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty()
-                val darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK))
-                val hasUrl = lightUrl.isNotBlank() || !darkUrl.isNullOrBlank()
-                if (hasUrl && imageNodeBudget != null && !imageNodeBudget.tryAcquire()) {
-                    continue
-                }
-                put(
-                    entry.key,
-                    LayoutSchemaUiModel.ImageUiModel(
-                        ownModifiers = null, // it uses the modifiers from the DataImageCarousel
-                        containerProperties = null,
-                        conditionalTransitionModifiers = null,
-                        alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
-                        darkUrl = darkUrl,
-                        lightUrl = lightUrl,
-                        title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
-                        scaleType = contentScale,
-                    ),
-                )
-            }
-        },
+        images = images,
         customStateKey = "$dataImageCarouselCustomKeyPrefix${dataImageCarousel.node.imageKey}",
     )
 }
@@ -679,10 +721,20 @@ internal fun transformCatalogDropdown(
     catalogDropdown: LayoutSchemaModel.CatalogDropdown,
     offerModel: OfferModel?,
     attributeIndex: Int,
+    imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.CatalogDropdownUiModel {
     val elements = catalogDropdown.node.styles?.elements
-    val own = transformCatalogDropdownElement(elements?.own)
-    val ownDefault = own?.default
+    val ownDefault = elements?.own?.takeIf { it.isNotEmpty() }?.let { ownStyles ->
+        transformCatalogDropdownStyle(
+            styles = ownStyles.map { style ->
+                BasicStateStylingBlock(
+                    default = style.default,
+                    pressed = style.pressed,
+                )
+            }.toImmutableList(),
+            imageNodeBudget = imageNodeBudget,
+        )
+    }
 
     val conditionalStyleTransition = catalogDropdown.node.styles?.conditionalTransitions?.let {
         ConditionalTransitionModifier(
@@ -692,6 +744,7 @@ internal fun transformCatalogDropdown(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -702,11 +755,11 @@ internal fun transformCatalogDropdown(
         ownModifiers = ownDefault?.ownModifiers,
         containerProperties = ownDefault?.containerProperties,
         conditionalTransitionModifiers = conditionalStyleTransition,
-        head = transformCatalogDropdownElement(elements?.head),
-        icon = transformCatalogDropdownElement(elements?.icon),
-        optionList = transformCatalogDropdownElement(elements?.optionList),
-        option = transformCatalogDropdownElement(elements?.option),
-        error = transformCatalogDropdownElement(elements?.error),
+        head = transformCatalogDropdownElement(elements?.head, imageNodeBudget),
+        icon = transformCatalogDropdownElement(elements?.icon, imageNodeBudget),
+        optionList = transformCatalogDropdownElement(elements?.optionList, imageNodeBudget),
+        option = transformCatalogDropdownElement(elements?.option, allowBackgroundImage = false),
+        error = transformCatalogDropdownElement(elements?.error, imageNodeBudget),
         placeholderValue = catalogDropdown.node.placeholderValue,
         unavailableValue = catalogDropdown.node.unavailableValue,
         validationFieldKey = catalogDropdown.node.validatorFieldConfig?.validationFieldKey,
@@ -725,8 +778,19 @@ internal fun transformCatalogDropdown(
 
 private fun transformCatalogDropdownElement(
     styles: List<FormStateStylingBlock<CatalogDropdownStyles>>?,
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
 ): LayoutSchemaUiModel.CatalogDropdownElementUiModel? {
     if (styles.isNullOrEmpty()) return null
+    val hasRenderableBackgroundImage = styles.any { style ->
+        style.default.background?.backgroundImage?.hasRenderableUrl() == true ||
+            style.pressed?.background?.backgroundImage?.hasRenderableUrl() == true ||
+            style.selected?.background?.backgroundImage?.hasRenderableUrl() == true ||
+            style.disabled?.background?.backgroundImage?.hasRenderableUrl() == true ||
+            style.errored?.background?.backgroundImage?.hasRenderableUrl() == true
+    }
+    val permitsBackgroundImage = allowBackgroundImage &&
+        (!hasRenderableBackgroundImage || imageNodeBudget == null || imageNodeBudget.tryAcquireBackground())
 
     return LayoutSchemaUiModel.CatalogDropdownElementUiModel(
         default = transformCatalogDropdownStyle(
@@ -736,14 +800,16 @@ private fun transformCatalogDropdownElement(
                     pressed = style.pressed,
                 )
             }.toImmutableList(),
+            allowBackgroundImage = permitsBackgroundImage,
         ),
-        selected = styles.toCatalogDropdownStateStyle { it.selected },
-        disabled = styles.toCatalogDropdownStateStyle { it.disabled },
-        errored = styles.toCatalogDropdownStateStyle { it.errored },
+        selected = styles.toCatalogDropdownStateStyle(permitsBackgroundImage) { it.selected },
+        disabled = styles.toCatalogDropdownStateStyle(permitsBackgroundImage) { it.disabled },
+        errored = styles.toCatalogDropdownStateStyle(permitsBackgroundImage) { it.errored },
     )
 }
 
 private fun List<FormStateStylingBlock<CatalogDropdownStyles>>.toCatalogDropdownStateStyle(
+    allowBackgroundImage: Boolean,
     stateStyle: (FormStateStylingBlock<CatalogDropdownStyles>) -> CatalogDropdownStyles?,
 ): LayoutSchemaUiModel.CatalogDropdownStyleUiModel? {
     if (none { stateStyle(it) != null }) return null
@@ -753,11 +819,14 @@ private fun List<FormStateStylingBlock<CatalogDropdownStyles>>.toCatalogDropdown
                 default = stateStyle(style) ?: style.default,
             )
         }.toImmutableList(),
+        allowBackgroundImage = allowBackgroundImage,
     )
 }
 
 private fun transformCatalogDropdownStyle(
     styles: ImmutableList<BasicStateStylingBlock<CatalogDropdownStyles>>?,
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
 ): LayoutSchemaUiModel.CatalogDropdownStyleUiModel {
     val ownModifiers = styles.transformModifier(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
@@ -765,6 +834,8 @@ private fun transformCatalogDropdownStyle(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
+        allowBackgroundImage = allowBackgroundImage,
     )
 
     return LayoutSchemaUiModel.CatalogDropdownStyleUiModel(
@@ -787,14 +858,6 @@ internal fun transformCatalogImageGallery(
     imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.CatalogImageGalleryUiModel {
     val ownStyles = catalogImageGallery.node.styles?.elements?.own?.toImmutableList()
-    val ownModifiers = ownStyles.transformModifier(
-        transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
-        transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
-        transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
-        transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
-        transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
-    )
-
     val mainImageStyles = catalogImageGallery.node.styles?.elements?.mainImage?.toImmutableList()
     val width = mainImageStyles?.firstOrNull()?.default?.dimension?.width
     val height = mainImageStyles?.firstOrNull()?.default?.dimension?.height
@@ -802,6 +865,27 @@ internal fun transformCatalogImageGallery(
         width is DimensionWidthValue.Fit && height is DimensionHeightValue.Fit -> ContentScale.Crop
         else -> ContentScale.FillWidth
     }
+    val admittedEntries = buildList {
+        val entries = getCatalogItemImages(
+            offerModel = offerModel,
+            itemIndex = itemIndex,
+            module = module,
+        ).entries.sortedBy { it.key }
+        for (entry in entries) {
+            val lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty()
+            // A catalog image without a dark variant is hidden in dark mode rather than
+            // showing the light variant.
+            val darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK)).orEmpty()
+            val hasUrl = lightUrl.isNotBlank() || darkUrl.isNotBlank()
+            if (hasUrl && imageNodeBudget != null && !imageNodeBudget.tryAcquire()) {
+                continue
+            }
+            add(Triple(entry.key, entry.value, lightUrl to darkUrl))
+        }
+    }
+    val lightPageCount = admittedEntries.count { (_, _, urls) -> urls.first.isNotBlank() }
+    val darkPageCount = admittedEntries.count { (_, _, urls) -> urls.second.isNotBlank() }
+    val maxThemePageCount = maxOf(lightPageCount, darkPageCount)
     val mainImageModifiers = mainImageStyles.transformModifier(
         transformSpacing = { mainImageStyle -> mainImageStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { mainImageStyle -> mainImageStyle.toBasicStateStylingBlock { style -> style.dimension } },
@@ -810,6 +894,16 @@ internal fun transformCatalogImageGallery(
         },
         transformBorder = { mainImageStyle -> mainImageStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { mainImageStyle -> mainImageStyle.toBasicStateStylingBlock { style -> style.container } },
+        allowBackgroundImage = false,
+    )
+    val ownModifiers = ownStyles.transformModifier(
+        transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
+        transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
+        transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
+        transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
+        transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = if (maxThemePageCount > 0) imageNodeBudget else null,
+        allowBackgroundImage = maxThemePageCount > 0,
     )
 
     val conditionalStyleTransition = catalogImageGallery.node.styles?.conditionalTransitions?.let {
@@ -820,12 +914,28 @@ internal fun transformCatalogImageGallery(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
         )
     }
 
+    val showIndicators = catalogImageGallery.node.showIndicators ?: true
+    val canShowIndicators = showIndicators &&
+        maxThemePageCount > 1 &&
+        catalogImageGallery.node.styles?.elements?.indicator != null
+    val indicatorContainerBudget = if (canShowIndicators) imageNodeBudget else null
+    val hasBackwardIcon = !catalogImageGallery.node.backwardIcon.isNullOrBlank()
+    val hasForwardIcon = !catalogImageGallery.node.forwardIcon.isNullOrBlank()
+    val maxSimultaneousNavigationButtons = when {
+        maxThemePageCount <= 1 -> 0
+        hasBackwardIcon && hasForwardIcon && maxThemePageCount > 2 -> 2
+        hasBackwardIcon || hasForwardIcon -> 1
+        else -> 0
+    }
+    val canShowNavigationButtons = maxSimultaneousNavigationButtons > 0
+    val controlButtonBudget = if (canShowNavigationButtons) imageNodeBudget else null
     return LayoutSchemaUiModel.CatalogImageGalleryUiModel(
         ownModifiers = ownModifiers,
         containerProperties = ownStyles.transformContainer(
@@ -834,50 +944,42 @@ internal fun transformCatalogImageGallery(
         ),
         conditionalTransitionModifiers = conditionalStyleTransition,
         images = buildMap {
-            val entries = getCatalogItemImages(
-                offerModel = offerModel,
-                itemIndex = itemIndex,
-                module = module,
-            ).entries.sortedBy { it.key }
-            for (entry in entries) {
-                val lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty()
-                // A catalog image without a dark variant is hidden in dark mode rather than
-                // showing the light variant.
-                val darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK)).orEmpty()
-                val hasUrl = lightUrl.isNotBlank() || darkUrl.isNotBlank()
-                if (hasUrl && imageNodeBudget != null && !imageNodeBudget.tryAcquire()) {
-                    continue
-                }
+            for ((key, imageModel, urls) in admittedEntries) {
                 put(
-                    entry.key,
+                    key,
                     LayoutSchemaUiModel.ImageUiModel(
                         ownModifiers = mainImageModifiers,
                         containerProperties = null,
                         conditionalTransitionModifiers = null,
-                        alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
-                        darkUrl = darkUrl,
-                        lightUrl = lightUrl,
-                        title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
+                        alt = imageModel.properties.get<String>(TypedKey<String>(KEY_ALT)),
+                        darkUrl = urls.second,
+                        lightUrl = urls.first,
+                        title = imageModel.properties.get<String>(TypedKey<String>(KEY_TITLE)),
                         scaleType = contentScale,
                     ),
                 )
             }
         }.toImmutableMap(),
-        showIndicators = catalogImageGallery.node.showIndicators ?: true,
+        showIndicators = showIndicators,
         indicatorStyle = catalogImageGallery.node.styles?.elements?.indicator?.let {
-            transformCatalogImageGalleryProgressIndicatorItem(it)
+            transformCatalogImageGalleryProgressIndicatorItem(it, allowBackgroundImage = false)
         },
         activeIndicator = catalogImageGallery.node.styles?.elements?.activeIndicator?.let {
-            transformCatalogImageGalleryProgressIndicatorItem(it)
+            transformCatalogImageGalleryProgressIndicatorItem(it, allowBackgroundImage = false)
         },
         seenIndicator = catalogImageGallery.node.styles?.elements?.seenIndicator?.let {
-            transformCatalogImageGalleryProgressIndicatorItem(it)
+            transformCatalogImageGalleryProgressIndicatorItem(it, allowBackgroundImage = false)
         },
         progressIndicatorContainer = catalogImageGallery.node.styles?.elements?.progressIndicatorContainer?.let {
-            transformCatalogImageGalleryProgressIndicatorItem(it)
+            transformCatalogImageGalleryProgressIndicatorItem(it, indicatorContainerBudget, canShowIndicators)
         },
         controlButton = catalogImageGallery.node.styles?.elements?.controlButton?.let {
-            transformCatalogImageGalleryControlButton(it)
+            transformCatalogImageGalleryControlButton(
+                controlButton = it,
+                imageNodeBudget = controlButtonBudget,
+                allowBackgroundImage = canShowNavigationButtons,
+                backgroundSlotCount = maxSimultaneousNavigationButtons,
+            )
         },
         customStateKey = catalogImageGalleryCustomStateKey,
         backwardIcon = catalogImageGallery.node.backwardIcon,
@@ -888,6 +990,9 @@ internal fun transformCatalogImageGallery(
 
 internal fun transformCatalogImageGalleryControlButton(
     controlButton: List<BasicStateStylingBlock<CatalogImageGalleryStyles>>?,
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
+    backgroundSlotCount: Int = 1,
 ): LayoutSchemaUiModel.CatalogImageGalleryControlButtonUiModel {
     val styles = controlButton?.toImmutableList()
     val ownModifiers = styles.transformModifier(
@@ -896,6 +1001,9 @@ internal fun transformCatalogImageGalleryControlButton(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = if (allowBackgroundImage) imageNodeBudget else null,
+        allowBackgroundImage = allowBackgroundImage,
+        backgroundSlotCount = backgroundSlotCount,
     )
 
     return LayoutSchemaUiModel.CatalogImageGalleryControlButtonUiModel(
@@ -913,6 +1021,8 @@ internal fun transformCatalogImageGalleryControlButton(
 
 internal fun transformCarouselProgressIndicatorItem(
     indicator: List<BasicStateStylingBlock<DataImageCarouselIndicatorStyles>>?,
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
 ): LayoutSchemaUiModel.ProgressIndicatorItemUiModel {
     val ownModifiers = indicator?.toImmutableList().transformModifier(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
@@ -920,6 +1030,8 @@ internal fun transformCarouselProgressIndicatorItem(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = if (allowBackgroundImage) imageNodeBudget else null,
+        allowBackgroundImage = allowBackgroundImage,
     )
 
     return LayoutSchemaUiModel.ProgressIndicatorItemUiModel(
@@ -935,6 +1047,8 @@ internal fun transformCarouselProgressIndicatorItem(
 
 internal fun transformCatalogImageGalleryProgressIndicatorItem(
     indicator: List<BasicStateStylingBlock<CatalogImageGalleryIndicatorStyles>>?,
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
 ): LayoutSchemaUiModel.ProgressIndicatorItemUiModel {
     val ownModifiers = indicator?.toImmutableList().transformModifier(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
@@ -942,6 +1056,8 @@ internal fun transformCatalogImageGalleryProgressIndicatorItem(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = if (allowBackgroundImage) imageNodeBudget else null,
+        allowBackgroundImage = allowBackgroundImage,
     )
 
     return LayoutSchemaUiModel.ProgressIndicatorItemUiModel(

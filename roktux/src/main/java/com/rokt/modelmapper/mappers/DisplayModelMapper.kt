@@ -6,6 +6,7 @@ import kotlinx.collections.immutable.toImmutableList
 
 internal fun transformOverlay(
     overlayModel: LayoutSchemaModel.Overlay,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.OverlayUiModel {
     val ownStyles = overlayModel.node.styles?.elements?.own?.toImmutableList()
@@ -17,6 +18,7 @@ internal fun transformOverlay(
         transformContainer = { ownStyle ->
             ownStyle.toBasicStateStylingBlock { style -> style.container }
         },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val wrapperStyles = overlayModel.node.styles?.elements?.wrapper?.toImmutableList()
@@ -25,6 +27,7 @@ internal fun transformOverlay(
         transformContainer = { wrapperStyle ->
             wrapperStyle.toBasicStateStylingBlock { style -> style.container }
         },
+        imageNodeBudget = imageNodeBudget,
     )
 
     return LayoutSchemaUiModel.OverlayUiModel(
@@ -57,6 +60,7 @@ internal fun transformOverlay(
 
 internal fun transformBottomSheet(
     bottomSheetModel: LayoutSchemaModel.BottomSheet,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.BottomSheetUiModel {
     val ownStyles = bottomSheetModel.node.styles?.elements?.own?.toImmutableList()
@@ -68,6 +72,7 @@ internal fun transformBottomSheet(
         transformContainer = { ownStyle ->
             ownStyle.toBasicStateStylingBlock { style -> style.container }
         },
+        imageNodeBudget = imageNodeBudget,
     )?.map {
         it.copy(
             default = it.default.copy(borderUseTopCornerRadius = true),
@@ -80,6 +85,7 @@ internal fun transformBottomSheet(
         transformContainer = { wrapperStyle ->
             wrapperStyle.toBasicStateStylingBlock { style -> style.container }
         },
+        imageNodeBudget = imageNodeBudget,
     )
 
     return LayoutSchemaUiModel.BottomSheetUiModel(

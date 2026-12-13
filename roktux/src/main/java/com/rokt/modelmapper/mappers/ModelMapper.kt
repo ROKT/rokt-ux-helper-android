@@ -24,6 +24,7 @@ import kotlinx.collections.immutable.toImmutableList
 
 internal fun transformBasicText(
     basicTextModel: LayoutSchemaModel.BasicText,
+    imageNodeBudget: ImageNodeBudget? = null,
     bindData: (value: String) -> BindData,
 ): LayoutSchemaUiModel.BasicTextUiModel {
     val ownStyles = basicTextModel.node.styles?.elements?.own?.toImmutableList()
@@ -31,6 +32,7 @@ internal fun transformBasicText(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     var conditionalTransitionModifiers: ConditionalTransitionModifier? = null
@@ -41,6 +43,7 @@ internal fun transformBasicText(
                 it.value.own?.spacing,
                 it.value.own?.dimension,
                 it.value.own?.background,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -72,6 +75,7 @@ internal fun transformBasicText(
 
 internal fun transformRichText(
     richTextModel: LayoutSchemaModel.RichText,
+    imageNodeBudget: ImageNodeBudget? = null,
     bindData: (value: String) -> BindData,
 ): LayoutSchemaUiModel.RichTextUiModel {
     val ownStyles = richTextModel.node.styles?.elements?.own?.toImmutableList()
@@ -80,6 +84,7 @@ internal fun transformRichText(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     var conditionalTransitionModifiers: ConditionalTransitionModifier? = null
@@ -90,6 +95,7 @@ internal fun transformRichText(
                 it.value.own?.spacing,
                 it.value.own?.dimension,
                 it.value.own?.background,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -124,11 +130,38 @@ internal fun transformRichText(
     )
 }
 
+internal fun transformDataImageOrNull(
+    dataImageModel: LayoutSchemaModel.DataImage,
+    offerModel: OfferModel?,
+    module: Module,
+    itemIndex: Int,
+    imageNodeBudget: ImageNodeBudget,
+): LayoutSchemaUiModel.ImageUiModel? {
+    val boundModel = bindModel<OfferImageModel>(dataImageModel.node.imageKey, offerModel, module, itemIndex)
+    val lightUrl = boundModel?.properties?.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty()
+    val darkUrl = boundModel?.properties?.get<String>(TypedKey<String>(KEY_DARK)).orEmpty()
+    val hasForegroundUrl = lightUrl.isNotBlank() || darkUrl.isNotBlank()
+    if (hasForegroundUrl && !imageNodeBudget.tryAcquire()) {
+        return null
+    }
+    return buildDataImageUiModel(dataImageModel, boundModel, imageNodeBudget)
+}
+
 internal fun transformDataImage(
     dataImageModel: LayoutSchemaModel.DataImage,
     offerModel: OfferModel?,
     module: Module,
     itemIndex: Int,
+    imageNodeBudget: ImageNodeBudget? = null,
+): LayoutSchemaUiModel.ImageUiModel {
+    val boundModel = bindModel<OfferImageModel>(dataImageModel.node.imageKey, offerModel, module, itemIndex)
+    return buildDataImageUiModel(dataImageModel, boundModel, imageNodeBudget)
+}
+
+private fun buildDataImageUiModel(
+    dataImageModel: LayoutSchemaModel.DataImage,
+    boundModel: OfferImageModel?,
+    imageNodeBudget: ImageNodeBudget?,
 ): LayoutSchemaUiModel.ImageUiModel {
     val ownStyles = dataImageModel.node.styles?.elements?.own?.toImmutableList()
     val width = ownStyles?.firstOrNull()?.default?.dimension?.width
@@ -140,8 +173,8 @@ internal fun transformDataImage(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
+        imageNodeBudget = imageNodeBudget,
     )
-    val boundModel = bindModel<OfferImageModel>(dataImageModel.node.imageKey, offerModel, module, itemIndex)
 
     val conditionalStyleTransition = dataImageModel.node.styles?.conditionalTransitions?.let {
         ConditionalTransitionModifier(
@@ -150,6 +183,7 @@ internal fun transformDataImage(
                 it.value.own?.dimension,
                 it.value.own?.background,
                 it.value.own?.border,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -172,7 +206,10 @@ internal fun transformDataImage(
     )
 }
 
-internal fun transformStaticImage(staticImageModel: LayoutSchemaModel.StaticImage): LayoutSchemaUiModel.ImageUiModel {
+internal fun transformStaticImage(
+    staticImageModel: LayoutSchemaModel.StaticImage,
+    imageNodeBudget: ImageNodeBudget? = null,
+): LayoutSchemaUiModel.ImageUiModel {
     val ownStyles = staticImageModel.node.styles?.elements?.own?.toImmutableList()
     val width = ownStyles?.firstOrNull()?.default?.dimension?.width
     val height = ownStyles?.firstOrNull()?.default?.dimension?.height
@@ -183,6 +220,7 @@ internal fun transformStaticImage(staticImageModel: LayoutSchemaModel.StaticImag
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = staticImageModel.node.styles?.conditionalTransitions?.let {
@@ -192,6 +230,7 @@ internal fun transformStaticImage(staticImageModel: LayoutSchemaModel.StaticImag
                 it.value.own?.dimension,
                 it.value.own?.background,
                 it.value.own?.border,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -218,6 +257,7 @@ internal fun transformDataIcon(
     offerModel: OfferModel?,
     module: Module,
     itemIndex: Int,
+    imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.IconUiModel {
     val ownStyles = dataIconModel.node.styles?.elements?.own?.toImmutableList()
     val ownModifiers = ownStyles.transformModifier(
@@ -225,6 +265,7 @@ internal fun transformDataIcon(
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = dataIconModel.node.styles?.conditionalTransitions?.let {
@@ -234,6 +275,7 @@ internal fun transformDataIcon(
                 it.value.own?.dimension,
                 it.value.own?.background,
                 it.value.own?.border,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -256,13 +298,17 @@ internal fun transformDataIcon(
     )
 }
 
-internal fun transformStaticIcon(staticIconModel: LayoutSchemaModel.StaticIcon): LayoutSchemaUiModel.IconUiModel {
+internal fun transformStaticIcon(
+    staticIconModel: LayoutSchemaModel.StaticIcon,
+    imageNodeBudget: ImageNodeBudget? = null,
+): LayoutSchemaUiModel.IconUiModel {
     val ownStyles = staticIconModel.node.styles?.elements?.own?.toImmutableList()
     val ownModifiers = ownStyles.transformModifier(
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformSpacing = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.spacing } },
         transformDimension = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.dimension } },
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = staticIconModel.node.styles?.conditionalTransitions?.let {
@@ -272,6 +318,7 @@ internal fun transformStaticIcon(staticIconModel: LayoutSchemaModel.StaticIcon):
                 it.value.own?.dimension,
                 it.value.own?.background,
                 it.value.own?.border,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),

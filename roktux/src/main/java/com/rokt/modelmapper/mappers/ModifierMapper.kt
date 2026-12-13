@@ -59,6 +59,9 @@ internal fun <T : BasicStateStylingBlock<*>> ImmutableList<T>?.transformModifier
         { BasicStateStylingBlock(null) },
     transformContainer: (T) -> BasicStateStylingBlock<ContainerStylingProperties?> =
         { BasicStateStylingBlock(null) },
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
+    backgroundSlotCount: Int = 1,
 ): ImmutableList<StateBlock<ModifierProperties>>? {
     val spacingProperties = this?.map { transformSpacing(it) }?.toImmutableList()
     val dimensionProperties = this?.map { transformDimension(it) }?.toImmutableList()
@@ -67,12 +70,15 @@ internal fun <T : BasicStateStylingBlock<*>> ImmutableList<T>?.transformModifier
     val containerProperties = this?.map { transformContainer(it) }?.toImmutableList()
     return this?.takeIf { it.isNotEmpty() }?.let {
         transformModifierList(
-            spacingProperties,
-            dimensionProperties,
-            backgroundProperties,
-            borderProperties,
-            containerProperties,
-            this.size,
+            spacingProperties = spacingProperties,
+            dimensionProperties = dimensionProperties,
+            backgroundProperties = backgroundProperties,
+            borderProperties = borderProperties,
+            containerProperties = containerProperties,
+            breakpoints = this.size,
+            imageNodeBudget = imageNodeBudget,
+            allowBackgroundImage = allowBackgroundImage,
+            backgroundSlotCount = backgroundSlotCount,
         )
     }
 }
@@ -84,24 +90,42 @@ private fun transformModifierList(
     borderProperties: ImmutableList<BasicStateStylingBlock<BorderStylingProperties?>>?,
     containerProperties: ImmutableList<BasicStateStylingBlock<ContainerStylingProperties?>>?,
     breakpoints: Int,
-): ImmutableList<StateBlock<ModifierProperties>> = List(breakpoints) { i ->
-    StateBlock(
-        default = transformModifier(
-            spacingProperties?.getOrNull(i)?.default,
-            dimensionProperties?.getOrNull(i)?.default,
-            backgroundProperties?.getOrNull(i)?.default,
-            borderProperties?.getOrNull(i)?.default,
-            containerProperties?.getOrNull(i)?.default,
-        ),
-        pressed = transformModifier(
-            spacingProperties?.getOrNull(i)?.pressed,
-            dimensionProperties?.getOrNull(i)?.pressed,
-            backgroundProperties?.getOrNull(i)?.pressed,
-            borderProperties?.getOrNull(i)?.pressed,
-            containerProperties?.getOrNull(i)?.pressed,
-        ),
-    )
-}.toImmutableList()
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
+    backgroundSlotCount: Int = 1,
+): ImmutableList<StateBlock<ModifierProperties>> {
+    val hasRenderableBackgroundImage = backgroundProperties?.any { block ->
+        block.default?.backgroundImage?.hasRenderableUrl() == true ||
+            block.pressed?.backgroundImage?.hasRenderableUrl() == true
+    } == true
+    val budgetPermitsBackgroundImage = if (!allowBackgroundImage) {
+        false
+    } else if (!hasRenderableBackgroundImage || imageNodeBudget == null) {
+        true
+    } else {
+        imageNodeBudget.tryAcquireBackground(backgroundSlotCount)
+    }
+    return List(breakpoints) { i ->
+        StateBlock(
+            default = buildModifierProperties(
+                spacingProperties = spacingProperties?.getOrNull(i)?.default,
+                dimensionProperties = dimensionProperties?.getOrNull(i)?.default,
+                backgroundProperties = backgroundProperties?.getOrNull(i)?.default,
+                borderProperties = borderProperties?.getOrNull(i)?.default,
+                containerProperties = containerProperties?.getOrNull(i)?.default,
+                allowBackgroundImage = budgetPermitsBackgroundImage,
+            ),
+            pressed = buildModifierProperties(
+                spacingProperties = spacingProperties?.getOrNull(i)?.pressed,
+                dimensionProperties = dimensionProperties?.getOrNull(i)?.pressed,
+                backgroundProperties = backgroundProperties?.getOrNull(i)?.pressed,
+                borderProperties = borderProperties?.getOrNull(i)?.pressed,
+                containerProperties = containerProperties?.getOrNull(i)?.pressed,
+                allowBackgroundImage = budgetPermitsBackgroundImage,
+            ),
+        )
+    }.toImmutableList()
+}
 
 internal fun transformModifier(
     spacingProperties: SpacingStylingProperties?,
@@ -109,6 +133,29 @@ internal fun transformModifier(
     backgroundProperties: BackgroundStylingProperties?,
     borderProperties: BorderStylingProperties? = null,
     containerProperties: ContainerStylingProperties? = null,
+    imageNodeBudget: ImageNodeBudget? = null,
+    allowBackgroundImage: Boolean = true,
+): ModifierProperties {
+    val hasRenderableBackgroundImage = backgroundProperties?.backgroundImage?.hasRenderableUrl() == true
+    val budgetPermitsBackgroundImage = allowBackgroundImage &&
+        (!hasRenderableBackgroundImage || imageNodeBudget == null || imageNodeBudget.tryAcquireBackground())
+    return buildModifierProperties(
+        spacingProperties = spacingProperties,
+        dimensionProperties = dimensionProperties,
+        backgroundProperties = backgroundProperties,
+        borderProperties = borderProperties,
+        containerProperties = containerProperties,
+        allowBackgroundImage = budgetPermitsBackgroundImage,
+    )
+}
+
+private fun buildModifierProperties(
+    spacingProperties: SpacingStylingProperties?,
+    dimensionProperties: DimensionStylingProperties?,
+    backgroundProperties: BackgroundStylingProperties?,
+    borderProperties: BorderStylingProperties? = null,
+    containerProperties: ContainerStylingProperties? = null,
+    allowBackgroundImage: Boolean = true,
 ): ModifierProperties = ModifierProperties(
     minHeight = transformSize(dimensionProperties?.minHeight)?.dp,
     minWidth = transformSize(dimensionProperties?.minWidth)?.dp,
@@ -140,7 +187,7 @@ internal fun transformModifier(
     borderUseTopCornerRadius = false,
     blurRadius = transformBlur(containerProperties?.blur),
     backgroundColor = backgroundProperties?.backgroundColor?.let { ThemeColorUiModel(it.light, it.dark) },
-    backgroundImage = transformBackgroundImage(backgroundProperties?.backgroundImage),
+    backgroundImage = transformBackgroundImage(backgroundProperties?.backgroundImage, allowBackgroundImage),
 )
 
 private fun transformHeight(height: DimensionHeightValue?): HeightUiModel? = height?.let { heightValue ->
@@ -173,7 +220,14 @@ private fun transformWidth(width: DimensionWidthValue?): WidthUiModel? = width?.
     }
 }
 
-private fun transformBackgroundImage(backgroundImage: BackgroundImage?): BackgroundImageUiModel? =
+internal fun BackgroundImage.hasRenderableUrl(): Boolean = !url.light.isNullOrBlank() || !url.dark.isNullOrBlank()
+
+private fun transformBackgroundImage(
+    backgroundImage: BackgroundImage?,
+    allowBackgroundImage: Boolean = true,
+): BackgroundImageUiModel? = if (!allowBackgroundImage) {
+    null
+} else {
     backgroundImage?.let { image ->
         BackgroundImageUiModel(
             url = ThemeColorUiModel(image.url.light, image.url.dark),
@@ -197,6 +251,7 @@ private fun transformBackgroundImage(backgroundImage: BackgroundImage?): Backgro
             },
         )
     }
+}
 
 internal fun <T : BasicStateStylingBlock<*>> ImmutableList<T>?.transformContainer(
     transformFlexChild: (T) -> BasicStateStylingBlock<FlexChildStylingProperties?> = { BasicStateStylingBlock(null) },

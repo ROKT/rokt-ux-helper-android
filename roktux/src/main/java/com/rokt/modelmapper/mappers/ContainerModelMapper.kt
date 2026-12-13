@@ -29,6 +29,7 @@ import kotlinx.collections.immutable.toImmutableMap
 internal fun transformColumn(
     columnModel: LayoutSchemaModel.Column,
     isScrollable: Boolean,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.ColumnUiModel {
     val ownStyles = columnModel.node.styles?.elements?.own?.toImmutableList()
@@ -38,6 +39,7 @@ internal fun transformColumn(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = columnModel.node.styles?.conditionalTransitions?.let {
@@ -48,6 +50,7 @@ internal fun transformColumn(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -73,6 +76,7 @@ internal fun transformColumn(
 internal fun transformRow(
     rowModel: LayoutSchemaModel.Row,
     isScrollable: Boolean,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.RowUiModel {
     val ownStyles = rowModel.node.styles?.elements?.own?.toImmutableList()
@@ -82,6 +86,7 @@ internal fun transformRow(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )?.let { modifiers ->
         if (modifiers.isNotEmpty() && modifiers[0].default.width == null) {
             modifiers.map {
@@ -103,6 +108,7 @@ internal fun transformRow(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -127,6 +133,7 @@ internal fun transformRow(
 
 internal fun transformZStack(
     zStackModel: LayoutSchemaModel.ZStack,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.BoxUiModel {
     val ownStyles = zStackModel.node.styles?.elements?.own?.toImmutableList()
@@ -138,6 +145,7 @@ internal fun transformZStack(
         transformContainer = { ownStyle ->
             ownStyle.toBasicStateStylingBlock { style -> style.container?.toContainerStyling() }
         },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = zStackModel.node.styles?.conditionalTransitions?.let {
@@ -148,6 +156,7 @@ internal fun transformZStack(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container?.toContainerStyling(),
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -174,6 +183,7 @@ internal fun transformZStack(
 internal fun transformCatalogStackedCollection(
     catalogStackedCollection: LayoutSchemaModel.CatalogStackedCollection,
     offerModel: OfferModel?,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (Int, Module, LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.CatalogStackedCollectionUiModel {
     val ownStyles = catalogStackedCollection.node.styles?.elements?.own?.toImmutableList().toBasicStateStylingBlock()
@@ -183,6 +193,7 @@ internal fun transformCatalogStackedCollection(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = catalogStackedCollection.node.styles?.conditionalTransitions?.let {
@@ -193,6 +204,7 @@ internal fun transformCatalogStackedCollection(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
@@ -219,6 +231,7 @@ internal fun transformCatalogStackedCollection(
 internal fun transformCatalogCombinedCollection(
     catalogCombinedCollection: LayoutSchemaModel.CatalogCombinedCollection,
     offerModel: OfferModel?,
+    imageNodeBudget: ImageNodeBudget? = null,
     transformLayoutSchemaChildren: (Int, Module, LayoutSchemaModel) -> LayoutSchemaUiModel?,
 ): LayoutSchemaUiModel.CatalogCombinedCollectionUiModel {
     val ownStyles = catalogCombinedCollection.node.styles?.elements?.own?.toImmutableList().toBasicStateStylingBlock()
@@ -228,6 +241,7 @@ internal fun transformCatalogCombinedCollection(
         transformBackground = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.background } },
         transformBorder = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.border } },
         transformContainer = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.container } },
+        imageNodeBudget = imageNodeBudget,
     )
 
     val conditionalStyleTransition = catalogCombinedCollection.node.styles?.conditionalTransitions?.let {
@@ -238,6 +252,7 @@ internal fun transformCatalogCombinedCollection(
                 it.value.own?.background,
                 it.value.own?.border,
                 it.value.own?.container,
+                allowBackgroundImage = false,
             ),
             predicates = it.predicates.map { predicate -> predicate.transformWhenPredicate() }.toImmutableList(),
             duration = it.duration.coerceAtLeast(0),
