@@ -587,6 +587,7 @@ private val unsupportedNamespacePattern = Regex("^[A-Z][A-Z0-9_]*\\.")
 internal fun transformDataImageCarousel(
     dataImageCarousel: LayoutSchemaModel.DataImageCarousel,
     offerModel: OfferModel?,
+    imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.DataImageCarouselUiModel {
     val ownStyles = dataImageCarousel.node.styles?.elements?.own?.toImmutableList()
     val width = ownStyles?.firstOrNull()?.default?.dimension?.width
@@ -643,20 +644,32 @@ internal fun transformDataImageCarousel(
         progressIndicatorContainer = dataImageCarousel.node.styles?.elements?.progressIndicatorContainer?.let {
             transformCarouselProgressIndicatorItem(it)
         },
-        images = getOfferImages(
-            inputKey = dataImageCarousel.node.imageKey,
-            offerModel = offerModel,
-        ).mapValues { entry ->
-            LayoutSchemaUiModel.ImageUiModel(
-                ownModifiers = null, // it uses the modifiers from the DataImageCarousel
-                containerProperties = null,
-                conditionalTransitionModifiers = null,
-                alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
-                darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK)),
-                lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty(),
-                title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
-                scaleType = contentScale,
-            )
+        images = buildMap {
+            val entries = getOfferImages(
+                inputKey = dataImageCarousel.node.imageKey,
+                offerModel = offerModel,
+            ).entries.sortedBy { it.key }
+            for (entry in entries) {
+                val lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty()
+                val darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK))
+                val hasUrl = lightUrl.isNotBlank() || !darkUrl.isNullOrBlank()
+                if (hasUrl && imageNodeBudget != null && !imageNodeBudget.tryAcquire()) {
+                    continue
+                }
+                put(
+                    entry.key,
+                    LayoutSchemaUiModel.ImageUiModel(
+                        ownModifiers = null, // it uses the modifiers from the DataImageCarousel
+                        containerProperties = null,
+                        conditionalTransitionModifiers = null,
+                        alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
+                        darkUrl = darkUrl,
+                        lightUrl = lightUrl,
+                        title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
+                        scaleType = contentScale,
+                    ),
+                )
+            }
         },
         customStateKey = "$dataImageCarouselCustomKeyPrefix${dataImageCarousel.node.imageKey}",
     )
@@ -771,6 +784,7 @@ internal fun transformCatalogImageGallery(
     offerModel: OfferModel?,
     itemIndex: Int,
     module: Module,
+    imageNodeBudget: ImageNodeBudget? = null,
 ): LayoutSchemaUiModel.CatalogImageGalleryUiModel {
     val ownStyles = catalogImageGallery.node.styles?.elements?.own?.toImmutableList()
     val ownModifiers = ownStyles.transformModifier(
@@ -819,22 +833,35 @@ internal fun transformCatalogImageGallery(
             transformFlexChild = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.flexChild } },
         ),
         conditionalTransitionModifiers = conditionalStyleTransition,
-        images = getCatalogItemImages(
-            offerModel = offerModel,
-            itemIndex = itemIndex,
-            module = module,
-        ).mapValues { entry ->
-            LayoutSchemaUiModel.ImageUiModel(
-                ownModifiers = mainImageModifiers,
-                containerProperties = null,
-                conditionalTransitionModifiers = null,
-                alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
-                // A catalog image without a dark variant is hidden in dark mode rather than showing the light variant.
-                darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK)).orEmpty(),
-                lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty(),
-                title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
-                scaleType = contentScale,
-            )
+        images = buildMap {
+            val entries = getCatalogItemImages(
+                offerModel = offerModel,
+                itemIndex = itemIndex,
+                module = module,
+            ).entries.sortedBy { it.key }
+            for (entry in entries) {
+                val lightUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_LIGHT)).orEmpty()
+                // A catalog image without a dark variant is hidden in dark mode rather than
+                // showing the light variant.
+                val darkUrl = entry.value.properties.get<String>(TypedKey<String>(KEY_DARK)).orEmpty()
+                val hasUrl = lightUrl.isNotBlank() || darkUrl.isNotBlank()
+                if (hasUrl && imageNodeBudget != null && !imageNodeBudget.tryAcquire()) {
+                    continue
+                }
+                put(
+                    entry.key,
+                    LayoutSchemaUiModel.ImageUiModel(
+                        ownModifiers = mainImageModifiers,
+                        containerProperties = null,
+                        conditionalTransitionModifiers = null,
+                        alt = entry.value.properties.get<String>(TypedKey<String>(KEY_ALT)),
+                        darkUrl = darkUrl,
+                        lightUrl = lightUrl,
+                        title = entry.value.properties.get<String>(TypedKey<String>(KEY_TITLE)),
+                        scaleType = contentScale,
+                    ),
+                )
+            }
         }.toImmutableMap(),
         showIndicators = catalogImageGallery.node.showIndicators ?: true,
         indicatorStyle = catalogImageGallery.node.styles?.elements?.indicator?.let {

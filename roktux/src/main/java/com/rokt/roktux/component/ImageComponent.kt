@@ -2,6 +2,7 @@ package com.rokt.roktux.component
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -13,7 +14,6 @@ import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.viewmodel.layout.LayoutContract
@@ -40,12 +40,30 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
             // A decorative image (accessibilityHidden) or one without alt text is skipped by screen readers.
             val label = model.alt?.takeUnless { model.accessibilityHidden || it.isBlank() }
             if (label != null) ReportReadableContentToGroup()
+            val context = LocalContext.current
+            val imageLoader = LocalLayoutComponent.current[ImageLoader::class.java]
             val contentScale = model.scaleType ?: ContentScale.None
-            AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current).data(url).build(),
-                contentDescription = label,
-                imageLoader = LocalLayoutComponent.current[ImageLoader::class.java],
+            val maxEdgePx = resolveMaxImageDecodeDimensionPx(context)
+            var sampledDecodeScale by remember(url, maxEdgePx) { mutableFloatStateOf(1f) }
+            val effectiveContentScale = resolveEffectiveImageContentScale(
                 contentScale = contentScale,
+                isSampled = sampledDecodeScale > 1f,
+                decodeScaleFactor = sampledDecodeScale,
+            )
+            val request = remember(context, imageLoader, url, maxEdgePx, contentScale) {
+                buildBoundedImageRequest(
+                    context = context,
+                    imageLoader = imageLoader,
+                    url = url,
+                    maxEdgePx = maxEdgePx,
+                    useOriginalSize = contentScale == ContentScale.None,
+                )
+            }
+            AsyncImage(
+                model = request,
+                contentDescription = label,
+                imageLoader = imageLoader,
+                contentScale = effectiveContentScale,
                 modifier = modifier
                     .then(
                         modifierFactory
@@ -63,6 +81,9 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
                                 }
                             },
                     ),
+                onSuccess = { state ->
+                    sampledDecodeScale = lookupSampledDecodeScale(state.result)
+                },
                 onError = { onImageError = true },
             )
         }

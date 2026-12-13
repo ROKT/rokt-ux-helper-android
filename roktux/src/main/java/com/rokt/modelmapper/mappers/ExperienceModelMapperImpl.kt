@@ -319,6 +319,7 @@ class ExperienceModelMapperImpl(
 
     private fun SelectLayoutVariant.toLayoutVariantModel(offerModel: OfferModel?): LayoutVariantModel {
         nextCatalogDropdownAttributeIndex = 0
+        val imageNodeBudget = ImageNodeBudget()
         return LayoutVariantModel(
             layoutVariantId = layoutVariantId.orEmpty(),
             moduleName = moduleName.orEmpty(),
@@ -328,6 +329,7 @@ class ExperienceModelMapperImpl(
                     offerModel = offerModel,
                     module = Module.fromString(moduleName.orEmpty()),
                     allowDistribution = false,
+                    imageNodeBudget = imageNodeBudget,
                 ).uiModel
             },
         )
@@ -335,7 +337,11 @@ class ExperienceModelMapperImpl(
 
     private fun transformOuterLayoutSchemaModel(layoutSchemaModel: LayoutSchemaModel): LayoutSchemaUiModel? {
         nextCatalogDropdownAttributeIndex = 0
-        return transformLayoutSchemaModel(layoutSchemaModel, allowDistribution = true).uiModel
+        return transformLayoutSchemaModel(
+            layoutSchemaModel = layoutSchemaModel,
+            allowDistribution = true,
+            imageNodeBudget = ImageNodeBudget(),
+        ).uiModel
     }
 
     private fun transformLayoutSchemaModel(
@@ -345,6 +351,7 @@ class ExperienceModelMapperImpl(
         itemIndex: Int = 0,
         module: Module = Module.StandardMarketing,
         allowDistribution: Boolean = false,
+        imageNodeBudget: ImageNodeBudget = ImageNodeBudget(),
     ): MappedNode {
         val collectionCache = HashMap<CatalogCollectionCacheKey, CachedCatalogCollection>()
         val workStack = ArrayDeque<TransformFrame>()
@@ -357,6 +364,7 @@ class ExperienceModelMapperImpl(
                 itemIndex = itemIndex,
                 module = module,
                 depth = 0,
+                imageNodeBudget = imageNodeBudget,
             ),
         )
 
@@ -370,6 +378,43 @@ class ExperienceModelMapperImpl(
                     if (frame.scope.dropdownIndexAfterTemplate == null) {
                         frame.scope.dropdownIndexAfterTemplate = nextCatalogDropdownAttributeIndex
                     }
+                    if (frame.itemBudget.used > frame.scope.maxItemImagesUsed) {
+                        frame.scope.maxItemImagesUsed = frame.itemBudget.used
+                    }
+                    if (frame.itemBudget.closeButtonReserveUsed > frame.scope.maxItemCloseButtonReserveUsed) {
+                        frame.scope.maxItemCloseButtonReserveUsed = frame.itemBudget.closeButtonReserveUsed
+                    }
+                    if (frame.itemBudget.omittedAnyImage) {
+                        frame.scope.omittedAnyImage = true
+                    }
+                }
+
+                is TransformFrame.EnterScopedChild -> {
+                    val pendingChild = frame.whenBudgetScope.beginChild(frame.node)
+                    workStack.addLast(TransformFrame.FinishScopedChild(pendingChild))
+                    workStack.addLast(
+                        TransformFrame.Enter(
+                            node = frame.node,
+                            responseContextKey = frame.responseContextKey,
+                            itemIndex = frame.itemIndex,
+                            module = frame.module,
+                            depth = frame.depth,
+                            imageNodeBudget = pendingChild.budget,
+                            inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
+                        ),
+                    )
+                }
+
+                is TransformFrame.FinishScopedChild -> {
+                    frame.pendingChild.finish()
+                }
+
+                is TransformFrame.CommitChildBudget -> {
+                    frame.parentBudget.consume(frame.childBudget.used)
+                    frame.parentBudget.consumeCloseButtonReserve(frame.childBudget.closeButtonReserveUsed)
+                    if (frame.childBudget.omittedAnyImage) {
+                        frame.parentBudget.recordOmission()
+                    }
                 }
 
                 is TransformFrame.BuildCollection -> {
@@ -377,6 +422,10 @@ class ExperienceModelMapperImpl(
                     val maxRelativeDepth = mappedChildren.maxOfOrNull { it.maxRelativeDepth + 1 } ?: 0
                     val uiModel: LayoutSchemaUiModel
                     val stackedCost: Int
+                    val imagesUsed: Int
+                    val closeButtonReserveUsed: Int
+                    val omittedAnyImage: Boolean
+                    val scope = frame.scope
                     when (val node = frame.node) {
                         is LayoutSchemaModel.CatalogStackedCollection -> {
                             var totalCost = addStackedCost(0, frame.itemCount)
@@ -384,6 +433,10 @@ class ExperienceModelMapperImpl(
                                 totalCost = addStackedCost(totalCost, child.stackedCost)
                             }
                             stackedCost = totalCost
+                            val stackedBudget = requireNotNull(scope.stackedBudget)
+                            imagesUsed = stackedBudget.used
+                            closeButtonReserveUsed = stackedBudget.closeButtonReserveUsed
+                            omittedAnyImage = stackedBudget.omittedAnyImage
                             uiModel = transformCatalogStackedCollection(node, offerModel) { index, _, _ ->
                                 mappedChildren[index].uiModel
                             }
@@ -391,6 +444,9 @@ class ExperienceModelMapperImpl(
 
                         is LayoutSchemaModel.CatalogCombinedCollection -> {
                             stackedCost = mappedChildren.maxOfOrNull { it.stackedCost } ?: 0
+                            imagesUsed = scope.maxItemImagesUsed
+                            closeButtonReserveUsed = scope.maxItemCloseButtonReserveUsed
+                            omittedAnyImage = scope.omittedAnyImage
                             uiModel = transformCatalogCombinedCollection(node, offerModel) { index, _, _ ->
                                 mappedChildren[index].uiModel
                             }
@@ -398,17 +454,30 @@ class ExperienceModelMapperImpl(
 
                         else -> error("Unexpected collection frame node: $node")
                     }
-                    val scope = frame.scope
-                    if (scope != null) {
+                    scope.parentBudget.consume(imagesUsed)
+                    scope.parentBudget.consumeCloseButtonReserve(closeButtonReserveUsed)
+                    if (omittedAnyImage) {
+                        scope.parentBudget.recordOmission()
+                    }
+                    if (frame.scopeDropdowns) {
                         val nextIndex = scope.dropdownIndexAfterTemplate ?: scope.dropdownIndexBefore
                         nextCatalogDropdownAttributeIndex = nextIndex
                     }
-                    collectionCache[frame.cacheKey] = CachedCatalogCollection(
-                        uiModel = uiModel,
-                        nextDropdownIndexAfter = nextCatalogDropdownAttributeIndex,
-                        stackedCost = stackedCost,
-                        maxRelativeDepth = maxRelativeDepth,
-                    )
+                    val existing = collectionCache[frame.cacheKey]
+                    if (existing == null || existing.omittedAnyImage || existing.closeButtonReserveUsed > 0) {
+                        collectionCache[frame.cacheKey] = CachedCatalogCollection(
+                            uiModel = uiModel,
+                            nextDropdownIndexAfter = nextCatalogDropdownAttributeIndex,
+                            stackedCost = stackedCost,
+                            maxRelativeDepth = maxRelativeDepth,
+                            imagesUsed = imagesUsed,
+                            closeButtonReserveUsed = closeButtonReserveUsed,
+                            omittedAnyImage = omittedAnyImage,
+                            remainingBefore = scope.remainingBefore,
+                            closeButtonReserveRemainingBefore = scope.closeButtonReserveRemainingBefore,
+                            allowCloseButtonReserve = scope.allowCloseButtonReserve,
+                        )
+                    }
                     valueStack.addLast(
                         MappedNode(
                             uiModel = uiModel,
@@ -497,6 +566,7 @@ class ExperienceModelMapperImpl(
         val responseContextKey = frame.responseContextKey
         val itemIndex = frame.itemIndex
         val module = frame.module
+        val imageNodeBudget = frame.imageNodeBudget
 
         when (node) {
             is LayoutSchemaModel.BasicText -> {
@@ -536,11 +606,16 @@ class ExperienceModelMapperImpl(
             }
 
             is LayoutSchemaModel.StaticImage -> {
-                valueStack.addLast(MappedNode(uiModel = transformStaticImage(node), stackedCost = 0))
+                val mapped = transformStaticImage(node).takeIf { image ->
+                    !image.hasRenderableUrl() || imageNodeBudget.tryAcquire()
+                }
+                valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
             is LayoutSchemaModel.DataImage -> {
-                val mapped = transformDataImage(node, offerModel, module, itemIndex)
+                val mapped = transformDataImage(node, offerModel, module, itemIndex).takeIf { image ->
+                    !image.hasRenderableUrl() || imageNodeBudget.tryAcquire()
+                }
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
@@ -554,7 +629,7 @@ class ExperienceModelMapperImpl(
             }
 
             is LayoutSchemaModel.DataImageCarousel -> {
-                val mapped = transformDataImageCarousel(node, offerModel)
+                val mapped = transformDataImageCarousel(node, offerModel, imageNodeBudget)
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
@@ -564,7 +639,7 @@ class ExperienceModelMapperImpl(
             }
 
             is LayoutSchemaModel.CatalogImageGallery -> {
-                val mapped = transformCatalogImageGallery(node, offerModel, itemIndex, module)
+                val mapped = transformCatalogImageGallery(node, offerModel, itemIndex, module, imageNodeBudget)
                 valueStack.addLast(MappedNode(uiModel = mapped, stackedCost = 0))
             }
 
@@ -577,6 +652,7 @@ class ExperienceModelMapperImpl(
                     itemCount = minOf(offerModel?.catalogItems?.size ?: 0, MAX_STACKED_CATALOG_ITEMS),
                     responseContextKey = responseContextKey,
                     depth = frame.depth,
+                    imageNodeBudget = imageNodeBudget,
                     inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                     scopeDropdowns = false,
                     collectionCache = collectionCache,
@@ -592,6 +668,7 @@ class ExperienceModelMapperImpl(
                     itemCount = offerModel?.catalogItems?.size ?: 0,
                     responseContextKey = responseContextKey,
                     depth = frame.depth,
+                    imageNodeBudget = imageNodeBudget,
                     inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                     scopeDropdowns = true,
                     collectionCache = collectionCache,
@@ -602,6 +679,7 @@ class ExperienceModelMapperImpl(
 
             is LayoutSchemaModel.When -> {
                 val children = node.node.children
+                val whenBudgetScope = SiblingWhenBudgetScope(imageNodeBudget)
                 workStack.addLast(
                     TransformFrame.BuildWhen(
                         node = node,
@@ -612,36 +690,72 @@ class ExperienceModelMapperImpl(
                 )
                 for (index in children.lastIndex downTo 0) {
                     workStack.addLast(
-                        TransformFrame.Enter(
+                        TransformFrame.EnterScopedChild(
                             node = children[index],
                             responseContextKey = responseContextKey,
                             itemIndex = itemIndex,
                             module = module,
                             depth = frame.depth + 1,
                             inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
+                            whenBudgetScope = whenBudgetScope,
                         ),
                     )
                 }
             }
 
             is LayoutSchemaModel.Column -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame,
+                    workStack = workStack,
+                    useWhenBudgetScope = true,
+                )
             }
 
             is LayoutSchemaModel.ScrollableColumn -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame,
+                    workStack = workStack,
+                    useWhenBudgetScope = true,
+                )
             }
 
             is LayoutSchemaModel.Row -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame,
+                    workStack = workStack,
+                    useWhenBudgetScope = true,
+                )
             }
 
             is LayoutSchemaModel.ScrollableRow -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame,
+                    workStack = workStack,
+                    useWhenBudgetScope = true,
+                )
             }
 
             is LayoutSchemaModel.ZStack -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame,
+                    workStack = workStack,
+                    useWhenBudgetScope = true,
+                )
             }
 
             is LayoutSchemaModel.CreativeResponse -> {
@@ -649,7 +763,15 @@ class ExperienceModelMapperImpl(
             }
 
             is LayoutSchemaModel.CloseButton -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                val closeButtonBudget = imageNodeBudget.forkForCloseButton()
+                workStack.addLast(TransformFrame.CommitChildBudget(imageNodeBudget, closeButtonBudget))
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame.copy(imageNodeBudget = closeButtonBudget),
+                    workStack = workStack,
+                )
             }
 
             is LayoutSchemaModel.StaticLink -> {
@@ -693,6 +815,7 @@ class ExperienceModelMapperImpl(
         itemCount: Int,
         responseContextKey: String?,
         depth: Int,
+        imageNodeBudget: ImageNodeBudget,
         inCatalogCollectionTemplate: Boolean,
         scopeDropdowns: Boolean,
         collectionCache: Map<CatalogCollectionCacheKey, CachedCatalogCollection>,
@@ -711,9 +834,14 @@ class ExperienceModelMapperImpl(
             dropdownIndexBefore = dropdownIndexBefore,
         )
         val cached = collectionCache[cacheKey]
-        if (cached != null) {
+        if (cached != null && canReuseCachedCollection(cached, imageNodeBudget)) {
             if (depth + cached.maxRelativeDepth > MAX_LAYOUT_NESTING_DEPTH) {
                 throw PluginLayoutBudgetExceededException("Layout nesting depth exceeds maximum supported depth")
+            }
+            imageNodeBudget.consume(cached.imagesUsed)
+            imageNodeBudget.consumeCloseButtonReserve(cached.closeButtonReserveUsed)
+            if (cached.omittedAnyImage) {
+                imageNodeBudget.recordOmission()
             }
             nextCatalogDropdownAttributeIndex = cached.nextDropdownIndexAfter
             valueStack.addLast(
@@ -726,33 +854,64 @@ class ExperienceModelMapperImpl(
             return
         }
 
-        val scope = if (scopeDropdowns) CollectionDropdownScope(dropdownIndexBefore) else null
+        val stackedBudget = if (scopeDropdowns) null else imageNodeBudget.fork()
+        val collectionScope = CollectionScope(
+            parentBudget = imageNodeBudget,
+            remainingBefore = imageNodeBudget.remaining,
+            closeButtonReserveRemainingBefore = imageNodeBudget.closeButtonReserveRemaining,
+            allowCloseButtonReserve = imageNodeBudget.allowCloseButtonReserve,
+            dropdownIndexBefore = dropdownIndexBefore,
+            stackedBudget = stackedBudget,
+        )
         workStack.addLast(
             TransformFrame.BuildCollection(
                 node = node,
                 cacheKey = cacheKey,
-                scope = scope,
+                scope = collectionScope,
+                scopeDropdowns = scopeDropdowns,
                 itemCount = itemCount,
             ),
         )
         for (index in itemCount - 1 downTo 0) {
-            if (scope != null) {
-                workStack.addLast(TransformFrame.AfterCollectionItem(scope))
-            }
-            workStack.addLast(
-                TransformFrame.Enter(
-                    node = template,
-                    responseContextKey = responseContextKey,
-                    itemIndex = index,
-                    module = Module.AddToCart,
-                    depth = depth + 1,
-                    inCatalogCollectionTemplate = true,
-                ),
-            )
-            if (scope != null) {
-                workStack.addLast(TransformFrame.BeforeCollectionItem(scope))
+            if (scopeDropdowns) {
+                val itemBudget = imageNodeBudget.fork()
+                workStack.addLast(TransformFrame.AfterCollectionItem(collectionScope, itemBudget))
+                workStack.addLast(
+                    TransformFrame.Enter(
+                        node = template,
+                        responseContextKey = responseContextKey,
+                        itemIndex = index,
+                        module = Module.AddToCart,
+                        depth = depth + 1,
+                        imageNodeBudget = itemBudget,
+                        inCatalogCollectionTemplate = true,
+                    ),
+                )
+                workStack.addLast(TransformFrame.BeforeCollectionItem(collectionScope))
+            } else {
+                workStack.addLast(
+                    TransformFrame.Enter(
+                        node = template,
+                        responseContextKey = responseContextKey,
+                        itemIndex = index,
+                        module = Module.AddToCart,
+                        depth = depth + 1,
+                        imageNodeBudget = requireNotNull(stackedBudget),
+                        inCatalogCollectionTemplate = true,
+                    ),
+                )
             }
         }
+    }
+
+    private fun canReuseCachedCollection(cached: CachedCatalogCollection, imageNodeBudget: ImageNodeBudget): Boolean {
+        val exactBudgetMatch = cached.remainingBefore == imageNodeBudget.remaining &&
+            cached.closeButtonReserveRemainingBefore == imageNodeBudget.closeButtonReserveRemaining &&
+            cached.allowCloseButtonReserve == imageNodeBudget.allowCloseButtonReserve
+        val fitsWithoutTruncation = !cached.omittedAnyImage &&
+            cached.closeButtonReserveUsed == 0 &&
+            imageNodeBudget.remaining >= cached.imagesUsed
+        return exactBudgetMatch || fitsWithoutTruncation
     }
 
     private fun pushContainerFrames(
@@ -761,6 +920,7 @@ class ExperienceModelMapperImpl(
         childResponseContextKey: String?,
         frame: TransformFrame.Enter,
         workStack: ArrayDeque<TransformFrame>,
+        useWhenBudgetScope: Boolean = false,
     ) {
         workStack.addLast(
             TransformFrame.BuildContainer(
@@ -769,17 +929,35 @@ class ExperienceModelMapperImpl(
                 childCount = children.size,
             ),
         )
-        for (index in children.lastIndex downTo 0) {
-            workStack.addLast(
-                TransformFrame.Enter(
-                    node = children[index],
-                    responseContextKey = childResponseContextKey,
-                    itemIndex = frame.itemIndex,
-                    module = frame.module,
-                    depth = frame.depth + 1,
-                    inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
-                ),
-            )
+        if (useWhenBudgetScope) {
+            val whenBudgetScope = SiblingWhenBudgetScope(frame.imageNodeBudget)
+            for (index in children.lastIndex downTo 0) {
+                workStack.addLast(
+                    TransformFrame.EnterScopedChild(
+                        node = children[index],
+                        responseContextKey = childResponseContextKey,
+                        itemIndex = frame.itemIndex,
+                        module = frame.module,
+                        depth = frame.depth + 1,
+                        inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
+                        whenBudgetScope = whenBudgetScope,
+                    ),
+                )
+            }
+        } else {
+            for (index in children.lastIndex downTo 0) {
+                workStack.addLast(
+                    TransformFrame.Enter(
+                        node = children[index],
+                        responseContextKey = childResponseContextKey,
+                        itemIndex = frame.itemIndex,
+                        module = frame.module,
+                        depth = frame.depth + 1,
+                        imageNodeBudget = frame.imageNodeBudget,
+                        inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
+                    ),
+                )
+            }
         }
     }
 
@@ -889,9 +1067,26 @@ class ExperienceModelMapperImpl(
         val nextDropdownIndexAfter: Int,
         val stackedCost: Int,
         val maxRelativeDepth: Int,
+        val imagesUsed: Int,
+        val closeButtonReserveUsed: Int,
+        val omittedAnyImage: Boolean,
+        val remainingBefore: Int,
+        val closeButtonReserveRemainingBefore: Int,
+        val allowCloseButtonReserve: Boolean,
     )
 
-    private class CollectionDropdownScope(val dropdownIndexBefore: Int, var dropdownIndexAfterTemplate: Int? = null)
+    private class CollectionScope(
+        val parentBudget: ImageNodeBudget,
+        val remainingBefore: Int,
+        val closeButtonReserveRemainingBefore: Int,
+        val allowCloseButtonReserve: Boolean,
+        val dropdownIndexBefore: Int,
+        var dropdownIndexAfterTemplate: Int? = null,
+        val stackedBudget: ImageNodeBudget? = null,
+        var maxItemImagesUsed: Int = 0,
+        var maxItemCloseButtonReserveUsed: Int = 0,
+        var omittedAnyImage: Boolean = false,
+    )
 
     private sealed interface TransformFrame {
         data class Enter(
@@ -900,8 +1095,24 @@ class ExperienceModelMapperImpl(
             val itemIndex: Int,
             val module: Module,
             val depth: Int,
+            val imageNodeBudget: ImageNodeBudget,
             val inCatalogCollectionTemplate: Boolean = false,
         ) : TransformFrame
+
+        data class EnterScopedChild(
+            val node: LayoutSchemaModel,
+            val responseContextKey: String?,
+            val itemIndex: Int,
+            val module: Module,
+            val depth: Int,
+            val inCatalogCollectionTemplate: Boolean,
+            val whenBudgetScope: SiblingWhenBudgetScope,
+        ) : TransformFrame
+
+        data class FinishScopedChild(val pendingChild: SiblingWhenBudgetScope.PendingChild) : TransformFrame
+
+        data class CommitChildBudget(val parentBudget: ImageNodeBudget, val childBudget: ImageNodeBudget) :
+            TransformFrame
 
         data class BuildContainer(val node: LayoutSchemaModel, val itemIndex: Int, val childCount: Int) : TransformFrame
 
@@ -912,14 +1123,15 @@ class ExperienceModelMapperImpl(
             val childCount: Int,
         ) : TransformFrame
 
-        data class BeforeCollectionItem(val scope: CollectionDropdownScope) : TransformFrame
+        data class BeforeCollectionItem(val scope: CollectionScope) : TransformFrame
 
-        data class AfterCollectionItem(val scope: CollectionDropdownScope) : TransformFrame
+        data class AfterCollectionItem(val scope: CollectionScope, val itemBudget: ImageNodeBudget) : TransformFrame
 
         data class BuildCollection(
             val node: LayoutSchemaModel,
             val cacheKey: CatalogCollectionCacheKey,
-            val scope: CollectionDropdownScope?,
+            val scope: CollectionScope,
+            val scopeDropdowns: Boolean,
             val itemCount: Int,
         ) : TransformFrame
     }

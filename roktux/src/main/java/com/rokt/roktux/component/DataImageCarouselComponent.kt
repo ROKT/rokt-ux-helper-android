@@ -38,13 +38,13 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import coil3.ImageLoader
-import coil3.request.ImageRequest
 import com.rokt.modelmapper.uimodel.DataImageTransition
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalComposeUiApi::class)
 internal class DataImageCarouselComponent(
@@ -70,12 +70,12 @@ internal class DataImageCarouselComponent(
         val carouselPosition = (offerState.customState[model.customStateKey] ?: 1) - 1
         val context = LocalContext.current
         val imageLoader = LocalLayoutComponent.current[ImageLoader::class.java]
-        val carouselImages = remember(isDarkModeEnabled) {
+        val carouselImages = remember(model.images, isDarkModeEnabled) {
             model.images
                 .asSequence()
                 .mapNotNull { (key, image) ->
                     val url = if (isDarkModeEnabled) image.darkUrl else image.lightUrl
-                    if (!url.isNullOrEmpty()) {
+                    if (!url.isNullOrBlank()) {
                         Triple(key, image, url)
                     } else {
                         null
@@ -86,12 +86,18 @@ internal class DataImageCarouselComponent(
                 .toList()
         }
 
-        LaunchedEffect(isDarkModeEnabled) {
-            carouselImages.forEach { (_, url) ->
-                val request = ImageRequest.Builder(context)
-                    .data(url)
-                    .build()
-                imageLoader.enqueue(request)
+        val maxEdgePx = resolveMaxImageDecodeDimensionPx(context)
+        LaunchedEffect(context, imageLoader, carouselImages, maxEdgePx) {
+            carouselImages.take(MAX_CAROUSEL_PREFETCH_IMAGES).forEach { (_, url) ->
+                launch {
+                    val request = buildBoundedImageRequest(
+                        context = context,
+                        imageLoader = imageLoader,
+                        url = url,
+                        maxEdgePx = maxEdgePx,
+                    )
+                    imageLoader.execute(request)
+                }
             }
         }
 
@@ -114,7 +120,7 @@ internal class DataImageCarouselComponent(
                     onEventSent(
                         LayoutContract.LayoutEvent.SetCustomState(
                             model.customStateKey,
-                            carouselPosition + 1,
+                            carouselPosition.coerceAtLeast(0) + 1,
                         ),
                     )
                     // Skip auto-scroll if duration is 0 or negative (useful for tests)
@@ -136,8 +142,8 @@ internal class DataImageCarouselComponent(
                         }
                     }
                 }
-                var maxPageHeight by remember { mutableStateOf(0) }
-                val currentPage = pagerState.currentPage
+                var maxPageHeight by remember(carouselImages) { mutableStateOf(0) }
+                val currentPage = pagerState.currentPage.coerceIn(0, carouselImages.lastIndex)
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.boundedWidthWhenUnbounded(),

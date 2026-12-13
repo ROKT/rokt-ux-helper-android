@@ -2,7 +2,6 @@ package com.rokt.roktux.component
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.BlurMaskFilter
 import android.os.Build
 import androidx.compose.animation.animateColor
@@ -65,7 +64,6 @@ import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.times
@@ -93,9 +91,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toIntSize
 import coil3.ImageLoader
-import coil3.request.ImageRequest
-import coil3.request.allowHardware
-import coil3.toBitmap
 import com.rokt.modelmapper.mappers.boundSpacingDp
 import com.rokt.modelmapper.mappers.transformSize
 import com.rokt.modelmapper.uimodel.ArrangementUiModel
@@ -649,27 +644,30 @@ internal class ModifierFactory {
         imageLoader,
     )
 
-    private class BackgroundImageNode(var bitmap: Bitmap?, var alignment: Alignment, var scale: ContentScale) :
-        Modifier.Node(),
+    private class BackgroundImageNode(
+        var decodedImage: DecodedBackgroundImage?,
+        var alignment: Alignment,
+        var scale: ContentScale,
+    ) : Modifier.Node(),
         DrawModifierNode {
         override fun ContentDrawScope.draw() {
-            var offset = IntOffset.Zero
-            bitmap?.let {
-                val srcSize = Size(it.width.toFloat(), it.height.toFloat())
-                val targetSize = srcSize.times(scale.computeScaleFactor(srcSize, this.size))
-                val scaledBitmapSize = backgroundImageScaledBitmapSize(targetSize)
-                offset = backgroundImageOffset(
-                    scaledBitmapSize = scaledBitmapSize,
-                    containerSize = this.size.toIntSize(),
+            decodedImage?.let { decoded ->
+                val geometry = computeBackgroundImageDrawGeometry(
+                    bitmapSize = IntSize(decoded.bitmap.width, decoded.bitmap.height),
+                    containerSize = this.size,
                     alignment = alignment,
+                    scale = scale,
                     layoutDirection = layoutDirection,
+                    isSampled = decoded.isSampled,
+                    decodeScaleFactor = decoded.decodeScaleFactor,
                 )
-                Bitmap.createScaledBitmap(it, scaledBitmapSize.width, scaledBitmapSize.height, false)
-            }?.asImageBitmap()?.let {
-                it.prepareToDraw()
-                translate(offset.x.toFloat(), offset.y.toFloat()) {
-                    drawImage(it)
-                }
+                val imageBitmap = decoded.bitmap.asImageBitmap()
+                imageBitmap.prepareToDraw()
+                drawImage(
+                    image = imageBitmap,
+                    dstOffset = geometry.dstOffset,
+                    dstSize = geometry.dstSize,
+                )
             }
             drawContent()
         }
@@ -683,8 +681,8 @@ internal class ModifierFactory {
         val context: Context,
         val imageLoader: ImageLoader,
     ) : ModifierNodeElement<BackgroundImageNode>() {
-        private var bitmap: Bitmap? = null
-        private val node = BackgroundImageNode(bitmap, alignment, scale)
+        private var decodedImage: DecodedBackgroundImage? = null
+        private val node = BackgroundImageNode(decodedImage, alignment, scale)
 
         override fun InspectorInfo.inspectableProperties() {
             "url" to url
@@ -694,7 +692,7 @@ internal class ModifierFactory {
 
         override fun create(): BackgroundImageNode {
             coroutineScope.launch {
-                bitmap = getImage(context)
+                decodedImage = getImage(context)
                 update(node)
                 node.invalidateDraw()
             }
@@ -702,17 +700,19 @@ internal class ModifierFactory {
         }
 
         override fun update(node: BackgroundImageNode) {
-            node.bitmap = bitmap
+            node.decodedImage = decodedImage
             node.alignment = alignment
             node.scale = scale
         }
 
-        private suspend fun getImage(context: Context): Bitmap? {
-            val request = ImageRequest.Builder(context)
-                .allowHardware(false)
-                .data(url)
-                .build()
-            return imageLoader.execute(request).image?.toBitmap()
+        private suspend fun getImage(context: Context): DecodedBackgroundImage? {
+            val request = buildBoundedImageRequest(
+                context = context,
+                imageLoader = imageLoader,
+                url = url,
+                allowHardware = false,
+            )
+            return imageLoader.execute(request).toDecodedBackgroundImage()
         }
     }
 
@@ -1609,16 +1609,15 @@ private fun paddingFromAnimationVector(vector: AnimationVector4D): PaddingValues
 internal fun boundedFontWeight(weight: Int?): FontWeight? = weight?.let { FontWeight(it.coerceIn(1, 1000)) }
 
 /**
- * The pixel size to scale a background image's decoded bitmap to before drawing it.
+ * The pixel size to draw a background image at.
  *
  * [targetSize] is the mathematically "correct" scaled size for the source image (preserving its
  * aspect ratio), computed from [ContentScale.computeScaleFactor]. When the source image's aspect
  * ratio is very different from the destination's, that computation can drive one dimension down
- * to (or below) zero, which [Bitmap.createScaledBitmap] rejects with [IllegalArgumentException],
- * or drive it up to an excessive value, which can exhaust available memory. Both dimensions are
- * scaled down together by whichever factor is needed to bring the larger one within range, so the
- * scaled bitmap is always a reasonable size to allocate without distorting the image's aspect
- * ratio, then floored to at least one pixel each.
+ * to (or below) zero or drive it up to an excessive value. Both dimensions are scaled down
+ * together by whichever factor is needed to bring the larger one within range, so the drawn
+ * target size stays bounded without distorting the image's aspect ratio, then floored to at least
+ * one pixel each.
  */
 internal fun backgroundImageScaledBitmapSize(targetSize: Size): IntSize {
     val scaleDownFactor = minOf(
@@ -1633,14 +1632,12 @@ internal fun backgroundImageScaledBitmapSize(targetSize: Size): IntSize {
 }
 
 /**
- * The offset at which to draw a background image's scaled bitmap, for the given [alignment].
+ * The offset at which to draw a background image, for the given [alignment].
  *
  * [scaledBitmapSize] must be the same (clamped) size returned by [backgroundImageScaledBitmapSize]
- * that the bitmap is actually scaled to before drawing, not the raw, unclamped target size --
- * otherwise the offset is computed for a size the drawn bitmap no longer has, and the image is
- * positioned incorrectly whenever clamping engages. Callers should compute
- * [backgroundImageScaledBitmapSize] once and pass its result to both this function and
- * `Bitmap.createScaledBitmap`, so the two can never diverge.
+ * that the image is actually drawn at, not the raw, unclamped target size -- otherwise the offset
+ * is computed for a size the drawn image no longer has, and the image is positioned incorrectly
+ * whenever clamping engages.
  */
 internal fun backgroundImageOffset(
     scaledBitmapSize: IntSize,
@@ -1652,5 +1649,33 @@ internal fun backgroundImageOffset(
     space = containerSize,
     layoutDirection = layoutDirection,
 )
+
+internal data class BackgroundImageDrawGeometry(val dstOffset: IntOffset, val dstSize: IntSize)
+
+internal fun computeBackgroundImageDrawGeometry(
+    bitmapSize: IntSize,
+    containerSize: Size,
+    alignment: Alignment,
+    scale: ContentScale,
+    layoutDirection: LayoutDirection,
+    isSampled: Boolean = false,
+    decodeScaleFactor: Float = 1f,
+): BackgroundImageDrawGeometry {
+    val decodedSize = Size(bitmapSize.width.toFloat(), bitmapSize.height.toFloat())
+    val effectiveScale = resolveEffectiveImageContentScale(
+        contentScale = scale,
+        isSampled = isSampled,
+        decodeScaleFactor = decodeScaleFactor,
+    )
+    val targetSize = decodedSize.times(effectiveScale.computeScaleFactor(decodedSize, containerSize))
+    val drawSize = backgroundImageScaledBitmapSize(targetSize)
+    val offset = backgroundImageOffset(
+        scaledBitmapSize = drawSize,
+        containerSize = containerSize.toIntSize(),
+        alignment = alignment,
+        layoutDirection = layoutDirection,
+    )
+    return BackgroundImageDrawGeometry(dstOffset = offset, dstSize = drawSize)
+}
 
 private const val MAX_BACKGROUND_IMAGE_DIMENSION_PX = 4096f
