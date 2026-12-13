@@ -3,11 +3,9 @@ name: Pull Request
 on:
   push:
     branches:
-      - main
       - maintenance/*
-      - workstation**
   pull_request:
-  workflow_dispatch:
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -28,11 +26,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test the Trunk upgrade writer with mocked GitHub APIs
-        run: env -i PATH="$PATH" node --test .github/scripts/maintenance-trunk-upgrade.test.cjs
+      - name: Test workflow scripts and maintenance gating
+        run: env -i PATH="$PATH" node --test .github/scripts/maintenance-trunk-upgrade.test.cjs .github/scripts/pull-request-workflow.test.cjs
       # check-mode is deliberately unset: the action then autodetects
-      # pull_request (diff vs the base sha) on PRs, push on branch pushes and
-      # all on workflow_dispatch.
+      # pull_request (diff vs the base sha) on PRs and push on branch pushes.
       - name: Trunk Check
         uses: trunk-io/trunk-action@e1234e67a86010d61ddac8d8ebf4b783e2ffd2fa # v2.0.0
       - name: Verify GitHub release CLI arguments and asset upload recovery
@@ -89,6 +86,7 @@ jobs:
           grep -Fq -- "release upload 1.0.0 --repo ROKT/rokt-ux-helper-android --clobber $TMP_DIR/a.aar $TMP_DIR/b.xml" "$TMP_DIR/calls.txt"
 
   detect-source-changes:
+    if: startsWith(github.base_ref, 'maintenance/') || startsWith(github.ref, 'refs/heads/maintenance/')
     runs-on: ubuntu-latest
     outputs:
       relevant: ${{ steps.changes.outputs.any_changed }}
@@ -117,8 +115,6 @@ jobs:
             roktux/src/test/assets/**
             roktux/src/test/snapshots/**
             .github/workflows/pull-request.yml
-            .github/workflows/ci-size-report.yml
-            tools/size-report/**
             .github/actions/**
 
   lint:
@@ -234,17 +230,9 @@ jobs:
             **/build/test-results/roborazzi
           retention-days: 7
 
-  size-report:
-    needs: detect-source-changes
-    if: github.event_name == 'pull_request' && needs.detect-source-changes.outputs.relevant == 'true'
-    name: Size Report
-    uses: ./.github/workflows/ci-size-report.yml # zizmor: ignore[self-repository]
-    permissions:
-      contents: read
-      pull-requests: write
-
   pr-notify:
-    # `always()` keeps this job alive when snapshot-test is skipped by the path filter;
+    # `always()` keeps this job alive when detect-source-changes and Gradle jobs are skipped
+    # (on non-maintenance PRs, where PRs notify on trunk-check alone, or on non-source changes);
     # the !contains guards mean we still skip on real failures or cancellations.
     if: >
       always() &&

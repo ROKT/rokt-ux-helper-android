@@ -19,14 +19,7 @@ partners deciding to adopt the SDK.
 
 ```bash
 ./measure_size.sh                          # Human-readable output
-./measure_size.sh --json                   # Single-line JSON (used by CI)
+./measure_size.sh --json                   # Single-line JSON
 ./measure_size.sh --json --root ../other   # Measure another checkout's roktux
-python3 report.py base.json pr.json        # Render the PR comment
+python3 report.py base.json pr.json        # Render the comparison report
 ```
-
-## CI integration
-
-`.github/workflows/ci-size-report.yml` runs on pull requests. It measures the PR
-branch and the target branch with the PR's tooling, renders the report into the job
-summary, and posts (or updates) a sticky comment on the PR. Fork PRs get the job
-summary only, since their token cannot comment.

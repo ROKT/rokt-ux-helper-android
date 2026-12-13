@@ -2,10 +2,6 @@
 
 The Rokt UX Helper for Android enables partner applications to render tailored user experiences, improving the velocity of testing and relevancy for the customer. This library offers an easy way to perform rendering and provides event hooks for integration into backend systems.
 
-| Environment | Build                                                                                                        |
-| ----------- | ------------------------------------------------------------------------------------------------------------ |
-| main        | ![Build status](https://github.com/ROKT/rokt-ux-helper-android/actions/workflows/pull-request.yml/badge.svg) |
-
 ## Requirements
 
 To consume `roktux` in an app:
@@ -88,8 +84,6 @@ Before submitting changes ensure that:
 - Builds succeed with `./gradlew build`
 - Tests pass with `./gradlew test`
 - Lint checks pass with `./gradlew lint`
-
-Additional checks are conducted using GitHub Actions which run on all pull requests and are required to pass before the changes are merged. You can find the [full pipeline details](.github/workflows/pull-request.yml).
 
 To publish the UX Helper modules locally for use in other projects, run:
 
