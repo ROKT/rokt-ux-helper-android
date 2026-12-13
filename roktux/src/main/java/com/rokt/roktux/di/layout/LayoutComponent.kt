@@ -6,6 +6,7 @@ import coil3.ImageLoader
 import com.rokt.core.di.Component
 import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.roktux.RoktViewState
+import com.rokt.roktux.component.BackgroundImageMemory
 import com.rokt.roktux.event.RoktPlatformEvent
 import com.rokt.roktux.event.RoktUxEvent
 import kotlinx.collections.immutable.ImmutableMap
@@ -29,6 +30,7 @@ internal class LayoutComponent(
     completedDevicePayCartItemIds: Set<String> = emptySet(),
     mainDispatcher: CoroutineDispatcher,
     ioDispatcher: CoroutineDispatcher,
+    val backgroundImageMemory: BackgroundImageMemory = BackgroundImageMemory(),
 ) : Component(
     listOf(
         LayoutModule(

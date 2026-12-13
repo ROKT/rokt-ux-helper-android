@@ -2,8 +2,13 @@ package com.rokt.roktux.component
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BlurMaskFilter
+import android.graphics.Canvas
 import android.os.Build
+import android.view.View
+import android.view.ViewTreeObserver
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColor
 import androidx.compose.animation.core.AnimationVector
 import androidx.compose.animation.core.AnimationVector1D
@@ -35,7 +40,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
@@ -54,26 +58,37 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.times
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -81,6 +96,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
@@ -90,7 +106,19 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toIntSize
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import coil3.BitmapImage
+import coil3.DrawableImage
+import coil3.Image
 import coil3.ImageLoader
+import coil3.request.CachePolicy
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.request.maxBitmapSize
+import coil3.size.Dimension
 import com.rokt.modelmapper.mappers.boundSpacingDp
 import com.rokt.modelmapper.mappers.transformSize
 import com.rokt.modelmapper.uimodel.ArrangementUiModel
@@ -121,11 +149,19 @@ import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
+import android.graphics.Rect as AndroidRect
+import coil3.size.Size as CoilSize
 
 @Immutable
 internal enum class BorderCornerRadiusMode {
@@ -149,9 +185,10 @@ internal class ModifierFactory {
         basePropertiesList: ImmutableList<StateBlock<ModifierProperties>>? = null,
         borderCornerRadiusMode: BorderCornerRadiusMode? = null,
     ): Modifier {
-        val coroutineScope = rememberCoroutineScope()
         val context = LocalContext.current
-        val imageLoader = LocalLayoutComponent.current[ImageLoader::class.java]
+        val layoutComponent = LocalLayoutComponent.current
+        val imageLoader = layoutComponent[ImageLoader::class.java]
+        val backgroundImageMemory = layoutComponent.backgroundImageMemory
         val transitionStyleState = evaluateState(
             predicates = conditionalTransitionModifier?.predicates,
             breakpointIndex = breakpointIndex,
@@ -171,9 +208,9 @@ internal class ModifierFactory {
             Modifier.applyProperties(
                 transitionData,
                 isDarkModeEnabled,
-                coroutineScope,
                 context,
                 imageLoader,
+                backgroundImageMemory,
                 borderCornerRadiusMode,
             )
         } else {
@@ -184,15 +221,18 @@ internal class ModifierFactory {
                 isDarkModeEnabled,
                 basePropertiesList,
                 borderCornerRadiusMode,
+                context,
+                imageLoader,
+                backgroundImageMemory,
             ) {
                 val modifierProperty =
                     createModifierProperties(isPressed, breakpointIndex, modifierPropertiesList, basePropertiesList)
                 Modifier.applyProperties(
                     modifierProperty,
                     isDarkModeEnabled,
-                    coroutineScope,
                     context,
                     imageLoader,
+                    backgroundImageMemory,
                     borderCornerRadiusMode,
                 )
             }
@@ -441,9 +481,9 @@ internal class ModifierFactory {
     private fun Modifier.applyProperties(
         properties: BaseModifierProperties,
         isDarkModeEnabled: Boolean,
-        coroutineScope: CoroutineScope,
         context: Context,
         imageLoader: ImageLoader,
+        backgroundImageMemory: BackgroundImageMemory,
         borderCornerRadiusMode: BorderCornerRadiusMode?,
     ): Modifier {
         val shape = createBackgroundShape(properties = properties, borderCornerRadiusMode = borderCornerRadiusMode)
@@ -534,12 +574,15 @@ internal class ModifierFactory {
             .then(
                 properties.backgroundImage?.let {
                     Modifier.backgroundImage(
-                        url = getUiThemeUrl(it.url, isDarkModeEnabled),
+                        source = BackgroundImageSource(
+                            getUiThemeUrl(it.url, isDarkModeEnabled),
+                            context,
+                            imageLoader,
+                            backgroundImageMemory,
+                            preserveIntrinsicSize = it.scaleType == ContentScale.None,
+                        ),
                         alignment = it.position,
                         scale = it.scaleType,
-                        coroutineScope = coroutineScope,
-                        context = context,
-                        imageLoader = imageLoader,
                     )
                 } ?: Modifier,
             )
@@ -629,90 +672,301 @@ internal class ModifierFactory {
     }
 
     private fun Modifier.backgroundImage(
-        url: String,
+        source: BackgroundImageSource,
         alignment: Alignment,
         scale: ContentScale,
-        coroutineScope: CoroutineScope,
-        context: Context,
-        imageLoader: ImageLoader,
-    ): Modifier = this then Modifier.clipToBounds() then BackgroundImageElement(
-        url,
-        alignment,
-        scale,
-        coroutineScope,
-        context,
-        imageLoader,
-    )
+    ): Modifier = clipToBounds().then(BackgroundImageElement(source, alignment, scale))
+
+    private data class BackgroundImageSource(
+        val url: String,
+        val context: Context,
+        val imageLoader: ImageLoader,
+        val memory: BackgroundImageMemory,
+        val preserveIntrinsicSize: Boolean,
+    ) {
+        // Keep Coil's usual bound for intrinsic cropping while honoring any tighter loader ceiling.
+        val decodeSize = clampBackgroundDecodeSize(
+            configured = ImageRequest.Builder(context).defaults(imageLoader.defaults).build().maxBitmapSize,
+            fallbackEdge = if (preserveIntrinsicSize) MAX_INTRINSIC_BACKGROUND_EDGE else MAX_SCALED_BACKGROUND_EDGE,
+        )
+        val renditionKey = backgroundRenditionKey(decodeSize, url)
+    }
 
     private class BackgroundImageNode(
-        var decodedImage: DecodedBackgroundImage?,
+        private var source: BackgroundImageSource,
         var alignment: Alignment,
         var scale: ContentScale,
     ) : Modifier.Node(),
-        DrawModifierNode {
+        CompositionLocalConsumerModifierNode,
+        DrawModifierNode,
+        LayoutModifierNode {
+        private var visible = false
+        private var requestJob: Job? = null
+        private var retained: BackgroundImageMemory.RetainedBitmap? = null
+        private var placedCoordinates: LayoutCoordinates? = null
+        private var view: View? = null
+        private var observer: ViewTreeObserver? = null
+        private var removeWindowVisibilityListener: ((ViewTreeObserver) -> Unit)? = null
+        private var windowHidden = false
+        private var lifecycle: Lifecycle? = null
+        private val lifecycleObserver = object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) = updateVisibility()
+            override fun onStop(owner: LifecycleOwner) = releaseHostImages()
+            override fun onDestroy(owner: LifecycleOwner) = releaseHostImages()
+        }
+        private val nativeViewport = AndroidRect()
+        private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
+            updateVisibility()
+            true
+        }
+
+        override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+            val child = measurable.measure(constraints)
+            return layout(child.width, child.height) {
+                child.place(0, 0)
+                // A coordinate read during placement makes Compose re-place this node when an
+                // ancestor scrolls, even when the child's own position within its parent is unchanged.
+                coordinates?.let(::updatePlacement)
+            }
+        }
+
+        override fun onAttach() = source.memory.attachNode()
+
+        override fun onDetach() {
+            onReset()
+            source.memory.detachNode()
+        }
+
+        private fun removeViewportListener() {
+            val registeredObserver = observer?.takeIf { it.isAlive } ?: view?.viewTreeObserver
+            registeredObserver?.takeIf { it.isAlive }?.let {
+                it.removeOnPreDrawListener(preDrawListener)
+                removeWindowVisibilityListener?.invoke(it)
+            }
+            removeWindowVisibilityListener = null
+            windowHidden = false
+            observer = null
+            view = null
+        }
+
+        override fun onReset() {
+            removeViewportListener()
+            lifecycle?.removeObserver(lifecycleObserver)
+            lifecycle = null
+            placedCoordinates = null
+            visible = false
+            clear()
+        }
+
+        private fun updateLifecycle(hostLifecycle: Lifecycle) {
+            if (lifecycle !== hostLifecycle) {
+                lifecycle?.removeObserver(lifecycleObserver)
+                lifecycle = hostLifecycle
+                hostLifecycle.addObserver(lifecycleObserver)
+            }
+        }
+
+        private fun updatePlacement(coordinates: LayoutCoordinates) {
+            placedCoordinates = coordinates
+            val hostView = currentValueOf(LocalView)
+            if (view !== hostView) {
+                removeViewportListener()
+                view = hostView
+                observer = hostView.viewTreeObserver.also {
+                    it.addOnPreDrawListener(preDrawListener)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        removeWindowVisibilityListener = observeWindowVisibility(it) { visibility ->
+                            windowHidden = visibility != View.VISIBLE
+                            updateVisibility()
+                        }
+                    }
+                }
+            }
+            updateLifecycle(currentValueOf(LocalLifecycleOwner).lifecycle)
+            updateVisibility()
+        }
+
+        private fun updateVisibility() {
+            // Pre-draw also covers scrolling in the native host, outside the Compose tree.
+            if (isAttached) {
+                updateLifecycle(currentValueOf(LocalLifecycleOwner).lifecycle)
+            }
+            val hostView = view
+            val bounds = placedCoordinates?.takeIf { it.isAttached }?.boundsInRoot()
+            if (windowHidden || lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != true) {
+                releaseHostImages()
+                return
+            }
+            // The visible rect describes clipping, not an INVISIBLE native ancestor.
+            if (hostView == null || !hostView.isShown) {
+                setVisible(false, reuseOnScroll = true)
+                return
+            }
+            val nowVisible = bounds != null && bounds.width > 0f && bounds.height > 0f &&
+                hostView.getLocalVisibleRect(nativeViewport) &&
+                bounds.right > nativeViewport.left && bounds.left < nativeViewport.right &&
+                bounds.bottom > nativeViewport.top && bounds.top < nativeViewport.bottom
+            setVisible(nowVisible, reuseOnScroll = true)
+        }
+
+        private fun releaseHostImages() {
+            setVisible(false)
+            source.memory.clearIdle()
+        }
+
+        private fun setVisible(newVisibility: Boolean, reuseOnScroll: Boolean = false) {
+            if (visible == newVisibility) return
+            visible = newVisibility
+            if (visible) load() else clear(reuseOnScroll)
+        }
+
+        fun updateSource(newSource: BackgroundImageSource) {
+            if (source == newSource) return
+            clear()
+            if (isAttached && source.memory !== newSource.memory) {
+                source.memory.detachNode()
+                newSource.memory.attachNode()
+            }
+            source = newSource
+            if (visible) load()
+        }
+
         override fun ContentDrawScope.draw() {
-            decodedImage?.let { decoded ->
-                val geometry = computeBackgroundImageDrawGeometry(
-                    bitmapSize = IntSize(decoded.bitmap.width, decoded.bitmap.height),
-                    containerSize = this.size,
-                    alignment = alignment,
-                    scale = scale,
-                    layoutDirection = layoutDirection,
-                    isSampled = decoded.isSampled,
-                    decodeScaleFactor = decoded.decodeScaleFactor,
-                )
-                val imageBitmap = decoded.bitmap.asImageBitmap()
-                imageBitmap.prepareToDraw()
-                drawImage(
-                    image = imageBitmap,
-                    dstOffset = geometry.dstOffset,
-                    dstSize = geometry.dstSize,
+            retained?.let { drawBackgroundImage(it.image, alignment, scale, it.intrinsicSize) }
+            drawContent()
+        }
+
+        private fun load() {
+            val currentSource = source
+            requestJob = coroutineScope.launch {
+                // Keep existing cache hits available without letting a background populate Coil's memory cache.
+                val memoryPolicy = if (currentSource.imageLoader.defaults.memoryCachePolicy.readEnabled) {
+                    CachePolicy.READ_ONLY
+                } else {
+                    CachePolicy.DISABLED
+                }
+                val request = buildBoundedImageRequest(
+                    context = currentSource.context,
+                    imageLoader = currentSource.imageLoader,
+                    url = currentSource.url,
+                    maxEdgePx = if (currentSource.preserveIntrinsicSize) {
+                        MAX_INTRINSIC_BACKGROUND_EDGE
+                    } else {
+                        MAX_SCALED_BACKGROUND_EDGE
+                    },
+                    allowHardware = false,
+                ).newBuilder()
+                    .memoryCachePolicy(memoryPolicy)
+                    .maxBitmapSize(currentSource.decodeSize)
+                    .build()
+                retained = acquireRendition(currentSource, request, allowFallback = false)
+                if (retained == null) {
+                    // Recover from a transient loader error without retrying on every draw.
+                    delay(BACKGROUND_RETRY_DELAY_MS)
+                    retained = acquireRendition(currentSource, request, allowFallback = true)
+                }
+                if (retained != null) invalidateDraw()
+            }
+        }
+
+        private suspend fun acquireRendition(
+            source: BackgroundImageSource,
+            request: ImageRequest,
+            allowFallback: Boolean,
+        ): BackgroundImageMemory.RetainedBitmap? {
+            return source.memory.acquire(
+                source.renditionKey,
+                allowSubsampling = true,
+                onUpdate = { if (isAttached) invalidateDraw() },
+            ) {
+                val result = source.imageLoader.execute(request)
+                currentCoroutineContext().ensureActive()
+                val cachePolicy = source.imageLoader.defaults.memoryCachePolicy
+                if (result !is SuccessResult) {
+                    if (cachePolicy.readEnabled && cachePolicy.writeEnabled) {
+                        val cached = source.memory.peekReload(source.renditionKey)
+                        if (cached != null) {
+                            val restored = withContext(Dispatchers.Default) { decodeBackgroundReload(cached) }
+                            currentCoroutineContext().ensureActive()
+                            if (restored != null && restored.allocationByteCount in 1..BACKGROUND_RENDITION_BYTES) {
+                                return@acquire BackgroundImageMemory.Rendition(
+                                    restored,
+                                    cached.intrinsicSize,
+                                    shareable = true,
+                                )
+                            }
+                        }
+                    }
+                    if (!allowFallback) return@acquire null
+                }
+                val image = result.image ?: return@acquire null
+                val decodedSize = IntSize(image.width, image.height)
+                if (decodedSize.width <= 0 || decodedSize.height <= 0) return@acquire null
+                val decodeScaleFactor = if (result is SuccessResult) lookupSampledDecodeScale(result) else 1f
+                val intrinsicSize = restoredIntrinsicSize(decodedSize, decodeScaleFactor)
+                val rendition = try {
+                    if (image is BitmapImage) {
+                        val bitmap = image.bitmap
+                        if (exceedsBackgroundRenditionEdge(decodedSize) ||
+                            bitmap.allocationByteCount > BACKGROUND_RENDITION_BYTES
+                        ) {
+                            withContext(Dispatchers.Default) { compactBackgroundBitmap(bitmap) }
+                        } else {
+                            bitmap
+                        }
+                    } else {
+                        rasterizeBackgroundImage(image, decodedSize)
+                    }
+                } catch (_: OutOfMemoryError) {
+                    return@acquire null
+                }
+                if (rendition.allocationByteCount !in 1..BACKGROUND_RENDITION_BYTES) return@acquire null
+                if (result is SuccessResult && cachePolicy.readEnabled && cachePolicy.writeEnabled) {
+                    val reloadBudget = source.memory.reloadBudgetFor(source.renditionKey)
+                    val encoded = withContext(Dispatchers.Default) {
+                        encodeBackgroundReload(rendition, intrinsicSize, reloadBudget)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (encoded != null) {
+                        source.memory.saveReload(source.renditionKey, encoded)
+                    }
+                }
+                BackgroundImageMemory.Rendition(
+                    rendition,
+                    intrinsicSize,
+                    shareable = result is SuccessResult && cachePolicy.readEnabled,
                 )
             }
-            drawContent()
+        }
+
+        private fun clear(reuseOnScroll: Boolean = false) {
+            requestJob?.cancel()
+            requestJob = null
+            val previous = retained
+            retained = null
+            val policy = source.imageLoader.defaults.memoryCachePolicy
+            previous?.release(reuseOnScroll && policy.readEnabled && policy.writeEnabled)
+            if (previous != null && isAttached) invalidateDraw()
         }
     }
 
     private data class BackgroundImageElement(
-        val url: String,
+        val source: BackgroundImageSource,
         val alignment: Alignment,
         val scale: ContentScale,
-        val coroutineScope: CoroutineScope,
-        val context: Context,
-        val imageLoader: ImageLoader,
     ) : ModifierNodeElement<BackgroundImageNode>() {
-        private var decodedImage: DecodedBackgroundImage? = null
-        private val node = BackgroundImageNode(decodedImage, alignment, scale)
-
         override fun InspectorInfo.inspectableProperties() {
-            "url" to url
-            "alignment" to alignment
-            "scale" to scale
+            properties["url"] = source.url
+            properties["alignment"] = alignment
+            properties["scale"] = scale
         }
 
-        override fun create(): BackgroundImageNode {
-            coroutineScope.launch {
-                decodedImage = getImage(context)
-                update(node)
-                node.invalidateDraw()
-            }
-            return node
-        }
+        override fun create() = BackgroundImageNode(source, alignment, scale)
 
         override fun update(node: BackgroundImageNode) {
-            node.decodedImage = decodedImage
             node.alignment = alignment
             node.scale = scale
-        }
-
-        private suspend fun getImage(context: Context): DecodedBackgroundImage? {
-            val request = buildBoundedImageRequest(
-                context = context,
-                imageLoader = imageLoader,
-                url = url,
-                allowHardware = false,
-            )
-            return imageLoader.execute(request).toDecodedBackgroundImage()
+            node.updateSource(source)
         }
     }
 
@@ -1608,16 +1862,126 @@ private fun paddingFromAnimationVector(vector: AnimationVector4D): PaddingValues
 // Compose FontWeight accepts weights from 1 through 1000, including animated frames.
 internal fun boundedFontWeight(weight: Int?): FontWeight? = weight?.let { FontWeight(it.coerceIn(1, 1000)) }
 
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private fun observeWindowVisibility(observer: ViewTreeObserver, onChange: (Int) -> Unit): (ViewTreeObserver) -> Unit {
+    val listener = ViewTreeObserver.OnWindowVisibilityChangeListener { onChange(it) }
+    observer.addOnWindowVisibilityChangeListener(listener)
+    return { it.removeOnWindowVisibilityChangeListener(listener) }
+}
+
+private const val BACKGROUND_RENDITION_BYTES = 8 * 1024 * 1024
+private const val BACKGROUND_RENDITION_EDGE = 1024
+private const val MAX_SCALED_BACKGROUND_EDGE = 2048
+private const val MAX_INTRINSIC_BACKGROUND_EDGE = 4096
+private const val BACKGROUND_RETRY_DELAY_MS = 1_000L
+
+internal fun clampBackgroundDecodeSize(configured: CoilSize, fallbackEdge: Int): CoilSize = CoilSize(
+    width = clampBackgroundDecodeDimension(configured.width, fallbackEdge),
+    height = clampBackgroundDecodeDimension(configured.height, fallbackEdge),
+)
+
+private fun clampBackgroundDecodeDimension(configured: Dimension, fallbackEdge: Int): Int = when (configured) {
+    is Dimension.Pixels -> minOf(configured.px, fallbackEdge).coerceAtLeast(1)
+    Dimension.Undefined -> fallbackEdge
+}
+
+private fun backgroundRenditionKey(decodeSize: CoilSize, url: String): String {
+    val width = (decodeSize.width as? Dimension.Pixels)?.px
+    val height = (decodeSize.height as? Dimension.Pixels)?.px
+    return if (width != null && width == height) {
+        "$width:$url"
+    } else {
+        "${width ?: 0}x${height ?: 0}:$url"
+    }
+}
+
+// A thin bitmap can fit the byte budget while still exceeding a useful texture size.
+private fun exceedsBackgroundRenditionEdge(size: IntSize): Boolean =
+    maxOf(size.width, size.height) > MAX_SCALED_BACKGROUND_EDGE
+
+private fun compactBackgroundSize(size: IntSize): IntSize {
+    val longestEdge = maxOf(size.width, size.height)
+    val targetEdge = minOf(BACKGROUND_RENDITION_EDGE, longestEdge)
+    return IntSize(
+        (size.width.toLong() * targetEdge / longestEdge).toInt().coerceAtLeast(1),
+        (size.height.toLong() * targetEdge / longestEdge).toInt().coerceAtLeast(1),
+    )
+}
+
+internal fun rasterizeBackgroundImage(image: Image, intrinsicSize: IntSize): Bitmap {
+    val argbPixels = intrinsicSize.width.toLong() * intrinsicSize.height
+    val size = if (exceedsBackgroundRenditionEdge(intrinsicSize) || argbPixels > BACKGROUND_RENDITION_BYTES / 4) {
+        compactBackgroundSize(intrinsicSize)
+    } else {
+        intrinsicSize
+    }
+    return Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888).also { bitmap ->
+        val canvas = Canvas(bitmap)
+        canvas.scale(size.width.toFloat() / intrinsicSize.width, size.height.toFloat() / intrinsicSize.height)
+        if (image is DrawableImage) {
+            val drawable = image.drawable
+            val previousBounds = AndroidRect(drawable.bounds)
+            try {
+                drawable.setBounds(0, 0, intrinsicSize.width, intrinsicSize.height)
+                drawable.draw(canvas)
+            } finally {
+                drawable.bounds = previousBounds
+            }
+        } else {
+            image.draw(canvas)
+        }
+    }
+}
+
+private fun compactBackgroundBitmap(decoded: Bitmap): Bitmap {
+    val (width, height) = compactBackgroundSize(IntSize(decoded.width, decoded.height))
+    // A reused allocation can be larger than its current pixel dimensions.
+    if (width == decoded.width && height == decoded.height) {
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { copy ->
+            Canvas(copy).drawBitmap(decoded, null, AndroidRect(0, 0, width, height), null)
+        }
+    }
+    return Bitmap.createScaledBitmap(decoded, width, height, true)
+}
+
+private fun restoredIntrinsicSize(decodedSize: IntSize, decodeScaleFactor: Float): IntSize {
+    if (!decodeScaleFactor.isFinite() || decodeScaleFactor <= 1f) return decodedSize
+    return IntSize(
+        width = (decodedSize.width * decodeScaleFactor).roundToInt().coerceAtLeast(1),
+        height = (decodedSize.height * decodeScaleFactor).roundToInt().coerceAtLeast(1),
+    )
+}
+
+internal fun DrawScope.drawBackgroundImage(
+    image: ImageBitmap,
+    alignment: Alignment,
+    scale: ContentScale,
+    intrinsicSize: IntSize = IntSize(image.width, image.height),
+) {
+    val geometry = computeBackgroundImageDrawGeometry(
+        bitmapSize = intrinsicSize,
+        containerSize = size,
+        alignment = alignment,
+        scale = scale,
+        layoutDirection = layoutDirection,
+    )
+    // Scale on the canvas so redrawing never allocates a destination-sized bitmap.
+    drawImage(
+        image = image,
+        dstOffset = geometry.dstOffset,
+        dstSize = geometry.dstSize,
+        filterQuality = FilterQuality.Low,
+    )
+}
+
 /**
- * The pixel size to draw a background image at.
+ * The canvas destination for a background image. This does not resize the decoded bitmap.
  *
  * [targetSize] is the mathematically "correct" scaled size for the source image (preserving its
  * aspect ratio), computed from [ContentScale.computeScaleFactor]. When the source image's aspect
  * ratio is very different from the destination's, that computation can drive one dimension down
- * to (or below) zero or drive it up to an excessive value. Both dimensions are scaled down
- * together by whichever factor is needed to bring the larger one within range, so the drawn
- * target size stays bounded without distorting the image's aspect ratio, then floored to at least
- * one pixel each.
+ * to (or below) zero or drive it up to an excessive value. Keep the drawing footprint and
+ * aspect ratio by scaling both dimensions down together, then floor each to at least one pixel.
  */
 internal fun backgroundImageScaledBitmapSize(targetSize: Size): IntSize {
     val scaleDownFactor = minOf(
@@ -1634,10 +1998,8 @@ internal fun backgroundImageScaledBitmapSize(targetSize: Size): IntSize {
 /**
  * The offset at which to draw a background image, for the given [alignment].
  *
- * [scaledBitmapSize] must be the same (clamped) size returned by [backgroundImageScaledBitmapSize]
- * that the image is actually drawn at, not the raw, unclamped target size -- otherwise the offset
- * is computed for a size the drawn image no longer has, and the image is positioned incorrectly
- * whenever clamping engages.
+ * [scaledBitmapSize] must be the same clamped destination passed to the canvas, not the raw
+ * target size, so alignment still applies when clamping engages.
  */
 internal fun backgroundImageOffset(
     scaledBitmapSize: IntSize,
