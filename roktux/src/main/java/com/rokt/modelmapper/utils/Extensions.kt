@@ -116,13 +116,14 @@ private const val LINK_TITLE_COLOR = "#[0-9a-f]{6}|aqua|black|blue|cyan|darkgr[a
 private const val LINK_TITLE_STYLE_DECLARATION = "(?:background-)?color\\s*+:\\s*+(?:$LINK_TITLE_COLOR)"
 
 private const val LINK_TITLE_STYLE = "\\s*+($LINK_TITLE_STYLE_DECLARATION" +
-    "(?:\\s*+;\\s*+$LINK_TITLE_STYLE_DECLARATION)*+)\\s*+(?:;\\s*+)?"
+    "(?:\\s*+;\\s*+$LINK_TITLE_STYLE_DECLARATION)*+)\\s*+(?:;\\s*+)?+"
 
-private val linkTitleFormattingTag = Regex(
-    "<(/?)(b|strong|i|em|u|s|strike|del|sup|sub|big|small|tt)\\s*>" +
-        "|<font\\s+color\\s*=\\s*(?:\"($LINK_TITLE_COLOR)\"|'($LINK_TITLE_COLOR)'|($LINK_TITLE_COLOR))\\s*>" +
-        "|<span\\s+style\\s*=\\s*(?:\"$LINK_TITLE_STYLE\"|'$LINK_TITLE_STYLE')\\s*>" +
-        "|</(font|span)\\s*>|<(br)\\s*/?\\s*>",
+@get:JvmSynthetic
+internal val linkTitleFormattingTag = Regex(
+    "<(/?)(b|strong|i|em|u|s|strike|del|sup|sub|big|small|tt)\\s*+>" +
+        "|<font\\s++color\\s*+=\\s*+(?:\"($LINK_TITLE_COLOR)\"|'($LINK_TITLE_COLOR)'|($LINK_TITLE_COLOR))\\s*+>" +
+        "|<span\\s++style\\s*+=\\s*+(?:\"$LINK_TITLE_STYLE\"|'$LINK_TITLE_STYLE')\\s*+>" +
+        "|</(font|span)\\s*+>|<(br)\\s*+(?:/\\s*+)?+>",
     RegexOption.IGNORE_CASE,
 )
 

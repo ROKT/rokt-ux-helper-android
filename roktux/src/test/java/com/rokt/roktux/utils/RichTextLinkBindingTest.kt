@@ -19,11 +19,13 @@ import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.OrderableWhenUiCondition
 import com.rokt.modelmapper.uimodel.StringWhenUiCondition
 import com.rokt.modelmapper.uimodel.WhenUiPredicate
+import com.rokt.modelmapper.utils.linkTitleFormattingTag
 import com.rokt.roktux.component.evaluatePredicates
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -91,7 +93,7 @@ class RichTextLinkBindingTest {
 
     @Test
     fun `rich text keeps line breaks within the link title`() {
-        for (lineBreak in listOf("<BR />", "<br/ >", "<br/>", "<br>")) {
+        for (lineBreak in listOf("<BR />", "<br/ >", "<br / >", "<br/>", "<br >", "<br>")) {
             val parsed = renderLinkTitle("Terms${lineBreak}and conditions")
             assertEquals("Read Terms\nand conditions today", parsed.toString())
             val link = parsed.getSpans<URLSpan>(0, parsed.length).single()
@@ -306,6 +308,38 @@ class RichTextLinkBindingTest {
         val expected = "Read <a href=\"https://example.com/terms\">" +
             "<b>".repeat(count) + "Terms" + "</b>".repeat(count) + "</a> today"
         assertEquals(expected, rendered)
+    }
+
+    @Test
+    fun `malformed break tags with long whitespace runs are dropped in linear time`() {
+        val whitespace = " ".repeat(50_000)
+        val halfWhitespace = " ".repeat(25_000)
+        val malformedTags = listOf(
+            "<br${whitespace}x>",
+            "<br$halfWhitespace/${halfWhitespace}x>",
+        )
+        for (malformedTag in malformedTags) {
+            val maxReads = malformedTag.length * 4
+            var reads = 0
+            val countingTag = object : CharSequence by malformedTag {
+                override fun get(index: Int): Char {
+                    reads++
+                    if (reads > maxReads) {
+                        throw AssertionError("Exceeded character-access budget of $maxReads reads")
+                    }
+                    return malformedTag[index]
+                }
+            }
+            assertNull(linkTitleFormattingTag.matchEntire(countingTag))
+            assertTrue("Expected at most $maxReads reads, got $reads", reads <= maxReads)
+
+            val bound = DataBindingImpl().bindValue(
+                "Read %^DATA.creativeLink.terms^% today",
+                offerModel = offerWithLink(CreativeLink("https://example.com/terms", "${malformedTag}Terms")),
+            )
+            val rendered = checkNotNull(bound.getRichTextValue(offerState, viewableItems = 1))
+            assertEquals("Read <a href=\"https://example.com/terms\">Terms</a> today", rendered)
+        }
     }
 
     @Test
