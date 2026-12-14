@@ -73,6 +73,7 @@ import kotlinx.collections.immutable.toImmutableMap
 private const val defaultStartPosition = 1
 private const val defaultAccessibilityHidden = true
 private const val dataImageCarouselCustomKeyPrefix = "DataImageCarousel."
+private const val minDataImageCarouselIntervalMillis = 1_000L
 private const val catalogImageGalleryCustomStateKey = "imageCarouselPosition"
 private const val catalogDropdownCustomStateKeyPrefix = "CatalogDropdown."
 
@@ -693,7 +694,10 @@ internal fun transformDataImageCarousel(
             transformFlexChild = { ownStyle -> ownStyle.toBasicStateStylingBlock { style -> style.flexChild } },
         ),
         conditionalTransitionModifiers = conditionalStyleTransition,
-        duration = dataImageCarousel.node.duration.toLong(),
+        // Keep non-positive durations unchanged: zero and negative values have distinct indicator behavior.
+        duration = dataImageCarousel.node.duration.toLong().let { duration ->
+            if (duration > 0) duration.coerceAtLeast(minDataImageCarouselIntervalMillis) else duration
+        },
         activeIndicator = dataImageCarousel.node.styles?.elements?.activeIndicator?.let {
             transformCarouselProgressIndicatorItem(it, allowBackgroundImage = false)
         },
