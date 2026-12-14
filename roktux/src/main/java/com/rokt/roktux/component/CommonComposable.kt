@@ -95,7 +95,7 @@ private const val COMPOSE_CONSTRAINTS_MEDIUM_MAX = 32_766
 private const val COMPOSE_CONSTRAINTS_LARGE_MAX = 65_534
 internal const val COMPOSE_CONSTRAINTS_XLARGE_MAX = 262_142
 
-private fun maxRepresentableDimension(otherAxisMax: Int): Int = when {
+internal fun maxRepresentableDimension(otherAxisMax: Int): Int = when {
     otherAxisMax == Constraints.Infinity || otherAxisMax <= COMPOSE_CONSTRAINTS_SMALL_MAX ->
         COMPOSE_CONSTRAINTS_XLARGE_MAX
 
