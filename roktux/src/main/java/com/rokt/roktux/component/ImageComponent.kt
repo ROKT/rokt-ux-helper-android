@@ -301,7 +301,7 @@ private fun Constraints.constrainImageLayoutSize(desired: Size): IntSize {
     return IntSize(width, height)
 }
 
-private fun scaledImageSize(intrinsic: Size, destination: Size, contentScale: ContentScale): Size {
+internal fun scaledImageSize(intrinsic: Size, destination: Size, contentScale: ContentScale): Size {
     if (destination.isEmpty()) return Size.Zero
     if (intrinsic.isUnspecified) return destination
 

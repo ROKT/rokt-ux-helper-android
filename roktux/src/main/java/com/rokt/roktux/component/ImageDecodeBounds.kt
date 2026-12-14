@@ -146,7 +146,7 @@ private fun peekIntrinsicMaxEdgePx(result: SourceFetchResult): Int {
     return maxOf(bounds.outWidth, bounds.outHeight)
 }
 
-private fun attachSampledDecodeScale(intrinsicMaxEdge: Int, decoded: DecodeResult): DecodeResult {
+internal fun attachSampledDecodeScale(intrinsicMaxEdge: Int, decoded: DecodeResult): DecodeResult {
     if (!decoded.isSampled || intrinsicMaxEdge <= 0) return decoded
     val bitmapImage = decoded.image as? BitmapImage ?: return decoded
     val decodedMaxEdge = maxOf(bitmapImage.width, bitmapImage.height)

@@ -225,6 +225,77 @@ class ImageLayoutSizeTest {
         resolvedSize.cancel()
     }
 
+    @Test
+    fun `sampled none scale retains full drawing width inside a fixed crop frame`() {
+        val contentScale = resolveEffectiveImageContentScale(
+            contentScale = ContentScale.None,
+            isSampled = true,
+            decodeScaleFactor = 64f,
+        )
+        val decodedSize = Size(8f, 1_024f)
+        val constraints = Constraints.fixed(width = 512, height = 256)
+
+        val measured = imageLayoutSize(constraints, decodedSize, contentScale, hasPainter = true)
+        val drawn = scaledImageSize(
+            intrinsic = decodedSize,
+            destination = Size(measured.width.toFloat(), measured.height.toFloat()),
+            contentScale = contentScale,
+        )
+
+        assertEquals(IntSize(512, 256), measured)
+        assertEquals(Size(512f, 65_536f), drawn)
+    }
+
+    @Test
+    fun `sampled none scale with extreme header dimensions stays within compose constraints`() {
+        val contentScale = resolveEffectiveImageContentScale(
+            contentScale = ContentScale.None,
+            isSampled = true,
+            decodeScaleFactor = 1_000f,
+        )
+        val verticalScrollConstraints = Constraints(maxWidth = 200)
+        val verticalMeasured = imageLayoutSize(
+            verticalScrollConstraints,
+            Size(1_024f, 512f),
+            contentScale,
+            hasPainter = true,
+        )
+        val verticalPacked = verticalScrollConstraints.copy(
+            minWidth = verticalMeasured.width,
+            minHeight = verticalMeasured.height,
+        )
+        assertEquals(200, verticalPacked.minWidth)
+        assertEquals(COMPOSE_CONSTRAINTS_XLARGE_MAX, verticalPacked.minHeight)
+
+        val dualScrollConstraints = Constraints()
+        val dualMeasured = imageLayoutSize(
+            dualScrollConstraints,
+            Size(1_024f, 1_024f),
+            contentScale,
+            hasPainter = true,
+        )
+        val dualPacked = dualScrollConstraints.copy(
+            minWidth = dualMeasured.width,
+            minHeight = dualMeasured.height,
+        )
+        assertEquals(COMPOSE_CONSTRAINTS_XLARGE_MAX, dualPacked.minWidth)
+        assertEquals(8_190, dualPacked.minHeight)
+
+        val largeCrossAxisConstraints = Constraints(maxWidth = 100_000)
+        val largeCrossAxisMeasured = imageLayoutSize(
+            largeCrossAxisConstraints,
+            Size(1_024f, 512f),
+            contentScale,
+            hasPainter = true,
+        )
+        val largeCrossAxisPacked = largeCrossAxisConstraints.copy(
+            minWidth = largeCrossAxisMeasured.width,
+            minHeight = largeCrossAxisMeasured.height,
+        )
+        assertEquals(100_000, largeCrossAxisPacked.minWidth)
+        assertEquals(8_190, largeCrossAxisPacked.minHeight)
+    }
+
     private fun testMeasureScope(): MeasureScope = object : MeasureScope {
         override val density: Float = 1f
         override val fontScale: Float = 1f

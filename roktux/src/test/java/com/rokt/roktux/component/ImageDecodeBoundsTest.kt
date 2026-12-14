@@ -13,8 +13,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import coil3.BitmapImage
 import coil3.ColorImage
 import coil3.ImageLoader
+import coil3.asImage
 import coil3.decode.DataSource
+import coil3.decode.DecodeResult
 import coil3.request.ErrorResult
+import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.request.maxBitmapSize
@@ -487,6 +490,41 @@ class ImageDecodeBoundsTest {
             assertEquals(firstScale, lookupSampledDecodeScale(secondResult), 0.0001f)
         } finally {
             bannerFile.delete()
+        }
+    }
+
+    @Test
+    fun `attachSampledDecodeScale preserves raw scale metadata for oversized images`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val bannerBitmap = Bitmap.createBitmap(1024, 1, Bitmap.Config.ARGB_8888)
+        val tallBitmap = Bitmap.createBitmap(8, 1024, Bitmap.Config.ARGB_8888)
+        try {
+            val bannerDecoded = attachSampledDecodeScale(
+                intrinsicMaxEdge = 33_000,
+                decoded = DecodeResult(image = bannerBitmap.asImage(), isSampled = true),
+            )
+            val bannerRequest = ImageRequest.Builder(context).data("https://example.com/banner.png").build()
+            val bannerResult = SuccessResult(image = bannerDecoded.image, request = bannerRequest, isSampled = true)
+            val expectedBannerScale = 33_000f / 1024f
+
+            assertEquals(expectedBannerScale, lookupSampledDecodeScale(bannerResult), 0f)
+            assertEquals(
+                expectedBannerScale,
+                requireNotNull(bannerResult.toDecodedBackgroundImage()).decodeScaleFactor,
+                0f,
+            )
+
+            val tallDecoded = attachSampledDecodeScale(
+                intrinsicMaxEdge = 300_000,
+                decoded = DecodeResult(image = tallBitmap.asImage(), isSampled = true),
+            )
+            val tallRequest = ImageRequest.Builder(context).data("https://example.com/tall.png").build()
+            val tallResult = SuccessResult(image = tallDecoded.image, request = tallRequest, isSampled = true)
+
+            assertEquals(300_000f / 1024f, lookupSampledDecodeScale(tallResult), 0f)
+        } finally {
+            bannerBitmap.recycle()
+            tallBitmap.recycle()
         }
     }
 }
