@@ -2,7 +2,6 @@ package com.rokt.roktux.component
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -69,7 +68,11 @@ internal class ProgressIndicatorComponent(
                 }
             }
             if (textList != null) {
-                Row(
+                BoundedScrollRow(
+                    arrangement = container.horizontalArrangement,
+                    alignment = BiasAlignment.Vertical(
+                        container.alignmentBias,
+                    ),
                     modifier = modifierFactory
                         .createModifier(
                             modifierPropertiesList = model.ownModifiers,
@@ -91,13 +94,10 @@ internal class ProgressIndicatorComponent(
                                 )
                             }
                         }
-                        // Indicators that do not fit keep their size and are clipped; the row can be dragged to them.
+                        // Indicators that do not fit keep their size and are clipped; the row can be dragged
+                        // within the bounded scroll extent.
                         .boundedWidthWhenUnbounded()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = container.horizontalArrangement,
-                    verticalAlignment = BiasAlignment.Vertical(
-                        container.alignmentBias,
-                    ),
                 ) {
                     for (index in 0 until totalPages - startPosition) {
                         val indicatorIndex = index + startPosition

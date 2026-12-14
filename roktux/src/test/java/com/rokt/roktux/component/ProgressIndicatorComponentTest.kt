@@ -1,6 +1,9 @@
 package com.rokt.roktux.component
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
@@ -13,9 +16,11 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onParent
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.rokt.core.testutils.annotations.DCUI_COMPONENT_TAG
 import com.rokt.core.testutils.annotations.DcuiBreakpoint
 import com.rokt.core.testutils.annotations.DcuiConfig
@@ -27,11 +32,22 @@ import com.rokt.core.testutils.assertion.assertHeightWrapContent
 import com.rokt.core.testutils.assertion.assertTextColor
 import com.rokt.core.testutils.assertion.assertWidthWrapContent
 import com.rokt.core.testutils.assertion.hasBackgroundColor
+import com.rokt.modelmapper.data.DataBindingImpl
+import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl
+import com.rokt.roktux.di.layout.LayoutComponent
+import com.rokt.roktux.di.layout.LocalFontFamilyProvider
+import com.rokt.roktux.di.layout.LocalLayoutComponent
+import com.rokt.roktux.imagehandler.NetworkStrategy
 import com.rokt.roktux.testutil.BaseDcuiEspressoTest
+import com.rokt.roktux.viewmodel.layout.OfferUiState
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.Dispatchers
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 @RunWith(AndroidJUnit4::class)
@@ -528,5 +544,135 @@ class ProgressIndicatorComponentTest : BaseDcuiEspressoTest() {
         composeTestRule.onNodeWithContentDescription("2 of 20")
             .assertHeightIsEqualTo(firstItem.getUnclippedBoundsInRoot().height)
         composeTestRule.onNodeWithText("20", useUnmergedTree = true).assertExists().assertIsNotDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun testProgressIndicatorInStretchRowWithOversizedIndicatorDoesNotCrash() {
+        val longIndicatorText = "W".repeat(3_000)
+        val outerLayoutJson = """
+            {
+              "breakpoints": { "default": 0 },
+              "layout": {
+                "type": "Row",
+                "node": {
+                  "styles": {
+                    "elements": {
+                      "own": [
+                        {
+                          "default": {
+                            "dimension": { "width": { "type": "fixed", "value": 100 } },
+                            "container": { "alignItems": "stretch" }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "children": [
+                    {
+                      "type": "ProgressIndicator",
+                      "node": {
+                        "indicator": ${JSONObject.quote(longIndicatorText)},
+                        "accessibilityHidden": false,
+                        "styles": {
+                          "elements": {
+                            "own": [],
+                            "indicator": [
+                              {
+                                "default": {
+                                  "spacing": { "padding": "4" },
+                                  "text": { "fontSize": 40 }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val experienceJson = """
+            {
+              "session_id": "",
+              "session_token": { "token": "token", "expires_at": 0 },
+              "page_instance_guid": "",
+              "page_context": {
+                "rokt_tag_id": "",
+                "page_instance_guid": "",
+                "token": "page_token"
+              },
+              "plugins": [
+                {
+                  "plugin": {
+                    "id": "",
+                    "name": "",
+                    "target_element_selector": "",
+                    "config": {
+                      "instance_guid": "",
+                      "token": "",
+                      "outer_layout_schema": ${JSONObject.quote(outerLayoutJson)},
+                      "slots": []
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val model = ExperienceModelMapperImpl(experienceJson, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+            .plugins[0]
+            .outerLayoutSchema!!
+        val offerState = OfferUiState(
+            currentOfferIndex = 0,
+            lastOfferIndex = 2,
+            viewableItems = 1,
+            creativeCopy = persistentMapOf(),
+            breakpoints = persistentMapOf("default" to 0),
+            customState = persistentMapOf(),
+        )
+        val layoutComponent = LayoutComponent(
+            experienceResponse = "",
+            parsedExperienceResponse = null,
+            location = "",
+            startTimeStamp = System.currentTimeMillis(),
+            onUxEvent = {},
+            onPlatformEvent = {},
+            onViewStateChange = {},
+            imageLoader = NetworkStrategy().getImageLoader(InstrumentationRegistry.getInstrumentation().targetContext),
+            handleUrlByApp = true,
+            currentOffer = 0,
+            customStates = mapOf(),
+            offerCustomStates = mapOf(),
+            domainStates = mapOf(),
+            edgeToEdgeDisplay = false,
+            mainDispatcher = Dispatchers.Main,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val factory = LayoutUiModelFactory()
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf("roboto" to FontFamily.Default),
+            ) {
+                factory.CreateComposable(
+                    model = model,
+                    modifier = Modifier.testTag(DCUI_COMPONENT_TAG),
+                    isPressed = false,
+                    offerState = offerState,
+                    isDarkModeEnabled = false,
+                    breakpointIndex = 0,
+                ) {}
+            }
+        }
+
+        composeTestRule.onNodeWithContentDescription("1 of 3")
+            .assertIsDisplayed()
+            .assertWidthIsEqualTo(100.dp)
     }
 }
