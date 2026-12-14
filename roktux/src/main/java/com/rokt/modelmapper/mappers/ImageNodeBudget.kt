@@ -4,6 +4,7 @@ import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.network.model.EqualityWhenCondition
 import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.network.model.OrderableWhenCondition
+import com.rokt.network.model.OutTransition
 import com.rokt.network.model.WhenPredicate
 import com.rokt.roktux.logging.RoktUXLogger
 
@@ -180,6 +181,9 @@ internal class ImageNodeBudget private constructor(
 internal data class ExclusiveWhenKey(val axis: String, val branch: String, val complementaryBranch: String? = null)
 
 internal fun LayoutSchemaModel.When.exclusiveBudgetKey(): ExclusiveWhenKey? {
+    if (hasActiveExitTransition()) {
+        return null
+    }
     for (entry in node.predicates) {
         when (entry) {
             is WhenPredicate.DarkMode -> {
@@ -219,6 +223,13 @@ internal fun LayoutSchemaModel.When.exclusiveBudgetKey(): ExclusiveWhenKey? {
     }
     return null
 }
+
+private fun LayoutSchemaModel.When.hasActiveExitTransition(): Boolean =
+    node.transition?.outTransition.orEmpty().any { transition ->
+        when (transition) {
+            is OutTransition.FadeOut -> transition.settings.duration > 0
+        }
+    }
 
 internal class SiblingWhenBudgetScope(private val parentBudget: ImageNodeBudget) {
     private val axisBranchBudgets = mutableMapOf<String, MutableMap<String, ImageNodeBudget>>()

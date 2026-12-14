@@ -96,6 +96,7 @@ private const val FALLBACK_CLOSE_ICON_NAME = "Close"
 private const val FALLBACK_CLOSE_ICON_FONT_SIZE = 20f
 private const val FALLBACK_CLOSE_ICON_LIGHT_COLOR = "#222222"
 private const val FALLBACK_CLOSE_ICON_DARK_COLOR = "#FFFFFF"
+internal const val MAX_WHEN_TRANSITION_DURATION_MS = 5_000
 
 internal fun transformProgressIndicator(
     progressIndicatorModel: LayoutSchemaModel.ProgressIndicator,
@@ -1351,15 +1352,19 @@ private fun WhenTransition.toTransitionUiModel(): WhenUiTransition {
     inTransition?.forEach {
         when (it) {
             is InTransition.FadeIn -> inUiTransition += fadeIn(
-                animationSpec = tween(durationMillis = it.settings.duration.coerceAtLeast(0)),
+                animationSpec = tween(
+                    durationMillis = it.settings.duration.coerceIn(0, MAX_WHEN_TRANSITION_DURATION_MS),
+                ),
             )
         }
     }
     var outUiTransition = ExitTransition.None
-    outTransition?.map {
+    outTransition?.forEach {
         when (it) {
             is OutTransition.FadeOut -> outUiTransition += fadeOut(
-                animationSpec = tween(durationMillis = it.settings.duration.coerceAtLeast(0)),
+                animationSpec = tween(
+                    durationMillis = it.settings.duration.coerceIn(0, MAX_WHEN_TRANSITION_DURATION_MS),
+                ),
             )
         }
     }

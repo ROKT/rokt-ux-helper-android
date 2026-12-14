@@ -91,6 +91,54 @@ class TransitionDurationMapperTest {
     }
 
     @Test
+    fun `transformWhen caps excessive fadeIn and fadeOut durations to maximum`() {
+        val whenModel = LayoutSchemaModel.When(
+            WhenModel(
+                predicates = emptyList(),
+                children = emptyList(),
+                transition = WhenTransition(
+                    inTransition = listOf(InTransition.FadeIn(FadeInTransitionSettings(duration = Int.MAX_VALUE))),
+                    outTransition = listOf(OutTransition.FadeOut(FadeOutTransitionSettings(duration = Int.MAX_VALUE))),
+                ),
+                hide = null,
+            ),
+        )
+
+        val result = transformWhen(whenModel, transformLayoutSchemaChildren = { null })
+
+        assertThat(result.transition).isEqualTo(
+            WhenUiTransition(
+                inTransition = fadeIn(animationSpec = tween(durationMillis = 5_000)),
+                outTransition = fadeOut(animationSpec = tween(durationMillis = 5_000)),
+            ),
+        )
+    }
+
+    @Test
+    fun `transformWhen preserves boundary durations at zero and maximum`() {
+        val whenModel = LayoutSchemaModel.When(
+            WhenModel(
+                predicates = emptyList(),
+                children = emptyList(),
+                transition = WhenTransition(
+                    inTransition = listOf(InTransition.FadeIn(FadeInTransitionSettings(duration = 0))),
+                    outTransition = listOf(OutTransition.FadeOut(FadeOutTransitionSettings(duration = 5_000))),
+                ),
+                hide = null,
+            ),
+        )
+
+        val result = transformWhen(whenModel, transformLayoutSchemaChildren = { null })
+
+        assertThat(result.transition).isEqualTo(
+            WhenUiTransition(
+                inTransition = fadeIn(animationSpec = tween(durationMillis = 0)),
+                outTransition = fadeOut(animationSpec = tween(durationMillis = 5_000)),
+            ),
+        )
+    }
+
+    @Test
     fun `transformColumn coerces a negative conditionalTransitions duration to zero`() {
         val column = LayoutSchemaModel.Column(
             ColumnModel(

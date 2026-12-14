@@ -1703,9 +1703,10 @@ class ImageNodeBudgetTest {
     }
 
     @Test
-    fun `animated When sibling branches in a single-slot layout keep mutually exclusive image budgets`() {
+    fun `sibling When branches with positive exit transition share parent image budget`() {
         val baseResponse = loadBaseResponse()
         val exitTransition = """{"outTransition":[{"type":"FadeOut","settings":{"duration":300}}]}"""
+        val longExitTransition = """{"outTransition":[{"type":"FadeOut","settings":{"duration":2147483647}}]}"""
         val lightImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
             staticImageJson("https://example.com/animated-light-$index.png")
         }.joinToString(",")
@@ -1728,12 +1729,12 @@ class ImageNodeBudgetTest {
         val darkModeBranchCounts = darkModeColumn.children
             .filterIsInstance<LayoutSchemaUiModel.WhenUiModel>()
             .map { branch -> branch.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
-        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), darkModeBranchCounts)
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, 0), darkModeBranchCounts)
 
         val animatedCustomStateSchema = json.decodeFromString<LayoutSchemaModel>(
             """{"type":"Column","node":{"children":[""" +
-                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":1}}],"transition":$exitTransition,"children":[$lightImages]}},""" +
-                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":2}}],"transition":$exitTransition,"children":[$darkImages]}}""" +
+                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":1}}],"transition":$longExitTransition,"children":[$lightImages]}},""" +
+                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":2}}],"transition":$longExitTransition,"children":[$darkImages]}}""" +
                 """]}}""",
         )
         val customStateExperience = ExperienceModelMapperImpl(
@@ -1746,7 +1747,57 @@ class ImageNodeBudgetTest {
         val customStateBranchCounts = customStateColumn.children
             .filterIsInstance<LayoutSchemaUiModel.WhenUiModel>()
             .map { branch -> branch.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
-        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), customStateBranchCounts)
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, 0), customStateBranchCounts)
+    }
+
+    @Test
+    fun `sibling When branches with enter-only or zero-duration exit transition keep mutually exclusive image budgets`() {
+        val baseResponse = loadBaseResponse()
+        val enterOnlyTransition = """{"inTransition":[{"type":"FadeIn","settings":{"duration":300}}]}"""
+        val zeroExitTransition = """{"outTransition":[{"type":"FadeOut","settings":{"duration":0}}]}"""
+        val negativeExitTransition = """{"outTransition":[{"type":"FadeOut","settings":{"duration":-100}}]}"""
+        val lightImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/enter-only-light-$index.png")
+        }.joinToString(",")
+        val darkImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/enter-only-dark-$index.png")
+        }.joinToString(",")
+
+        val enterOnlySchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """{"type":"When","node":{"predicates":[{"type":"DarkMode","predicate":{"condition":"is","value":false}}],"transition":$enterOnlyTransition,"children":[$lightImages]}},""" +
+                """{"type":"When","node":{"predicates":[{"type":"DarkMode","predicate":{"condition":"is","value":true}}],"transition":$enterOnlyTransition,"children":[$darkImages]}}""" +
+                """]}}""",
+        )
+        val enterOnlyExperience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, enterOnlySchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val enterOnlyColumn = enterOnlyExperience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val enterOnlyBranchCounts = enterOnlyColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.WhenUiModel>()
+            .map { branch -> branch.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), enterOnlyBranchCounts)
+
+        val zeroExitSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":1}}],"transition":$zeroExitTransition,"children":[$lightImages]}},""" +
+                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":2}}],"transition":$negativeExitTransition,"children":[$darkImages]}}""" +
+                """]}}""",
+        )
+        val zeroExitExperience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, zeroExitSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val zeroExitColumn = zeroExitExperience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val zeroExitBranchCounts = zeroExitColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.WhenUiModel>()
+            .map { branch -> branch.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), zeroExitBranchCounts)
     }
 
     @Test
