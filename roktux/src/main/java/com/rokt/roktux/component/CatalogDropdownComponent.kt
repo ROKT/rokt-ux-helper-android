@@ -342,10 +342,18 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
                 modifier = Modifier.weight(1f),
                 text = textStyle.value,
                 style = textStyle.textStyle,
+                maxLines = boundedTextMaxLines(
+                    requestedLineLimit = Int.MAX_VALUE,
+                    textStyle = textStyle.textStyle,
+                ),
             )
             Text(
                 text = iconTextStyle.value,
                 style = iconTextStyle.textStyle,
+                maxLines = boundedTextMaxLines(
+                    requestedLineLimit = Int.MAX_VALUE,
+                    textStyle = iconTextStyle.textStyle,
+                ),
             )
         }
     }
@@ -387,6 +395,10 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
             ),
             text = textStyle.value,
             style = textStyle.textStyle,
+            maxLines = boundedTextMaxLines(
+                requestedLineLimit = Int.MAX_VALUE,
+                textStyle = textStyle.textStyle,
+            ),
         )
     }
 
@@ -512,10 +524,21 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
                 modifier = Modifier.weight(1f),
                 text = textStyle.value,
                 style = textStyle.textStyle,
+                maxLines = boundedTextMaxLines(
+                    requestedLineLimit = Int.MAX_VALUE,
+                    textStyle = textStyle.textStyle,
+                ),
             )
             if (isSelected) {
                 Spacer(modifier = Modifier.weight(0.05f))
-                Text(text = selectedIconTextStyle.value, style = selectedIconTextStyle.textStyle)
+                Text(
+                    text = selectedIconTextStyle.value,
+                    style = selectedIconTextStyle.textStyle,
+                    maxLines = boundedTextMaxLines(
+                        requestedLineLimit = Int.MAX_VALUE,
+                        textStyle = selectedIconTextStyle.textStyle,
+                    ),
+                )
             }
         }
     }

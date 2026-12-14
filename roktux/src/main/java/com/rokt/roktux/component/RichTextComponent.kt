@@ -127,7 +127,30 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
                 onEventSent(LayoutContract.LayoutEvent.UrlSelected(url, model.openLinks))
             }
             // Keep linked paragraphs in reading order while letting button labels merge into their button.
-            val mergeDescendants = content.hasLinkAnnotations(0, content.length) && !LocalIsButtonContent.current
+            val hasLinks = content.hasLinkAnnotations(0, content.length)
+            val mergeDescendants = hasLinks && !LocalIsButtonContent.current
+            val maxSpanFontSizeSp = remember(content, hasLinks, linkStyleUiState.textStyle.fontSize) {
+                val spanMax = content.spanStyles.maxOfOrNull { range ->
+                    range.item.fontSize.takeIf { it.isSp }?.value ?: 0f
+                } ?: 0f
+                val linkFontSize = if (hasLinks) {
+                    linkStyleUiState.textStyle.fontSize.takeIf { it.isSp }?.value ?: 0f
+                } else {
+                    0f
+                }
+                maxOf(spanMax, linkFontSize)
+            }
+            val baselineShiftDepth = remember(content, hasLinks, linkStyleUiState.textStyle.baselineShift) {
+                val linkShift = if (hasLinks) {
+                    linkStyleUiState.textStyle.baselineShift
+                        ?.takeIf { it != BaselineShift.None }
+                        ?.let { 1 }
+                        ?: 0
+                } else {
+                    0
+                }
+                maxBaselineShiftDepth(content) + linkShift
+            }
             Text(
                 text = content,
                 style = textStyleUiState.textStyle,
@@ -143,7 +166,12 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
                     .then(modifier)
                     .semantics(mergeDescendants = mergeDescendants) {}
                     .then(offerEntryFocusModifier()),
-                maxLines = textStyleUiState.lineLimit,
+                maxLines = boundedTextMaxLines(
+                    requestedLineLimit = textStyleUiState.lineLimit,
+                    textStyle = textStyleUiState.textStyle,
+                    maxSpanFontSizeSp = maxSpanFontSizeSp,
+                    baselineShiftDepth = baselineShiftDepth,
+                ),
                 overflow = TextOverflow.Ellipsis,
             )
         }
@@ -529,6 +557,39 @@ private fun StyleSpan.spanStyle(): SpanStyle? = when (style) {
 private fun SubscriptSpan.spanStyle(): SpanStyle = SpanStyle(baselineShift = BaselineShift.Subscript)
 
 private fun SuperscriptSpan.spanStyle(): SpanStyle = SpanStyle(baselineShift = BaselineShift.Superscript)
+
+internal fun maxBaselineShiftDepth(content: AnnotatedString): Int {
+    val upwardEvents = mutableListOf<Pair<Int, Int>>()
+    val downwardEvents = mutableListOf<Pair<Int, Int>>()
+    for (range in content.spanStyles) {
+        val multiplier = range.item.baselineShift?.multiplier ?: continue
+        if (range.start >= range.end) continue
+        when {
+            multiplier > 0f -> {
+                upwardEvents.add(range.start to 1)
+                upwardEvents.add(range.end to -1)
+            }
+
+            multiplier < 0f -> {
+                downwardEvents.add(range.start to 1)
+                downwardEvents.add(range.end to -1)
+            }
+        }
+    }
+    return maxOverlapDepth(upwardEvents) + maxOverlapDepth(downwardEvents)
+}
+
+private fun maxOverlapDepth(events: MutableList<Pair<Int, Int>>): Int {
+    if (events.isEmpty()) return 0
+    events.sortWith(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
+    var depth = 0
+    var maxDepth = 0
+    for ((_, delta) in events) {
+        depth += delta
+        if (depth > maxDepth) maxDepth = depth
+    }
+    return maxDepth
+}
 
 private fun getTransformText(text: String, textTransform: TextUiTransform, locale: Locale): String =
     when (textTransform) {

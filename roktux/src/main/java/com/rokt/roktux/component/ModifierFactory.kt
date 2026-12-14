@@ -90,11 +90,13 @@ import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.resolveDefaults
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -160,6 +162,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -2145,3 +2148,70 @@ private const val ARGB_BYTES_PER_PIXEL = 4L
 // 96 MiB keeps every drawn background strictly below Android's 100 MiB RecordingCanvas per-bitmap
 // draw limit while preserving identity reuse for in-budget bitmaps up to 96 MiB.
 private const val MAX_BACKGROUND_IMAGE_BYTES = 96L * 1024 * 1024
+
+private const val DEFAULT_TEXT_FONT_SIZE_SP = 16f
+private const val FONT_LINE_HEIGHT_MULTIPLIER = 2.0
+private const val BASELINE_SHIFT_HEIGHT_MULTIPLIER = 0.5
+
+internal fun boundTextMaxLines(
+    requestedLineLimit: Int,
+    lineHeightSp: Float?,
+    fontSizeSp: Float?,
+    density: Float,
+    fontScale: Float,
+    maxHeightPx: Int = MAX_SCROLL_CONTENT_PX,
+    baselineShiftDepth: Int = 0,
+): Int {
+    val safeLimit = requestedLineLimit.takeIf { it > 0 } ?: Int.MAX_VALUE
+    val safeMaxHeightPx = maxHeightPx.coerceAtLeast(1)
+    val safeDensity = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val safeFontScale = fontScale.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val pxPerSp = safeDensity.toDouble() * safeFontScale.toDouble()
+    val safeFontSizeSp = fontSizeSp?.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_TEXT_FONT_SIZE_SP
+    val safeLineHeightSp = lineHeightSp?.takeIf { it.isFinite() && it > 0f } ?: 0f
+    val extraShiftMultiplier =
+        (baselineShiftDepth - 1).coerceAtLeast(0).toDouble() * BASELINE_SHIFT_HEIGHT_MULTIPLIER
+    val effectiveLineHeightSp = maxOf(
+        safeLineHeightSp.toDouble(),
+        safeFontSizeSp.toDouble() * (FONT_LINE_HEIGHT_MULTIPLIER + extraShiftMultiplier),
+    )
+    val effectiveLineHeightPx = ceil(effectiveLineHeightSp * pxPerSp)
+    if (!effectiveLineHeightPx.isFinite() || effectiveLineHeightPx <= 0.0) {
+        return 1
+    }
+    val ceiling = (safeMaxHeightPx.toDouble() / effectiveLineHeightPx)
+        .toLong()
+        .coerceIn(1L, Int.MAX_VALUE.toLong())
+        .toInt()
+    return minOf(safeLimit, ceiling)
+}
+
+@Composable
+internal fun boundedTextMaxLines(
+    requestedLineLimit: Int,
+    textStyle: TextStyle,
+    maxSpanFontSizeSp: Float = 0f,
+    baselineShiftDepth: Int = 0,
+): Int {
+    val density = LocalDensity.current
+    val resolvedStyle = resolveDefaults(textStyle, LocalLayoutDirection.current)
+    val styleFontSizeSp = resolvedStyle.fontSize.takeIf { it.isSp }?.value
+    val safeSpanFontSizeSp = maxSpanFontSizeSp.takeIf { it.isFinite() && it > 0f } ?: 0f
+    val effectiveFontSizeSp = maxOf(
+        styleFontSizeSp?.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_TEXT_FONT_SIZE_SP,
+        safeSpanFontSizeSp,
+    )
+    val lineHeightSp = when {
+        resolvedStyle.lineHeight.isSp -> resolvedStyle.lineHeight.value
+        resolvedStyle.lineHeight.isEm -> resolvedStyle.lineHeight.value * effectiveFontSizeSp
+        else -> null
+    }
+    return boundTextMaxLines(
+        requestedLineLimit = requestedLineLimit,
+        lineHeightSp = lineHeightSp,
+        fontSizeSp = effectiveFontSizeSp,
+        density = density.density,
+        fontScale = density.fontScale,
+        baselineShiftDepth = baselineShiftDepth,
+    )
+}

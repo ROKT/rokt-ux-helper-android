@@ -599,6 +599,190 @@ class TextComponentTest : BaseDcuiEspressoTest() {
     }
 
     @Test
+    fun testBoundTextMaxLinesCapsLineCountWithinScrollContentCeiling() {
+        val ceilingAt4x = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = 512f,
+            fontSizeSp = 16f,
+            density = 4f,
+            fontScale = 1f,
+        )
+        Assert.assertEquals(MAX_SCROLL_CONTENT_PX / 2048, ceilingAt4x)
+        Assert.assertTrue(ceilingAt4x.toLong() * 2048L <= MAX_SCROLL_CONTENT_PX.toLong())
+
+        Assert.assertEquals(
+            ceilingAt4x,
+            boundTextMaxLines(
+                requestedLineLimit = 0,
+                lineHeightSp = 512f,
+                fontSizeSp = 16f,
+                density = 4f,
+                fontScale = 1f,
+            ),
+        )
+        Assert.assertEquals(
+            ceilingAt4x,
+            boundTextMaxLines(
+                requestedLineLimit = -5,
+                lineHeightSp = 512f,
+                fontSizeSp = 16f,
+                density = 4f,
+                fontScale = 1f,
+            ),
+        )
+        Assert.assertEquals(
+            ceilingAt4x,
+            boundTextMaxLines(
+                requestedLineLimit = 10_000,
+                lineHeightSp = 512f,
+                fontSizeSp = 16f,
+                density = 4f,
+                fontScale = 1f,
+            ),
+        )
+        Assert.assertEquals(
+            3,
+            boundTextMaxLines(
+                requestedLineLimit = 3,
+                lineHeightSp = 512f,
+                fontSizeSp = 16f,
+                density = 4f,
+                fontScale = 1f,
+            ),
+        )
+
+        val ceilingWithFontScale = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = 512f,
+            fontSizeSp = 16f,
+            density = 4f,
+            fontScale = 2f,
+        )
+        Assert.assertEquals(MAX_SCROLL_CONTENT_PX / 4096, ceilingWithFontScale)
+        Assert.assertTrue(ceilingWithFontScale < ceilingAt4x)
+
+        val ceilingFromFontSizeOnly = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = null,
+            fontSizeSp = 256f,
+            density = 4f,
+            fontScale = 1f,
+        )
+        Assert.assertEquals(MAX_SCROLL_CONTENT_PX / 2048, ceilingFromFontSizeOnly)
+
+        val floorAtExtremeScale = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = 512f,
+            fontSizeSp = 256f,
+            density = 10_000f,
+            fontScale = 10_000f,
+        )
+        Assert.assertEquals(1, floorAtExtremeScale)
+
+        val fallbackOnInvalidScale = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = 512f,
+            fontSizeSp = 16f,
+            density = Float.NaN,
+            fontScale = -1f,
+        )
+        Assert.assertEquals(MAX_SCROLL_CONTENT_PX / 512, fallbackOnInvalidScale)
+
+        val roundedFractionalLineHeight = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = 23f,
+            fontSizeSp = 10f,
+            density = 2.75f,
+            fontScale = 1f,
+        )
+        Assert.assertEquals(MAX_SCROLL_CONTENT_PX / 64, roundedFractionalLineHeight)
+
+        val nestedBaselineShiftCeiling = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = null,
+            fontSizeSp = 256f,
+            density = 4f,
+            fontScale = 1f,
+            baselineShiftDepth = 15,
+        )
+        Assert.assertEquals(MAX_SCROLL_CONTENT_PX / 9216, nestedBaselineShiftCeiling)
+        Assert.assertEquals(
+            ceilingFromFontSizeOnly,
+            boundTextMaxLines(
+                requestedLineLimit = Int.MAX_VALUE,
+                lineHeightSp = null,
+                fontSizeSp = 256f,
+                density = 4f,
+                fontScale = 1f,
+                baselineShiftDepth = 1,
+            ),
+        )
+    }
+
+    @Test
+    fun testMaxBaselineShiftDepthCountsOverlappingShifts() {
+        val nested = AnnotatedString(
+            text = "ab",
+            spanStyles = listOf(
+                AnnotatedString.Range(SpanStyle(baselineShift = BaselineShift.Superscript), 0, 2),
+                AnnotatedString.Range(SpanStyle(baselineShift = BaselineShift.Superscript), 0, 1),
+                AnnotatedString.Range(SpanStyle(baselineShift = BaselineShift.Superscript), 1, 2),
+            ),
+        )
+        val bothDirections = AnnotatedString(
+            text = "ab",
+            spanStyles = listOf(
+                AnnotatedString.Range(SpanStyle(baselineShift = BaselineShift.Superscript), 0, 1),
+                AnnotatedString.Range(SpanStyle(baselineShift = BaselineShift.Superscript), 0, 1),
+                AnnotatedString.Range(SpanStyle(baselineShift = BaselineShift.Subscript), 1, 2),
+                AnnotatedString.Range(SpanStyle(baselineShift = BaselineShift.Subscript), 1, 2),
+            ),
+        )
+        Assert.assertEquals(2, maxBaselineShiftDepth(nested))
+        Assert.assertEquals(4, maxBaselineShiftDepth(bothDirections))
+        Assert.assertEquals(0, maxBaselineShiftDepth(AnnotatedString("plain")))
+    }
+
+    @Test
+    @DcuiNodeJson(
+        jsonString = """
+            {
+              "type": "BasicText",
+              "node": {
+                "value": "Line 1\nLine 2\nLine 3\nLine 4",
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "text": {
+                            "fontSize": 16,
+                            "lineHeight": 24,
+                            "lineLimit": 2
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """,
+    )
+    fun testBasicTextPreservesExplicitSmallLineLimit() {
+        val textLayoutResults = mutableListOf<TextLayoutResult>()
+        composeTestRule.onNodeWithTag(DCUI_COMPONENT_TAG)
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+            .config
+            .getOrNull(SemanticsActions.GetTextLayoutResult)
+            ?.action
+            ?.invoke(textLayoutResults)
+        Assert.assertTrue("Expected text layout result", textLayoutResults.isNotEmpty())
+        Assert.assertEquals(2, textLayoutResults[0].lineCount)
+    }
+
+    @Test
     @DcuiNodeJson(
         jsonString = """{"type": "RichText", "node": {"value": "Offer copy. <a href='https://example.com/terms'>Terms</a>"}}""",
     )

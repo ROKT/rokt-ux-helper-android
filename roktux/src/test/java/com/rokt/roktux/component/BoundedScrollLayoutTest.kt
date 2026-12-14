@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
@@ -31,21 +32,32 @@ import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertWidthIsEqualTo
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rokt.modelmapper.data.DataBindingImpl
 import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.utils.MAX_TEXT_FONT_SIZE_SP
 import com.rokt.roktux.RoktLayout
 import com.rokt.roktux.RoktUxConfig
 import com.rokt.roktux.di.layout.LayoutComponent
+import com.rokt.roktux.di.layout.LocalFontFamilyProvider
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.imagehandler.NetworkStrategy
 import com.rokt.roktux.viewmodel.layout.OfferUiState
@@ -56,6 +68,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -1066,6 +1079,457 @@ class BoundedScrollLayoutTest {
 
         composeTestRule.onNodeWithTag("stretch-column").assertWidthIsEqualTo(40.dp)
         composeTestRule.onNodeWithTag("stretch-row").assertHeightIsEqualTo(40.dp)
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiScrollableColumnWithTallTextAtMaxLineHeightDoesNotCrash() {
+        val tenThousandLines = JSONObject.quote("a\n".repeat(10_000))
+        val tenThousandRichTextLines = JSONObject.quote("a<br>".repeat(10_000))
+        val basicTextColumn = parseDcuiNode(
+            """
+            {
+              "type": "ScrollableColumn",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "height": { "type": "fixed", "value": 100 } }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "BasicText",
+                    "node": {
+                      "value": $tenThousandLines,
+                      "styles": {
+                        "elements": {
+                          "own": [
+                            {
+                              "default": {
+                                "text": { "lineHeight": 512 }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        val richTextColumn = parseDcuiNode(
+            """
+            {
+              "type": "ScrollableColumn",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "height": { "type": "fixed", "value": 100 } }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "RichText",
+                    "node": {
+                      "value": $tenThousandRichTextLines,
+                      "styles": {
+                        "elements": {
+                          "own": [
+                            {
+                              "default": {
+                                "text": { "lineHeight": 512 }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val factory = LayoutUiModelFactory()
+        val offerState = emptyOfferState()
+        val layoutComponent = testLayoutComponent()
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                Column {
+                    factory.CreateComposable(
+                        model = basicTextColumn,
+                        modifier = Modifier.testTag("tall-basic-text-column"),
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                    factory.CreateComposable(
+                        model = richTextColumn,
+                        modifier = Modifier.testTag("tall-rich-text-column"),
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                }
+            }
+        }
+
+        val expectedCeiling = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = 512f,
+            fontSizeSp = null,
+            density = 4f,
+            fontScale = 1f,
+        )
+        composeTestRule.onNodeWithTag("tall-basic-text-column").assertHeightIsEqualTo(100.dp)
+        composeTestRule.onNodeWithTag("tall-rich-text-column").assertHeightIsEqualTo(100.dp)
+        val basicLayout = textLayoutResultIn("tall-basic-text-column")
+        val richLayout = textLayoutResultIn("tall-rich-text-column")
+        assertEquals(expectedCeiling, basicLayout.lineCount)
+        assertTrue(basicLayout.size.height in 1..MAX_SCROLL_CONTENT_PX)
+        assertEquals(expectedCeiling, richLayout.lineCount)
+        assertTrue(richLayout.size.height in 1..MAX_SCROLL_CONTENT_PX)
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiScrollableColumnWithEnlargedRichTextSpanBoundsLineCountAndHeight() {
+        val enlargedSpanLines = JSONObject.quote(
+            "<big>".repeat(15) + "a<br>".repeat(2_500) + "a" + "</big>".repeat(15),
+        )
+        val spanColumn = parseDcuiNode(
+            """
+            {
+              "type": "ScrollableColumn",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "height": { "type": "fixed", "value": 100 } }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "RichText",
+                    "node": {
+                      "value": $enlargedSpanLines
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val factory = LayoutUiModelFactory()
+        val offerState = emptyOfferState()
+        val layoutComponent = testLayoutComponent()
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                factory.CreateComposable(
+                    model = spanColumn,
+                    modifier = Modifier.testTag("enlarged-span-column"),
+                    isPressed = false,
+                    offerState = offerState,
+                    isDarkModeEnabled = false,
+                    breakpointIndex = 0,
+                ) {}
+            }
+        }
+
+        val expectedCeiling = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = null,
+            fontSizeSp = MAX_TEXT_FONT_SIZE_SP,
+            density = 4f,
+            fontScale = 1f,
+        )
+        composeTestRule.onNodeWithTag("enlarged-span-column").assertHeightIsEqualTo(100.dp)
+        val layout = textLayoutResultIn("enlarged-span-column")
+        assertEquals(expectedCeiling, layout.lineCount)
+        assertTrue(layout.size.height in 1..MAX_SCROLL_CONTENT_PX)
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiScrollableColumnWithEnlargedRichTextLinkBoundsLineCountAndHeight() {
+        val enlargedLinkLines = JSONObject.quote(
+            "<a href='https://example.com'>" + "a<br>".repeat(2_500) + "a</a>",
+        )
+        val linkColumn = parseDcuiNode(
+            """
+            {
+              "type": "ScrollableColumn",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "height": { "type": "fixed", "value": 100 } }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "RichText",
+                    "node": {
+                      "value": $enlargedLinkLines,
+                      "styles": {
+                        "elements": {
+                          "own": [
+                            {
+                              "default": {
+                                "text": { "fontSize": 16 }
+                              }
+                            }
+                          ],
+                          "link": [
+                            {
+                              "default": {
+                                "text": { "fontSize": 256 }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val factory = LayoutUiModelFactory()
+        val offerState = emptyOfferState()
+        val layoutComponent = testLayoutComponent()
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                factory.CreateComposable(
+                    model = linkColumn,
+                    modifier = Modifier.testTag("enlarged-link-column"),
+                    isPressed = false,
+                    offerState = offerState,
+                    isDarkModeEnabled = false,
+                    breakpointIndex = 0,
+                ) {}
+            }
+        }
+
+        val expectedCeiling = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = null,
+            fontSizeSp = MAX_TEXT_FONT_SIZE_SP,
+            density = 4f,
+            fontScale = 1f,
+        )
+        composeTestRule.onNodeWithTag("enlarged-link-column").assertHeightIsEqualTo(100.dp)
+        val layout = textLayoutResultIn("enlarged-link-column")
+        assertEquals(expectedCeiling, layout.lineCount)
+        assertTrue(layout.size.height in 1..MAX_SCROLL_CONTENT_PX)
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiScrollableColumnWithNestedBaselineShiftRichTextBoundsLineCountAndHeight() {
+        val supOpen = "<sup>".repeat(15)
+        val supClose = "</sup>".repeat(15)
+        val subOpen = "<sub>".repeat(15)
+        val subClose = "</sub>".repeat(15)
+        val nestedSuperscriptLines = JSONObject.quote(
+            supOpen + "a<br>".repeat(500) + "a" + supClose,
+        )
+        val nestedSubscriptLines = JSONObject.quote(
+            subOpen + "a<br>".repeat(500) + "a" + subClose,
+        )
+        val mixedLine = supOpen + "a" + supClose + subOpen + "b" + subClose
+        val nestedBothOnOneLine = JSONObject.quote(
+            (mixedLine + "<br>").repeat(300) + mixedLine,
+        )
+
+        fun richTextScrollColumn(quotedHtml: String): LayoutSchemaUiModel = parseDcuiNode(
+            """
+            {
+              "type": "ScrollableColumn",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "height": { "type": "fixed", "value": 100 } }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "RichText",
+                    "node": {
+                      "value": $quotedHtml,
+                      "styles": {
+                        "elements": {
+                          "own": [
+                            {
+                              "default": {
+                                "text": { "fontSize": 256 }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val superscriptColumn = richTextScrollColumn(nestedSuperscriptLines)
+        val subscriptColumn = richTextScrollColumn(nestedSubscriptLines)
+        val mixedColumn = richTextScrollColumn(nestedBothOnOneLine)
+
+        val factory = LayoutUiModelFactory()
+        val offerState = emptyOfferState()
+        val layoutComponent = testLayoutComponent()
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                Column {
+                    factory.CreateComposable(
+                        model = superscriptColumn,
+                        modifier = Modifier.testTag("nested-superscript-column"),
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                    factory.CreateComposable(
+                        model = subscriptColumn,
+                        modifier = Modifier.testTag("nested-subscript-column"),
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                    factory.CreateComposable(
+                        model = mixedColumn,
+                        modifier = Modifier.testTag("nested-mixed-shift-column"),
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                }
+            }
+        }
+
+        val expectedSingleDirectionCeiling = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = null,
+            fontSizeSp = MAX_TEXT_FONT_SIZE_SP,
+            density = 4f,
+            fontScale = 1f,
+            baselineShiftDepth = 15,
+        )
+        val expectedMixedCeiling = boundTextMaxLines(
+            requestedLineLimit = Int.MAX_VALUE,
+            lineHeightSp = null,
+            fontSizeSp = MAX_TEXT_FONT_SIZE_SP,
+            density = 4f,
+            fontScale = 1f,
+            baselineShiftDepth = 30,
+        )
+
+        composeTestRule.onNodeWithTag("nested-superscript-column").assertHeightIsEqualTo(100.dp)
+        composeTestRule.onNodeWithTag("nested-subscript-column").assertHeightIsEqualTo(100.dp)
+        composeTestRule.onNodeWithTag("nested-mixed-shift-column").assertHeightIsEqualTo(100.dp)
+
+        val superscriptLayout = textLayoutResultIn("nested-superscript-column")
+        val subscriptLayout = textLayoutResultIn("nested-subscript-column")
+        val mixedLayout = textLayoutResultIn("nested-mixed-shift-column")
+
+        assertEquals(expectedSingleDirectionCeiling, superscriptLayout.lineCount)
+        assertTrue(superscriptLayout.size.height in 1..MAX_SCROLL_CONTENT_PX)
+        assertEquals(expectedSingleDirectionCeiling, subscriptLayout.lineCount)
+        assertTrue(subscriptLayout.size.height in 1..MAX_SCROLL_CONTENT_PX)
+        assertEquals(expectedMixedCeiling, mixedLayout.lineCount)
+        assertTrue(mixedLayout.size.height in 1..MAX_SCROLL_CONTENT_PX)
+    }
+
+    @Test
+    fun boundedTextMaxLinesIgnoresTallAmbientLocalTextStyle() {
+        var computedMaxLines = 0
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = 4f, fontScale = 1f),
+                LocalTextStyle provides TextStyle(fontSize = 256.sp, lineHeight = 512.sp),
+            ) {
+                computedMaxLines = boundedTextMaxLines(
+                    requestedLineLimit = Int.MAX_VALUE,
+                    textStyle = TextStyle(fontSize = 16.sp),
+                )
+            }
+        }
+
+        assertEquals(MAX_SCROLL_CONTENT_PX / 128, computedMaxLines)
+    }
+
+    private fun textLayoutResultIn(containerTag: String): TextLayoutResult {
+        val results = mutableListOf<TextLayoutResult>()
+        composeTestRule.onNode(
+            hasAnyAncestor(hasTestTag(containerTag)) and
+                SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult),
+        )
+            .fetchSemanticsNode()
+            .config
+            .getOrNull(SemanticsActions.GetTextLayoutResult)
+            ?.action
+            ?.invoke(results)
+        assertTrue("Expected text layout result inside $containerTag", results.isNotEmpty())
+        return results[0]
     }
 
     private fun groupedDistributionExperienceJson(offerLayoutJson: String): String {

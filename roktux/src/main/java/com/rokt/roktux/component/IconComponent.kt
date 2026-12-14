@@ -46,6 +46,10 @@ internal class IconComponent(private val modifierFactory: ModifierFactory) :
             Text(
                 text = textStyleUiState.value,
                 style = textStyleUiState.textStyle,
+                maxLines = boundedTextMaxLines(
+                    requestedLineLimit = Int.MAX_VALUE,
+                    textStyle = textStyleUiState.textStyle,
+                ),
                 modifier = modifierFactory
                     .createModifier(
                         modifierPropertiesList = model.ownModifiers,

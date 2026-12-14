@@ -49,7 +49,10 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
                     )
                     .then(modifier)
                     .then(offerEntryFocusModifier()),
-                maxLines = textStyleUiState.lineLimit,
+                maxLines = boundedTextMaxLines(
+                    requestedLineLimit = textStyleUiState.lineLimit,
+                    textStyle = textStyleUiState.textStyle,
+                ),
                 overflow = TextOverflow.Ellipsis,
             )
         }
