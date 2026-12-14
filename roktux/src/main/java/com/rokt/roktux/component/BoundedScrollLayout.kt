@@ -105,6 +105,12 @@ internal fun BoundedScrollColumn(
     Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
 
+private fun Int.coerceIntrinsicConstraint(): Int = if (this == Constraints.Infinity) {
+    Constraints.Infinity
+} else {
+    coerceIn(0, COMPOSE_CONSTRAINTS_XLARGE_MAX)
+}
+
 private class ScrollMeasurePolicy(
     private val horizontal: Boolean,
     private val spacing: Dp,
@@ -266,7 +272,8 @@ private class ScrollMeasurePolicy(
 
     override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
         if (horizontal) {
-            intrinsicMain(measurables) { it.minIntrinsicWidth(height) }
+            val safeHeight = height.coerceIntrinsicConstraint()
+            intrinsicMain(measurables) { it.minIntrinsicWidth(safeHeight) }
         } else {
             intrinsicCross(measurables, height, { it.maxIntrinsicHeight(Constraints.Infinity) }) { child, space ->
                 child.minIntrinsicWidth(space)
@@ -279,12 +286,14 @@ private class ScrollMeasurePolicy(
                 child.minIntrinsicHeight(space)
             }
         } else {
-            intrinsicMain(measurables) { it.minIntrinsicHeight(width) }
+            val safeWidth = width.coerceIntrinsicConstraint()
+            intrinsicMain(measurables) { it.minIntrinsicHeight(safeWidth) }
         }
 
     override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
         if (horizontal) {
-            intrinsicMain(measurables) { it.maxIntrinsicWidth(height) }
+            val safeHeight = height.coerceIntrinsicConstraint()
+            intrinsicMain(measurables) { it.maxIntrinsicWidth(safeHeight) }
         } else {
             intrinsicCross(measurables, height, { it.maxIntrinsicHeight(Constraints.Infinity) }) { child, space ->
                 child.maxIntrinsicWidth(space)
@@ -297,7 +306,8 @@ private class ScrollMeasurePolicy(
                 child.maxIntrinsicHeight(space)
             }
         } else {
-            intrinsicMain(measurables) { it.maxIntrinsicHeight(width) }
+            val safeWidth = width.coerceIntrinsicConstraint()
+            intrinsicMain(measurables) { it.maxIntrinsicHeight(safeWidth) }
         }
 
     private inline fun IntrinsicMeasureScope.intrinsicMain(
@@ -340,7 +350,7 @@ private class ScrollMeasurePolicy(
         for (child in children) {
             val weight = (child.parentData as? ScrollChildData)?.weight
             if (weight == null) {
-                val size = mainSize(child)
+                val size = mainSize(child).coerceAtLeast(0)
                 val occupied = if (mainAxisAvailable == Constraints.Infinity) {
                     size
                 } else {
@@ -348,7 +358,7 @@ private class ScrollMeasurePolicy(
                     minOf(size, remaining)
                 }
                 fixedSpace += occupied
-                crossAxisMax = maxOf(crossAxisMax, crossSize(child, occupied))
+                crossAxisMax = maxOf(crossAxisMax, crossSize(child, occupied.coerceIntrinsicConstraint()))
             } else {
                 totalWeight += weight
             }
@@ -362,7 +372,7 @@ private class ScrollMeasurePolicy(
             for (child in children) {
                 val weight = (child.parentData as? ScrollChildData)?.weight ?: continue
                 val childMainSpace = if (weightUnit.isFinite()) {
-                    (weightUnit * weight).roundToInt()
+                    (weightUnit * weight).roundToInt().coerceIn(0, COMPOSE_CONSTRAINTS_XLARGE_MAX)
                 } else {
                     Constraints.Infinity
                 }

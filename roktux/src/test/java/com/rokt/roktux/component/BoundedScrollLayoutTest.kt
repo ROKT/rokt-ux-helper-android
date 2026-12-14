@@ -857,6 +857,217 @@ class BoundedScrollLayoutTest {
         composeTestRule.onNodeWithTag("cleared-child").assertHeightIsEqualTo(40.dp)
     }
 
+    @Test
+    fun intrinsicsClampUnrepresentableMainAxisSpaceForFillChildrenOnBothAxes() {
+        val expectedMaxConstraintPx = 262_142
+        val unrepresentablePx = expectedMaxConstraintPx + 1
+        var columnUnbounded = MeasuredIntrinsics()
+        var rowUnbounded = MeasuredIntrinsics()
+        var columnBounded = MeasuredIntrinsics()
+        var rowBounded = MeasuredIntrinsics()
+        val columnChildHeights = mutableListOf<Int>()
+        val rowChildWidths = mutableListOf<Int>()
+        val weightedColumnHeights = mutableListOf<Int>()
+        val weightedRowWidths = mutableListOf<Int>()
+
+        composeTestRule.setContent {
+            Column {
+                MeasureIntrinsics(onMeasured = { columnUnbounded = it }) {
+                    BoundedScrollColumn(
+                        arrangement = Arrangement.Top,
+                        alignment = Alignment.Start,
+                    ) {
+                        Layout(
+                            content = {},
+                            modifier = Modifier.fillMaxWidth(),
+                            measurePolicy = recordingIntrinsicChildPolicy(
+                                minWidth = 24,
+                                maxWidth = 36,
+                                minHeight = unrepresentablePx,
+                                maxHeight = unrepresentablePx,
+                                onWidthQueryHeight = { columnChildHeights.add(it) },
+                            ),
+                        )
+                    }
+                }
+                MeasureIntrinsics(onMeasured = { rowUnbounded = it }) {
+                    BoundedScrollRow(
+                        arrangement = Arrangement.Start,
+                        alignment = Alignment.Top,
+                    ) {
+                        Layout(
+                            content = {},
+                            modifier = Modifier.fillMaxHeight(),
+                            measurePolicy = recordingIntrinsicChildPolicy(
+                                minWidth = unrepresentablePx,
+                                maxWidth = unrepresentablePx,
+                                minHeight = 24,
+                                maxHeight = 36,
+                                onHeightQueryWidth = { rowChildWidths.add(it) },
+                            ),
+                        )
+                    }
+                }
+                MeasureIntrinsics(available = MAX_SCROLL_CONTENT_PX, onMeasured = { columnBounded = it }) {
+                    BoundedScrollColumn(
+                        arrangement = Arrangement.Top,
+                        alignment = Alignment.Start,
+                    ) {
+                        Layout(
+                            content = {},
+                            modifier = Modifier.fillMaxWidth(),
+                            measurePolicy = intrinsicChildPolicy(
+                                minWidth = 18,
+                                maxWidth = 28,
+                                minHeight = 10,
+                                maxHeight = 10,
+                            ),
+                        )
+                        Layout(
+                            content = {},
+                            modifier = scrollChildModifier(1f, null).fillMaxWidth(),
+                            measurePolicy = recordingIntrinsicChildPolicy(
+                                minWidth = 22,
+                                maxWidth = 32,
+                                minHeight = 10,
+                                maxHeight = 20,
+                                onWidthQueryHeight = { weightedColumnHeights.add(it) },
+                            ),
+                        )
+                    }
+                }
+                MeasureIntrinsics(available = MAX_SCROLL_CONTENT_PX, onMeasured = { rowBounded = it }) {
+                    BoundedScrollRow(
+                        arrangement = Arrangement.Start,
+                        alignment = Alignment.Top,
+                    ) {
+                        Layout(
+                            content = {},
+                            modifier = Modifier.fillMaxHeight(),
+                            measurePolicy = intrinsicChildPolicy(
+                                minWidth = 10,
+                                maxWidth = 10,
+                                minHeight = 18,
+                                maxHeight = 28,
+                            ),
+                        )
+                        Layout(
+                            content = {},
+                            modifier = scrollChildModifier(1f, null).fillMaxHeight(),
+                            measurePolicy = recordingIntrinsicChildPolicy(
+                                minWidth = 10,
+                                maxWidth = 20,
+                                minHeight = 22,
+                                maxHeight = 32,
+                                onHeightQueryWidth = { weightedRowWidths.add(it) },
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        composeTestRule.runOnIdle {
+            assertEquals(24, columnUnbounded.minWidth)
+            assertEquals(36, columnUnbounded.maxWidth)
+            assertEquals(24, rowUnbounded.minHeight)
+            assertEquals(36, rowUnbounded.maxHeight)
+            assertEquals(listOf(expectedMaxConstraintPx, expectedMaxConstraintPx), columnChildHeights)
+            assertEquals(listOf(expectedMaxConstraintPx, expectedMaxConstraintPx), rowChildWidths)
+            assertEquals(listOf(expectedMaxConstraintPx, expectedMaxConstraintPx), weightedColumnHeights)
+            assertEquals(listOf(expectedMaxConstraintPx, expectedMaxConstraintPx), weightedRowWidths)
+            assertEquals(22, columnBounded.minWidth)
+            assertEquals(32, columnBounded.maxWidth)
+            assertEquals(22, rowBounded.minHeight)
+            assertEquals(32, rowBounded.maxHeight)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiStretchScrollableContainersWithOversizedChildDoNotCrash() {
+        val tallBoxes = List(20) { fixedBoxJson(widthDp = 40, heightDp = 5_000) }.joinToString(",")
+        val wideBoxes = List(20) { fixedBoxJson(widthDp = 5_000, heightDp = 40) }.joinToString(",")
+        val stretchColumn = parseDcuiNode(
+            """
+            {
+              "type": "ScrollableColumn",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "height": { "type": "fixed", "value": 100 } },
+                          "container": { "alignItems": "stretch" }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  { "type": "Column", "node": { "children": [$tallBoxes] } }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        val stretchRow = parseDcuiNode(
+            """
+            {
+              "type": "ScrollableRow",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "width": { "type": "fixed", "value": 100 } },
+                          "container": { "alignItems": "stretch" }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  { "type": "Row", "node": { "children": [$wideBoxes] } }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val factory = LayoutUiModelFactory()
+        val offerState = emptyOfferState()
+        val layoutComponent = testLayoutComponent()
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Column {
+                    factory.CreateComposable(
+                        model = stretchColumn,
+                        modifier = Modifier.testTag("stretch-column"),
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                    factory.CreateComposable(
+                        model = stretchRow,
+                        modifier = Modifier.testTag("stretch-row"),
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("stretch-column").assertWidthIsEqualTo(40.dp)
+        composeTestRule.onNodeWithTag("stretch-row").assertHeightIsEqualTo(40.dp)
+    }
+
     private fun groupedDistributionExperienceJson(offerLayoutJson: String): String {
         val outerLayoutJson = """
             {
@@ -1014,18 +1225,53 @@ class BoundedScrollLayoutTest {
     private data class MeasuredIntrinsics(val minWidth: Int = -1, val maxWidth: Int = -1, val minHeight: Int = -1, val maxHeight: Int = -1)
 
     @Composable
-    private fun MeasureIntrinsics(onMeasured: (MeasuredIntrinsics) -> Unit, content: @Composable () -> Unit) {
+    private fun MeasureIntrinsics(
+        available: Int = Constraints.Infinity,
+        onMeasured: (MeasuredIntrinsics) -> Unit,
+        content: @Composable () -> Unit,
+    ) {
         Layout(content = content) { measurables, _ ->
             val child = measurables.single()
             onMeasured(
                 MeasuredIntrinsics(
-                    minWidth = child.minIntrinsicWidth(Constraints.Infinity),
-                    maxWidth = child.maxIntrinsicWidth(Constraints.Infinity),
-                    minHeight = child.minIntrinsicHeight(Constraints.Infinity),
-                    maxHeight = child.maxIntrinsicHeight(Constraints.Infinity),
+                    minWidth = child.minIntrinsicWidth(available),
+                    maxWidth = child.maxIntrinsicWidth(available),
+                    minHeight = child.minIntrinsicHeight(available),
+                    maxHeight = child.maxIntrinsicHeight(available),
                 ),
             )
             layout(0, 0) {}
+        }
+    }
+
+    private fun recordingIntrinsicChildPolicy(
+        minWidth: Int,
+        maxWidth: Int,
+        minHeight: Int,
+        maxHeight: Int,
+        onWidthQueryHeight: (Int) -> Unit = {},
+        onHeightQueryWidth: (Int) -> Unit = {},
+    ): MeasurePolicy = object : MeasurePolicy {
+        override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult = layout(minWidth, minHeight) {}
+
+        override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+            onWidthQueryHeight(height)
+            return minWidth
+        }
+
+        override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+            onWidthQueryHeight(height)
+            return maxWidth
+        }
+
+        override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int {
+            onHeightQueryWidth(width)
+            return minHeight
+        }
+
+        override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int {
+            onHeightQueryWidth(width)
+            return maxHeight
         }
     }
 
