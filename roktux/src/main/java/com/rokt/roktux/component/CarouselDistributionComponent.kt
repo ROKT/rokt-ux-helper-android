@@ -230,7 +230,7 @@ internal fun Constraints.fixedCarouselPageHeight(measuredHeight: Int): Constrain
 
 internal fun Constraints.minCarouselPageHeight(measuredHeight: Int): Constraints {
     val minH = measuredHeight.coerceIn(minHeight, maxHeight).coerceAtMost(Constraints.Infinity - 1)
-    return copy(minHeight = minH)
+    return Constraints.fitPrioritizingWidth(minWidth, maxWidth, minH, maxHeight)
 }
 
 internal fun Density.getPeekThroughDimension(

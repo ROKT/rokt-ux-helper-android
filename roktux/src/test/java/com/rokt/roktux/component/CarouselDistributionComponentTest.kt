@@ -331,6 +331,40 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
         )
     }
 
+    @Test
+    fun `min page height preserves the measured size within the parent bounds`() {
+        val constraints = Constraints(maxWidth = 800, minHeight = 120, maxHeight = 640)
+
+        assertEquals(constraints.copy(minHeight = 320), constraints.minCarouselPageHeight(320))
+        assertEquals(constraints, constraints.minCarouselPageHeight(80))
+        assertEquals(constraints.copy(minHeight = 640), constraints.minCarouselPageHeight(720))
+    }
+
+    @Test
+    fun `min page height clamps an oversized height under an unbounded parent`() {
+        val constraints = Constraints(maxWidth = 800)
+
+        assertEquals(constraints.copy(minHeight = 10_200), constraints.minCarouselPageHeight(10_200))
+        assertEquals(
+            constraints.copy(minHeight = COMPOSE_CONSTRAINTS_XLARGE_MAX),
+            constraints.minCarouselPageHeight(COMPOSE_CONSTRAINTS_XLARGE_MAX + 1),
+        )
+        assertEquals(
+            constraints.copy(minHeight = COMPOSE_CONSTRAINTS_XLARGE_MAX),
+            constraints.minCarouselPageHeight(Constraints.Infinity),
+        )
+    }
+
+    @Test
+    fun `min page height on a wide page leaves less room for a representable height`() {
+        val constraints = Constraints(maxWidth = 70_000)
+
+        assertEquals(
+            constraints.copy(minHeight = 8_190),
+            constraints.minCarouselPageHeight(9_000),
+        )
+    }
+
     @OptIn(ExperimentalCoilApi::class)
     @Test
     fun `carousel measurement subcompositions do not load foreground or background images`() {
