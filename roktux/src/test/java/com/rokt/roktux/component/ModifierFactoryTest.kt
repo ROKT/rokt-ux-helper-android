@@ -26,7 +26,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Constraints
@@ -284,7 +284,9 @@ class ModifierFactoryTest {
                 Background(url)
             }
         }
-        composeTestRule.waitUntil(timeoutMillis = 5_000) { loads.get() == 1 }
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            layoutComponent.backgroundImageMemory.peekReload("2048:$url") != null
+        }
         composeTestRule.runOnIdle {
             val memory = layoutComponent.backgroundImageMemory
             fun readLease(key: String) = runBlocking {
