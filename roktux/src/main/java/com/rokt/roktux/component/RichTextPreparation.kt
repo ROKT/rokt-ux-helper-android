@@ -4,7 +4,7 @@ import android.text.Spanned
 import com.rokt.modelmapper.data.BindData
 import com.rokt.modelmapper.uimodel.ButtonUiModel
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
-import com.rokt.roktux.utils.getValue
+import com.rokt.roktux.utils.getRichTextValue
 import com.rokt.roktux.utils.replaceStates
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.ImmutableMap
@@ -78,7 +78,7 @@ private fun prepareRichText(
                     node.value.warmableHtml(offerState)
                 } else {
                     // Short plain labels render cheaply; oversized values stay out of the retention budget.
-                    node.value.getValue(offerState, offerState.viewableItems)?.takeIf {
+                    node.value.getRichTextValue(offerState, offerState.viewableItems)?.takeIf {
                         it.length <= MAX_CACHED_RICH_TEXT_LENGTH && !it.isLiteralRichText()
                     }
                 }
@@ -125,15 +125,13 @@ private fun prepareRichText(
 }
 
 private fun BindData.warmableHtml(offerState: OfferUiState): String? {
-    val literal = (this as? BindData.Value)?.text ?: return null
-    if (literal.length > MAX_CACHED_RICH_TEXT_LENGTH) return null
+    val value = this as? BindData.Value ?: return null
+    if (value.text.length > MAX_CACHED_RICH_TEXT_LENGTH || value.hasCatalogRuntime()) return null
     // Progress substitutions are bounded; do not expand catalog values speculatively.
-    val html = if ("%^" in literal) {
-        literal.replaceStates(offerState.currentOfferIndex, offerState.lastOfferIndex, offerState.viewableItems)
-    } else {
-        literal
+    val html = value.render(richText = true) { template ->
+        template.replaceStates(offerState.currentOfferIndex, offerState.lastOfferIndex, offerState.viewableItems)
     }
     return html.takeIf {
-        it.length <= MAX_CACHED_RICH_TEXT_LENGTH && "%^" !in it && !it.isLiteralRichText()
+        it.length <= MAX_CACHED_RICH_TEXT_LENGTH && !it.isLiteralRichText()
     }
 }

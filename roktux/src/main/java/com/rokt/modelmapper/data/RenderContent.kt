@@ -73,6 +73,19 @@ internal class RenderContent(private val text: String, spans: List<RenderSpan>) 
         return RenderContent(newText, retained)
     }
 
+    fun hasCatalogRuntime(): Boolean = spans.any { span ->
+        when (span.replacement) {
+            is RenderReplacement.CatalogDefault -> true
+
+            RenderReplacement.Template -> {
+                val index = text.indexOf(DATA_CATALOG_RUNTIME_PREFIX, span.range.first)
+                index >= 0 && index + DATA_CATALOG_RUNTIME_PREFIX.length - 1 <= span.range.last
+            }
+
+            RenderReplacement.Text, is RenderReplacement.Anchor -> false
+        }
+    }
+
     fun render(richText: Boolean, catalogValue: (String) -> String?, resolve: (String) -> String): String =
         checkNotNull(renderOrNull(richText, catalogValue, resolve, requireCatalogValues = false))
 

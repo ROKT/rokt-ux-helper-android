@@ -18,6 +18,8 @@ sealed interface BindData {
 
         override fun toString(): String = "Value(text=$text)"
 
+        internal fun hasCatalogRuntime(): Boolean = renderContent.hasCatalogRuntime()
+
         internal fun render(
             richText: Boolean = false,
             catalogValue: (String) -> String? = { null },

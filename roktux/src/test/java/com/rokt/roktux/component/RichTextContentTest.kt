@@ -19,11 +19,15 @@ import androidx.compose.ui.unit.sp
 import androidx.core.text.HtmlCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.rokt.modelmapper.data.BindData
+import com.rokt.modelmapper.data.DataBindingImpl
+import com.rokt.modelmapper.uimodel.CreativeLink
+import com.rokt.modelmapper.uimodel.CreativeModel
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.OpenLinks
 import com.rokt.modelmapper.uimodel.TextUiTransform
 import com.rokt.modelmapper.utils.CURRENT_POSITION_PLACEHOLDER
-import com.rokt.roktux.utils.getValue
+import com.rokt.roktux.utils.getRichTextValue
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
@@ -229,7 +233,7 @@ class RichTextContentTest {
         lateinit var content: AnnotatedString
         composeTestRule.setContent {
             val state = offerState.copy(currentOfferIndex = offerIndex.value)
-            val resolved = requireNotNull(richText.value.getValue(state, state.viewableItems))
+            val resolved = requireNotNull(richText.value.getRichTextValue(state, state.viewableItems))
             val rendered = rememberRichTextContent(
                 html = resolved,
                 fontSize = 16.sp,
@@ -354,7 +358,7 @@ class RichTextContentTest {
                 currentOfferIndex = offerIndex.value,
             )
             val node = catalog.visibleChildren(state.activeCatalogItemIndex).first() as LayoutSchemaUiModel.RichTextUiModel
-            val resolved = requireNotNull(node.value.getValue(state, state.viewableItems))
+            val resolved = requireNotNull(node.value.getRichTextValue(state, state.viewableItems))
             val rendered = rememberRichTextContent(
                 html = resolved,
                 fontSize = 16.sp,
@@ -554,7 +558,173 @@ class RichTextContentTest {
         assertEquals(MAX_CACHED_RICH_TEXT_ENTRIES + 2, parser.calls)
     }
 
-    private fun richTextNode(html: String) = LayoutSchemaUiModel.RichTextUiModel(
+    @Test
+    fun `initial preparation uses rich text rendering for bound links and catalog values`() {
+        val binding = DataBindingImpl()
+        val offer = OfferModel(
+            campaignId = "example",
+            creative = CreativeModel(
+                referralCreativeId = "example",
+                instanceGuid = "example",
+                token = "",
+                responseOptions = persistentMapOf(),
+                copy = persistentMapOf("note" to "Literal $CURRENT_POSITION_PLACEHOLDER"),
+                images = persistentMapOf(),
+                links = persistentMapOf(
+                    "terms" to CreativeLink(
+                        url = "https://example.com/?name=\"demo\"&sort=recent",
+                        title = "Terms &amp; <2026>",
+                    ),
+                ),
+                icons = persistentMapOf(),
+            ),
+            catalogItems = persistentListOf(),
+        )
+        val linkValue = binding.bindValue("<b>Read</b> %^DATA.creativeLink.terms^%", offerModel = offer)
+        val catalogValue = binding.bindValue("<b>%^DATA.catalogRuntime.label | Fallback^%</b>", offerModel = offer)
+        val literalPlaceholderValue = binding.bindValue("<b>%^DATA.creativeCopy.note^%</b>", offerModel = offer)
+        val layout = LayoutSchemaUiModel.BoxUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            children = persistentListOf(
+                richTextNode(linkValue),
+                richTextNode(catalogValue),
+                richTextNode(literalPlaceholderValue),
+            ),
+        )
+        val offerState = OfferUiState(
+            currentOfferIndex = 0,
+            lastOfferIndex = 1,
+            viewableItems = 1,
+            creativeCopy = persistentMapOf(),
+            breakpoints = persistentMapOf(),
+            customState = persistentMapOf(),
+            catalogRuntimeData = persistentMapOf("label" to "Tea & biscuits"),
+        )
+        val expectedLink = requireNotNull(linkValue.getRichTextValue(offerState, offerState.viewableItems))
+        val expectedCatalog = requireNotNull(catalogValue.getRichTextValue(offerState, offerState.viewableItems))
+        val expectedLiteral = requireNotNull(
+            literalPlaceholderValue.getRichTextValue(offerState, offerState.viewableItems),
+        )
+        assertEquals(
+            "<b>Read</b> <a href=\"https://example.com/?name=&quot;demo&quot;&sort=recent\">Terms &amp; &lt;2026&gt;</a>",
+            expectedLink,
+        )
+        assertEquals("<b>Tea &amp; biscuits</b>", expectedCatalog)
+        assertEquals("<b>Literal $CURRENT_POSITION_PLACEHOLDER</b>", expectedLiteral)
+
+        val parser = CountingParser()
+        val prepared = prepareInitialRichText(layout, null, offerState, parser)
+
+        assertEquals(setOf(expectedLink, expectedCatalog, expectedLiteral), prepared.keys)
+        assertEquals(3, parser.calls)
+    }
+
+    @Test
+    fun `adjacent warmup uses structured rich text render and skips catalog runtime slots`() {
+        val binding = DataBindingImpl()
+        val offer = OfferModel(
+            campaignId = "example",
+            creative = CreativeModel(
+                referralCreativeId = "example",
+                instanceGuid = "example",
+                token = "",
+                responseOptions = persistentMapOf(),
+                copy = persistentMapOf(
+                    "note" to "Literal $CURRENT_POSITION_PLACEHOLDER",
+                    "literalCatalog" to "Literal DATA.catalogRuntime.label",
+                    "large" to "&".repeat(MAX_CACHED_RICH_TEXT_LENGTH + 1),
+                ),
+                images = persistentMapOf(),
+                links = persistentMapOf(
+                    "terms" to CreativeLink(
+                        url = "https://example.com/?name=\"demo\"&sort=recent",
+                        title = "Terms &amp; <2026>",
+                    ),
+                ),
+                icons = persistentMapOf(),
+            ),
+            catalogItems = persistentListOf(),
+        )
+        val adjacentLink = binding.bindValue("<b>Read</b> %^DATA.creativeLink.terms^%", offerModel = offer)
+        val adjacentLiteral = binding.bindValue("<b>%^DATA.creativeCopy.note^%</b>", offerModel = offer)
+        val adjacentLiteralCatalog = binding.bindValue("<b>%^DATA.creativeCopy.literalCatalog^%</b>", offerModel = offer)
+        val adjacentAuthoredState = binding.bindValue("<b>Offer $CURRENT_POSITION_PLACEHOLDER</b>", offerModel = offer)
+        val adjacentBoundCatalog = binding.bindValue(
+            "<b>%^DATA.catalogRuntime.label | Fallback^%</b>",
+            offerModel = offer,
+        )
+        val adjacentBareFallbackCatalog = binding.bindValue(
+            "<b>%^DATA.catalogRuntime.label | DATA.creativeCopy.large^%</b>",
+            offerModel = offer,
+        ) as BindData.Value
+        val adjacentEmptyKeyCatalog = binding.bindValue(
+            "<b>%^DATA.catalogRuntime.%^DATA.creativeCopy.missing^%^%</b>",
+            offerModel = offer,
+        ) as BindData.Value
+        val adjacentDirectCatalog = BindData.Value("<b>%^DATA.catalogRuntime.price | Free^%</b>")
+        assertTrue(adjacentBareFallbackCatalog.text.length <= MAX_CACHED_RICH_TEXT_LENGTH)
+        assertTrue((adjacentBoundCatalog as BindData.Value).hasCatalogRuntime())
+        assertTrue(adjacentBareFallbackCatalog.hasCatalogRuntime())
+        assertTrue(adjacentEmptyKeyCatalog.hasCatalogRuntime())
+        assertTrue(adjacentDirectCatalog.hasCatalogRuntime())
+        assertFalse((adjacentLiteralCatalog as BindData.Value).hasCatalogRuntime())
+        val catalog = LayoutSchemaUiModel.CatalogCombinedCollectionUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            childrenByCatalogItem = persistentMapOf(
+                0 to persistentListOf(richTextNode("<b>Current</b>")),
+                1 to persistentListOf(
+                    richTextNode(adjacentLink),
+                    richTextNode(adjacentLiteral),
+                    richTextNode(adjacentLiteralCatalog),
+                    richTextNode(adjacentAuthoredState),
+                    richTextNode(adjacentBoundCatalog),
+                    richTextNode(adjacentBareFallbackCatalog),
+                    richTextNode(adjacentEmptyKeyCatalog),
+                    richTextNode(adjacentDirectCatalog),
+                ),
+            ),
+        )
+        val offerState = OfferUiState(
+            currentOfferIndex = 0,
+            lastOfferIndex = 1,
+            viewableItems = 1,
+            creativeCopy = persistentMapOf(),
+            breakpoints = persistentMapOf(),
+            customState = persistentMapOf(),
+            catalogRuntimeData = persistentMapOf("label" to "Tea & biscuits"),
+            activeCatalogItemIndex = 0,
+        )
+        val expectedLink = requireNotNull(adjacentLink.getRichTextValue(offerState, offerState.viewableItems))
+        val expectedLiteral = requireNotNull(adjacentLiteral.getRichTextValue(offerState, offerState.viewableItems))
+        val expectedLiteralCatalog = requireNotNull(
+            adjacentLiteralCatalog.getRichTextValue(offerState, offerState.viewableItems),
+        )
+        val expectedState = requireNotNull(adjacentAuthoredState.getRichTextValue(offerState, offerState.viewableItems))
+        assertEquals(
+            "<b>Read</b> <a href=\"https://example.com/?name=&quot;demo&quot;&sort=recent\">Terms &amp; &lt;2026&gt;</a>",
+            expectedLink,
+        )
+        assertEquals("<b>Literal $CURRENT_POSITION_PLACEHOLDER</b>", expectedLiteral)
+        assertEquals("<b>Literal DATA.catalogRuntime.label</b>", expectedLiteralCatalog)
+        assertEquals("<b>Offer 1</b>", expectedState)
+
+        val parser = CountingParser()
+        val prepared = prepareInitialRichText(catalog, null, offerState, parser)
+
+        assertEquals(
+            setOf("<b>Current</b>", expectedLink, expectedLiteral, expectedLiteralCatalog, expectedState),
+            prepared.keys,
+        )
+        assertEquals(5, parser.calls)
+    }
+
+    private fun richTextNode(html: String) = richTextNode(BindData.Value(html))
+
+    private fun richTextNode(value: BindData) = LayoutSchemaUiModel.RichTextUiModel(
         ownModifiers = null,
         containerProperties = null,
         conditionalTransitionModifiers = null,
@@ -562,7 +732,7 @@ class RichTextContentTest {
         textStyles = null,
         linkStyles = null,
         openLinks = OpenLinks.Internally,
-        value = BindData.Value(html),
+        value = value,
     )
 
     @Test
