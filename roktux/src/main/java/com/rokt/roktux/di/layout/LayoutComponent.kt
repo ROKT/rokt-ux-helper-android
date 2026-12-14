@@ -7,6 +7,7 @@ import com.rokt.core.di.Component
 import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.roktux.RoktViewState
 import com.rokt.roktux.component.BackgroundImageMemory
+import com.rokt.roktux.component.PreRenderMeasureImageBudget
 import com.rokt.roktux.event.RoktPlatformEvent
 import com.rokt.roktux.event.RoktUxEvent
 import kotlinx.collections.immutable.ImmutableMap
@@ -31,6 +32,7 @@ internal class LayoutComponent(
     mainDispatcher: CoroutineDispatcher,
     ioDispatcher: CoroutineDispatcher,
     val backgroundImageMemory: BackgroundImageMemory = BackgroundImageMemory(),
+    val preRenderMeasureImageBudget: PreRenderMeasureImageBudget = PreRenderMeasureImageBudget(),
 ) : Component(
     listOf(
         LayoutModule(

@@ -115,7 +115,7 @@ private fun BindData.resolveValue(offerState: OfferUiState, viewableItems: Int, 
     }
 }
 
-private fun String.replaceCatalogRuntimePlaceholders(
+internal fun String.replaceCatalogRuntimePlaceholders(
     catalogRuntimeData: Map<String, String>,
     richText: Boolean,
 ): String {

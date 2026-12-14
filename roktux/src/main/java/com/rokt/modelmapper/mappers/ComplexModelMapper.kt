@@ -5,7 +5,11 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import com.rokt.modelmapper.data.BindData
 import com.rokt.modelmapper.data.CATALOG_ITEM_NAMESPACE
 import com.rokt.modelmapper.data.CREATIVE_COPY_NAMESPACE
@@ -17,11 +21,15 @@ import com.rokt.modelmapper.data.getCatalogItemImages
 import com.rokt.modelmapper.data.getOfferImages
 import com.rokt.modelmapper.hmap.TypedKey
 import com.rokt.modelmapper.hmap.get
+import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl.Companion.KEY_ACTION
 import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl.Companion.KEY_ALT
 import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl.Companion.KEY_DARK
 import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl.Companion.KEY_LIGHT
 import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl.Companion.KEY_TITLE
+import com.rokt.modelmapper.uimodel.Action
+import com.rokt.modelmapper.uimodel.BackgroundImageUiModel
 import com.rokt.modelmapper.uimodel.BooleanWhenUiCondition
+import com.rokt.modelmapper.uimodel.ButtonUiModel
 import com.rokt.modelmapper.uimodel.CatalogItemModel
 import com.rokt.modelmapper.uimodel.ConditionalTransitionModifier
 import com.rokt.modelmapper.uimodel.DataImageIndicators
@@ -29,16 +37,22 @@ import com.rokt.modelmapper.uimodel.DataImageTransition
 import com.rokt.modelmapper.uimodel.DataImageTransition.Type
 import com.rokt.modelmapper.uimodel.EqualityWhenUiCondition
 import com.rokt.modelmapper.uimodel.ExistenceWhenUiCondition
+import com.rokt.modelmapper.uimodel.HeightUiModel
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.uimodel.ModifierProperties
 import com.rokt.modelmapper.uimodel.Module
 import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.OrderableWhenUiCondition
 import com.rokt.modelmapper.uimodel.ProgressUiDirection
 import com.rokt.modelmapper.uimodel.ResponseOptionModel
+import com.rokt.modelmapper.uimodel.StateBlock
 import com.rokt.modelmapper.uimodel.StringWhenUiCondition
+import com.rokt.modelmapper.uimodel.TextStylingUiProperties
+import com.rokt.modelmapper.uimodel.ThemeColorUiModel
 import com.rokt.modelmapper.uimodel.WhenUiHidden
 import com.rokt.modelmapper.uimodel.WhenUiPredicate
 import com.rokt.modelmapper.uimodel.WhenUiTransition
+import com.rokt.modelmapper.uimodel.WidthUiModel
 import com.rokt.network.model.BasicStateStylingBlock
 import com.rokt.network.model.BooleanWhenCondition
 import com.rokt.network.model.CarouselActiveIndicatorMode
@@ -66,7 +80,9 @@ import com.rokt.network.model.StringWhenCondition
 import com.rokt.network.model.WhenHidden
 import com.rokt.network.model.WhenPredicate
 import com.rokt.network.model.WhenTransition
+import com.rokt.roktux.utils.replaceCatalogRuntimePlaceholders
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 
@@ -76,6 +92,10 @@ private const val dataImageCarouselCustomKeyPrefix = "DataImageCarousel."
 private const val minDataImageCarouselIntervalMillis = 1_000L
 private const val catalogImageGalleryCustomStateKey = "imageCarouselPosition"
 private const val catalogDropdownCustomStateKeyPrefix = "CatalogDropdown."
+private const val FALLBACK_CLOSE_ICON_NAME = "Close"
+private const val FALLBACK_CLOSE_ICON_FONT_SIZE = 20f
+private const val FALLBACK_CLOSE_ICON_LIGHT_COLOR = "#222222"
+private const val FALLBACK_CLOSE_ICON_DARK_COLOR = "#FFFFFF"
 
 internal fun transformProgressIndicator(
     progressIndicatorModel: LayoutSchemaModel.ProgressIndicator,
@@ -346,6 +366,23 @@ internal fun transformCloseButton(
         )
     }
 
+    val mappedChildren = closeButtonModel.node.children.mapNotNull { child ->
+        transformLayoutSchemaChildren(
+            child,
+        )
+    }
+    val effectiveChildren = if (imageNodeBudget?.omittedAnyImage == true &&
+        !hasVisibleCloseButtonContent(
+            ownModifiers = ownModifiers,
+            allowOwnBackground = conditionalStyleTransition == null,
+            children = mappedChildren,
+        )
+    ) {
+        mappedChildren + createFallbackCloseIcon()
+    } else {
+        mappedChildren
+    }
+
     return LayoutSchemaUiModel.CloseButtonUiModel(
         ownModifiers = ownModifiers,
         containerProperties = ownStyles.transformContainer(
@@ -354,13 +391,188 @@ internal fun transformCloseButton(
         ),
         conditionalTransitionModifiers = conditionalStyleTransition,
         dismissalMethod = closeButtonModel.node.dismissalMethod,
-        children = closeButtonModel.node.children.mapNotNull { child ->
-            transformLayoutSchemaChildren(
-                child,
-            )
-        }.toImmutableList(),
+        children = effectiveChildren.toImmutableList(),
     )
 }
+
+private fun PaddingValues.hasPositiveHorizontalPadding(): Boolean =
+    calculateLeftPadding(LayoutDirection.Ltr) + calculateRightPadding(LayoutDirection.Ltr) > 0.dp
+
+private fun PaddingValues.hasPositiveVerticalPadding(): Boolean =
+    calculateTopPadding() + calculateBottomPadding() > 0.dp
+
+private fun BackgroundImageUiModel.rendersInTheme(isDarkMode: Boolean): Boolean {
+    val resolved = if (isDarkMode && url.dark != null) url.dark else url.light
+    return !resolved.isNullOrBlank()
+}
+
+private fun LayoutSchemaUiModel.ImageUiModel.rendersInTheme(isDarkMode: Boolean): Boolean {
+    val resolved = if (isDarkMode) darkUrl ?: lightUrl else lightUrl
+    return resolved.isNotBlank()
+}
+
+private fun List<StateBlock<ModifierProperties>>?.hasSizedBackgroundImage(isDarkMode: Boolean): Boolean {
+    if (isNullOrEmpty()) return false
+    var backgroundImage: BackgroundImageUiModel? = null
+    var width: WidthUiModel? = null
+    var height: HeightUiModel? = null
+    var minWidth: Dp? = null
+    var minHeight: Dp? = null
+    var padding: PaddingValues? = null
+    for (block in this) {
+        val default = block.default
+        if (default != null) {
+            default.backgroundImage?.let { backgroundImage = it }
+            default.width?.let { width = it }
+            default.height?.let { height = it }
+            default.minWidth?.let { minWidth = it }
+            default.minHeight?.let { minHeight = it }
+            default.padding?.let { padding = it }
+        }
+        if (backgroundImage?.rendersInTheme(isDarkMode) != true) return false
+        val hasPositiveWidth = when (val currentWidth = width) {
+            is WidthUiModel.Fixed -> (transformSize(currentWidth.value) ?: 0f) > 0f
+            is WidthUiModel.WrapContent -> padding?.hasPositiveHorizontalPadding() == true
+            else -> (minWidth ?: 0.dp) > 0.dp || padding?.hasPositiveHorizontalPadding() == true
+        }
+        val hasPositiveHeight = when (val currentHeight = height) {
+            is HeightUiModel.Fixed -> (transformSize(currentHeight.value) ?: 0f) > 0f
+            is HeightUiModel.WrapContent -> padding?.hasPositiveVerticalPadding() == true
+            else -> (minHeight ?: 0.dp) > 0.dp || padding?.hasPositiveVerticalPadding() == true
+        }
+        if (!hasPositiveWidth || !hasPositiveHeight) return false
+    }
+    return true
+}
+
+private fun LayoutSchemaUiModel.DataImageCarouselUiModel.rendersInTheme(isDarkMode: Boolean): Boolean =
+    images.values.any { image ->
+        val resolved = if (isDarkMode) image.darkUrl else image.lightUrl
+        !resolved.isNullOrBlank()
+    }
+
+private fun LayoutSchemaUiModel.CatalogImageGalleryUiModel.rendersInTheme(isDarkMode: Boolean): Boolean =
+    images.values.any { it.rendersInTheme(isDarkMode) }
+
+private fun BindData.Value.renderWithoutCatalogRuntime(richText: Boolean): String = render(
+    richText = richText,
+    catalogValue = { null },
+) { template ->
+    template.replaceCatalogRuntimePlaceholders(emptyMap(), richText)
+}
+
+private fun BindData.hasVisibleText(richText: Boolean): Boolean = when (this) {
+    is BindData.Value -> renderWithoutCatalogRuntime(richText).isNotBlank()
+    is BindData.State -> true
+    BindData.Undefined -> false
+}
+
+private fun hasVisibleCloseButtonContent(
+    ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
+    allowOwnBackground: Boolean,
+    children: List<LayoutSchemaUiModel>,
+): Boolean {
+    val hasLight = hasVisibleCloseButtonContentForTheme(
+        ownModifiers = ownModifiers,
+        allowOwnBackground = allowOwnBackground,
+        children = children,
+        isDarkMode = false,
+    )
+    if (!hasLight) return false
+    return hasVisibleCloseButtonContentForTheme(
+        ownModifiers = ownModifiers,
+        allowOwnBackground = allowOwnBackground,
+        children = children,
+        isDarkMode = true,
+    )
+}
+
+private fun BindData.rendersTextView(richText: Boolean): Boolean = when (this) {
+    is BindData.Value -> renderWithoutCatalogRuntime(richText).isNotEmpty()
+    is BindData.State -> true
+    BindData.Undefined -> false
+}
+
+private fun ButtonUiModel.rendersButton(): Boolean = when (this) {
+    is LayoutSchemaUiModel.CatalogImageGalleryControlButtonUiModel -> false
+
+    is LayoutSchemaUiModel.CreativeResponseUiModel -> {
+        val properties = responseOption?.properties
+        properties != null && properties.get(TypedKey<Action>(KEY_ACTION)) != Action.ExternalPaymentTrigger
+    }
+
+    else -> true
+}
+
+private fun LayoutSchemaUiModel.rendersOwnBackground(): Boolean = when (this) {
+    is LayoutSchemaUiModel.ColumnUiModel -> true
+    is LayoutSchemaUiModel.RowUiModel -> true
+    is LayoutSchemaUiModel.BoxUiModel -> true
+    is LayoutSchemaUiModel.BasicTextUiModel -> value.rendersTextView(richText = false)
+    is LayoutSchemaUiModel.RichTextUiModel -> value.rendersTextView(richText = true)
+    is LayoutSchemaUiModel.IconUiModel -> value.isNotEmpty()
+    is ButtonUiModel -> rendersButton()
+    else -> false
+}
+
+private fun hasVisibleCloseButtonContentForTheme(
+    ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
+    allowOwnBackground: Boolean,
+    children: List<LayoutSchemaUiModel>,
+    isDarkMode: Boolean,
+): Boolean {
+    if (allowOwnBackground && ownModifiers.hasSizedBackgroundImage(isDarkMode)) return true
+    val stack = ArrayDeque<LayoutSchemaUiModel>()
+    children.forEach { stack.addLast(it) }
+    while (stack.isNotEmpty()) {
+        val node = stack.removeLast()
+        if (node is LayoutSchemaUiModel.WhenUiModel) {
+            continue
+        }
+        if (node is ButtonUiModel && !node.rendersButton()) {
+            continue
+        }
+        if (node.rendersOwnBackground() &&
+            node.conditionalTransitionModifiers == null &&
+            node.ownModifiers.hasSizedBackgroundImage(isDarkMode)
+        ) {
+            return true
+        }
+        when (node) {
+            is LayoutSchemaUiModel.ImageUiModel -> if (node.rendersInTheme(isDarkMode)) return true
+            is LayoutSchemaUiModel.IconUiModel -> if (node.value.isNotEmpty()) return true
+            is LayoutSchemaUiModel.BasicTextUiModel -> if (node.value.hasVisibleText(richText = false)) return true
+            is LayoutSchemaUiModel.RichTextUiModel -> if (node.value.hasVisibleText(richText = true)) return true
+            is LayoutSchemaUiModel.DataImageCarouselUiModel -> if (node.rendersInTheme(isDarkMode)) return true
+            is LayoutSchemaUiModel.CatalogImageGalleryUiModel -> if (node.rendersInTheme(isDarkMode)) return true
+            is LayoutSchemaUiModel.ColumnUiModel -> node.children.filterNotNull().forEach { stack.addLast(it) }
+            is LayoutSchemaUiModel.RowUiModel -> node.children.filterNotNull().forEach { stack.addLast(it) }
+            is LayoutSchemaUiModel.BoxUiModel -> node.children.filterNotNull().forEach { stack.addLast(it) }
+            is ButtonUiModel -> node.children.filterNotNull().forEach { stack.addLast(it) }
+            else -> Unit
+        }
+    }
+    return false
+}
+
+private fun createFallbackCloseIcon(): LayoutSchemaUiModel.IconUiModel = LayoutSchemaUiModel.IconUiModel(
+    ownModifiers = null,
+    containerProperties = null,
+    conditionalTransitionModifiers = null,
+    textStyles = persistentListOf(
+        StateBlock(
+            default = TextStylingUiProperties(
+                fontSize = FALLBACK_CLOSE_ICON_FONT_SIZE,
+                textColor = ThemeColorUiModel(
+                    light = FALLBACK_CLOSE_ICON_LIGHT_COLOR,
+                    dark = FALLBACK_CLOSE_ICON_DARK_COLOR,
+                ),
+            ),
+        ),
+    ),
+    accessibilityHidden = true,
+    value = FALLBACK_CLOSE_ICON_NAME,
+)
 
 internal fun transformStaticLink(
     staticLinkModel: LayoutSchemaModel.StaticLink,

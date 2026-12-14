@@ -86,17 +86,20 @@ internal class DataImageCarouselComponent(
                 .toList()
         }
 
+        val isPreRenderMeasure = LocalPreRenderMeasure.current
         val maxEdgePx = resolveMaxImageDecodeDimensionPx(context)
-        LaunchedEffect(context, imageLoader, carouselImages, maxEdgePx) {
-            carouselImages.take(MAX_CAROUSEL_PREFETCH_IMAGES).forEach { (_, url) ->
-                launch {
-                    val request = buildBoundedImageRequest(
-                        context = context,
-                        imageLoader = imageLoader,
-                        url = url,
-                        maxEdgePx = maxEdgePx,
-                    )
-                    imageLoader.execute(request)
+        if (!isPreRenderMeasure) {
+            LaunchedEffect(context, imageLoader, carouselImages, maxEdgePx) {
+                carouselImages.take(MAX_CAROUSEL_PREFETCH_IMAGES).forEach { (_, url) ->
+                    launch {
+                        val request = buildBoundedImageRequest(
+                            context = context,
+                            imageLoader = imageLoader,
+                            url = url,
+                            maxEdgePx = maxEdgePx,
+                        )
+                        imageLoader.execute(request)
+                    }
                 }
             }
         }
@@ -116,29 +119,31 @@ internal class DataImageCarouselComponent(
                 contentAlignment = BiasAlignment(container.arrangementBias, container.alignmentBias),
             ) {
                 val pagerState = rememberPagerState { carouselImages.size }
-                LaunchedEffect(Unit) {
-                    onEventSent(
-                        LayoutContract.LayoutEvent.SetCustomState(
-                            model.customStateKey,
-                            carouselPosition.coerceAtLeast(0) + 1,
-                        ),
-                    )
-                    // Skip auto-scroll if duration is 0 or negative (useful for tests)
-                    if (model.duration > 0) {
-                        while (true) {
-                            delay(model.duration)
-                            val pagePosition = if (pagerState.currentPage == pagerState.pageCount - 1) {
-                                0
-                            } else {
-                                pagerState.currentPage + 1
+                if (!isPreRenderMeasure) {
+                    LaunchedEffect(Unit) {
+                        onEventSent(
+                            LayoutContract.LayoutEvent.SetCustomState(
+                                model.customStateKey,
+                                carouselPosition.coerceAtLeast(0) + 1,
+                            ),
+                        )
+                        // Skip auto-scroll if duration is 0 or negative (useful for tests)
+                        if (model.duration > 0) {
+                            while (true) {
+                                delay(model.duration)
+                                val pagePosition = if (pagerState.currentPage == pagerState.pageCount - 1) {
+                                    0
+                                } else {
+                                    pagerState.currentPage + 1
+                                }
+                                pagerState.scrollToPage(pagePosition)
+                                onEventSent(
+                                    LayoutContract.LayoutEvent.SetCustomState(
+                                        model.customStateKey,
+                                        pagePosition + 1,
+                                    ),
+                                )
                             }
-                            pagerState.scrollToPage(pagePosition)
-                            onEventSent(
-                                LayoutContract.LayoutEvent.SetCustomState(
-                                    model.customStateKey,
-                                    pagePosition + 1,
-                                ),
-                            )
                         }
                     }
                 }
@@ -283,7 +288,7 @@ internal class DataImageCarouselComponent(
                     }
                 }
             }
-        } else {
+        } else if (!isPreRenderMeasure) {
             LaunchedEffect(Unit) {
                 onEventSent(
                     LayoutContract.LayoutEvent.SetCustomState(
@@ -352,8 +357,10 @@ internal class DataImageCarouselComponent(
                                 .semantics(mergeDescendants = true) { },
                         ),
                 ) {
-                    LaunchedEffect(Unit) {
-                        progress = 1f
+                    if (!LocalPreRenderMeasure.current) {
+                        LaunchedEffect(Unit) {
+                            progress = 1f
+                        }
                     }
                 }
             }

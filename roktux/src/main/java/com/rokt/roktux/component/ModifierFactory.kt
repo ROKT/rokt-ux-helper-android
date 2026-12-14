@@ -195,6 +195,7 @@ internal class ModifierFactory {
         val layoutComponent = LocalLayoutComponent.current
         val imageLoader = layoutComponent[ImageLoader::class.java]
         val backgroundImageMemory = layoutComponent.backgroundImageMemory
+        val isPreRenderMeasure = LocalPreRenderMeasure.current
         val transitionStyleState = evaluateState(
             predicates = conditionalTransitionModifier?.predicates,
             breakpointIndex = breakpointIndex,
@@ -218,6 +219,7 @@ internal class ModifierFactory {
                 imageLoader,
                 backgroundImageMemory,
                 borderCornerRadiusMode,
+                allowBackgroundImage = !isPreRenderMeasure,
             )
         } else {
             remember(
@@ -227,6 +229,7 @@ internal class ModifierFactory {
                 isDarkModeEnabled,
                 basePropertiesList,
                 borderCornerRadiusMode,
+                isPreRenderMeasure,
                 context,
                 imageLoader,
                 backgroundImageMemory,
@@ -240,6 +243,7 @@ internal class ModifierFactory {
                     imageLoader,
                     backgroundImageMemory,
                     borderCornerRadiusMode,
+                    allowBackgroundImage = !isPreRenderMeasure,
                 )
             }
         }
@@ -453,6 +457,19 @@ internal class ModifierFactory {
         }
     }
 
+    internal fun hasFixedDimensions(
+        modifierPropertiesList: ImmutableList<StateBlock<ModifierProperties>>?,
+        breakpointIndex: Int,
+        isPressed: Boolean,
+    ): Boolean {
+        val resolved = createModifierProperties(
+            isPressed = isPressed,
+            index = breakpointIndex,
+            modifierPropertiesList = modifierPropertiesList,
+        )
+        return resolved.width is WidthUiModel.Fixed && resolved.height is HeightUiModel.Fixed
+    }
+
     private fun createModifierProperties(
         isPressed: Boolean,
         index: Int,
@@ -491,6 +508,7 @@ internal class ModifierFactory {
         imageLoader: ImageLoader,
         backgroundImageMemory: BackgroundImageMemory,
         borderCornerRadiusMode: BorderCornerRadiusMode?,
+        allowBackgroundImage: Boolean = true,
     ): Modifier {
         val shape = createBackgroundShape(properties = properties, borderCornerRadiusMode = borderCornerRadiusMode)
         return this
@@ -578,19 +596,23 @@ internal class ModifierFactory {
                 } ?: Modifier,
             )
             .then(
-                properties.backgroundImage?.let {
-                    Modifier.backgroundImage(
-                        source = BackgroundImageSource(
-                            getUiThemeUrl(it.url, isDarkModeEnabled),
-                            context,
-                            imageLoader,
-                            backgroundImageMemory,
-                            preserveIntrinsicSize = it.scaleType == ContentScale.None,
-                        ),
-                        alignment = it.position,
-                        scale = it.scaleType,
-                    )
-                } ?: Modifier,
+                if (allowBackgroundImage) {
+                    properties.backgroundImage?.let {
+                        Modifier.backgroundImage(
+                            source = BackgroundImageSource(
+                                getUiThemeUrl(it.url, isDarkModeEnabled),
+                                context,
+                                imageLoader,
+                                backgroundImageMemory,
+                                preserveIntrinsicSize = it.scaleType == ContentScale.None,
+                            ),
+                            alignment = it.position,
+                            scale = it.scaleType,
+                        )
+                    } ?: Modifier
+                } else {
+                    Modifier
+                },
             )
             .then(
                 properties.blurRadius?.let {

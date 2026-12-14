@@ -9,8 +9,10 @@ import com.rokt.roktux.logging.RoktUXLogger
 
 internal const val MAX_IMAGE_NODES_PER_LAYOUT = 32
 internal const val MAX_CLOSE_BUTTON_IMAGE_NODES_PER_LAYOUT = 2
+internal const val MAX_CLOSE_BUTTON_IMAGE_NODES_PER_PLUGIN = 8
 internal const val MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT = 16
 internal const val MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_LAYOUT = 2
+internal const val MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_PLUGIN = 8
 
 internal class ImageNodeBudget private constructor(
     limit: Int,

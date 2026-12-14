@@ -6,6 +6,7 @@ import com.rokt.modelmapper.data.DataBindingImpl
 import com.rokt.modelmapper.model.txn.SelectImage
 import com.rokt.modelmapper.model.txn.SelectOffer
 import com.rokt.modelmapper.model.txn.SelectResponse
+import com.rokt.modelmapper.uimodel.ButtonUiModel
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.network.model.ColumnModel
 import com.rokt.network.model.LayoutSchemaModel
@@ -1184,9 +1185,1066 @@ class ImageNodeBudgetTest {
         return """{"type":"Column","node":{"styles":$styles,"children":[]}}"""
     }
 
-    private fun breakpointWhenJson(condition: String, breakpoint: String, childrenJson: String): String {
+    @Test
+    fun `carousel distribution bounds simultaneous pager windows without starving later pages`() {
+        val baseResponse = loadBaseResponse()
+        val outerImages = List(2) { index ->
+            staticImageJson("https://example.com/outer-$index.png")
+        }
+        val carouselJson = """{"type":"CarouselDistribution","node":{"viewableItems":[1],"peekThroughSize":[]}}"""
+        val outerSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[${(outerImages + carouselJson).joinToString(",")}]}}""",
+        )
+        val closeButtonStyles = """{"elements":{"own":[{"default":{}}]}}"""
+        val closeImages = listOf(
+            staticImageJson("https://example.com/close-a.png"),
+            staticImageJson("https://example.com/close-b.png"),
+        ).joinToString(",")
+        val closeButtonJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$closeButtonStyles,"children":[$closeImages]}}"""
+        val ordinarySlotImages = List(3) { index ->
+            staticImageJson("https://example.com/ordinary-slot-$index.png")
+        }
+        val ordinarySlotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((ordinarySlotImages + closeButtonJson).joinToString(",")),
+        )
+        val ordinaryExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(
+                baseResponse = baseResponse,
+                outerLayout = outerSchema,
+                slotSchema = ordinarySlotSchema,
+                slotCount = 6,
+            ),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val ordinaryPlugin = ordinaryExperience.plugins.first()
+        val ordinaryContentCounts = ordinaryPlugin.slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        val ordinaryCloseCounts = ordinaryPlugin.slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children
+                .filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>()
+                .sumOf { it.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
+        }
+        assertEquals(List(6) { 3 }, ordinaryContentCounts)
+        assertEquals(List(6) { 2 }, ordinaryCloseCounts)
+
+        val slotContentImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/slot-$index.png")
+        }
+        val slotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + closeButtonJson).joinToString(",")),
+        )
+        val response = responseWithDistributionAndSlots(
+            baseResponse = baseResponse,
+            outerLayout = outerSchema,
+            slotSchema = slotSchema,
+            slotCount = 6,
+        )
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val plugin = experience.plugins.first()
+        val outerColumn = plugin.outerLayoutSchema as LayoutSchemaUiModel.ColumnUiModel
+        val outerMappedImages = outerColumn.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        val slotContentCounts = plugin.slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        val slotCloseCounts = plugin.slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children
+                .filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>()
+                .sumOf { it.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
+        }
+
+        val perWindowCap = MAX_IMAGE_NODES_PER_LAYOUT - 2
+        assertEquals(2, outerMappedImages)
+        assertEquals(listOf(perWindowCap, 0, perWindowCap, 0, perWindowCap, 0), slotContentCounts)
+        for (start in 0..slotContentCounts.size - 2) {
+            assertTrue(outerMappedImages + slotContentCounts.subList(start, start + 2).sum() <= MAX_IMAGE_NODES_PER_LAYOUT)
+        }
+        assertEquals(List(6) { 2 }, slotCloseCounts)
+
+        val peekCarouselJson =
+            """{"type":"CarouselDistribution","node":{"viewableItems":[1],"peekThroughSize":[{"type":"Fixed","value":16}]}}"""
+        val peekOuterSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[${(outerImages + peekCarouselJson).joinToString(",")}]}}""",
+        )
+        val peekExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, peekOuterSchema, slotSchema, slotCount = 6),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val peekSlotContentCounts = peekExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        assertEquals(listOf(perWindowCap, 0, 0, perWindowCap, 0, 0), peekSlotContentCounts)
+        for (start in 0..peekSlotContentCounts.size - 3) {
+            assertTrue(
+                outerMappedImages + peekSlotContentCounts.subList(start, start + 3).sum() <= MAX_IMAGE_NODES_PER_LAYOUT,
+            )
+        }
+    }
+
+    @Test
+    fun `carousel distribution bounds close reserve across wide simultaneous windows and falls back past exhaustion`() {
+        val baseResponse = loadBaseResponse()
+        val eightWindowCarouselJson =
+            """{"type":"CarouselDistribution","node":{"viewableItems":[7],"peekThroughSize":[]}}"""
+        val eightWindowOuterSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$eightWindowCarouselJson]}}""",
+        )
+        val tenWindowCarouselJson =
+            """{"type":"CarouselDistribution","node":{"viewableItems":[9],"peekThroughSize":[]}}"""
+        val outerSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$tenWindowCarouselJson]}}""",
+        )
+        val closeButtonStyles = """{"elements":{"own":[{"default":{}}]}}"""
+        val closeImages = listOf(
+            staticImageJson("https://example.com/close-a.png"),
+            staticImageJson("https://example.com/close-b.png"),
+        ).joinToString(",")
+        val closeButtonJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$closeButtonStyles,"children":[$closeImages]}}"""
+        val slotContentImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/slot-$index.png")
+        }
+        val slotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + closeButtonJson).joinToString(",")),
+        )
+
+        val eightSlotExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, eightWindowOuterSchema, slotSchema, slotCount = 8),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val eightSlotCloseCounts = eightSlotExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children
+                .filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>()
+                .sumOf { it.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
+        }
+        assertEquals(List(8) { 1 }, eightSlotCloseCounts)
+        assertEquals(MAX_CLOSE_BUTTON_IMAGE_NODES_PER_PLUGIN, eightSlotCloseCounts.sum())
+
+        val tenSlotExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, slotSchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val tenSlotCloseButtons = tenSlotExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        }
+        val tenSlotCloseCounts = tenSlotCloseButtons.map { closeButton ->
+            closeButton.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        val tenSlotFallbackIcons = tenSlotCloseButtons.map { closeButton ->
+            closeButton.children
+                .filterIsInstance<LayoutSchemaUiModel.IconUiModel>()
+                .map { it.value }
+        }
+        assertEquals(List(8) { 1 } + List(2) { 0 }, tenSlotCloseCounts)
+        assertEquals(MAX_CLOSE_BUTTON_IMAGE_NODES_PER_PLUGIN, tenSlotCloseCounts.sum())
+        assertEquals(
+            List(8) { emptyList<String>() } + List(2) { listOf("Close") },
+            tenSlotFallbackIcons,
+        )
+
+        val bg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/close-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val closeBgStyles = """{"elements":{"own":[{"default":{"background":$bg}}]}}"""
+        val closeBgChild = columnWithBackgroundImageJson("https://example.com/close-child-bg.png")
+        val closeBgButtonJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$closeBgStyles,"children":[$closeBgChild]}}"""
+        val slotBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT) { index ->
+            columnWithBackgroundImageJson("https://example.com/slot-bg-$index.png")
+        }
+        val slotBgSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotBackgrounds + closeBgButtonJson).joinToString(",")),
+        )
+        val tenSlotCloseBgExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, slotBgSchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val tenSlotCloseBgCounts = tenSlotCloseBgExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children
+                .filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>()
+                .sumOf { closeButton ->
+                    val ownBg = if (closeButton.ownModifiers?.firstOrNull()?.default?.backgroundImage != null) 1 else 0
+                    val childBg = closeButton.children
+                        .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+                        .count { it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null }
+                    ownBg + childBg
+                }
+        }
+        assertEquals(List(8) { 1 } + List(2) { 0 }, tenSlotCloseBgCounts)
+
+        val backgroundOnlyCloseButtonJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$closeBgStyles,"children":[]}}"""
+        val tenSlotBgSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotBackgrounds + backgroundOnlyCloseButtonJson).joinToString(",")),
+        )
+        val tenSlotBgExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, tenSlotBgSchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val tenSlotBgCloseButtons = tenSlotBgExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        }
+        val tenSlotBgCloseCounts = tenSlotBgCloseButtons.map { closeButton ->
+            if (closeButton.ownModifiers?.firstOrNull()?.default?.backgroundImage != null) 1 else 0
+        }
+        val tenSlotBgFallbacks = tenSlotBgCloseButtons.map { closeButton ->
+            closeButton.children
+                .filterIsInstance<LayoutSchemaUiModel.IconUiModel>()
+                .map { it.value }
+        }
+        assertEquals(List(8) { 1 } + List(2) { 0 }, tenSlotBgCloseCounts)
+        assertEquals(
+            List(8) { emptyList<String>() } + List(2) { listOf("Close") },
+            tenSlotBgFallbacks,
+        )
+
+        val pressedOnlyCloseStyles = """{"elements":{"own":[{"default":{},"pressed":{"background":$bg}}]}}"""
+        val pressedOnlyCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$pressedOnlyCloseStyles,"children":[$closeImages]}}"""
+        val pressedOnlySlotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + pressedOnlyCloseJson).joinToString(",")),
+        )
+        val pressedOnlyExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, pressedOnlySlotSchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastSlotPressedOnlyClose = (
+            pressedOnlyExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertEquals(
+            listOf("Close"),
+            lastSlotPressedOnlyClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().map { it.value },
+        )
+
+        val textAndImageCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$closeButtonStyles,""" +
+                """"children":[{"type":"BasicText","node":{"value":"Dismiss"}},$closeImages]}}"""
+        val textCloseSlotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + textAndImageCloseJson).joinToString(",")),
+        )
+        val textCloseExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, textCloseSlotSchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastSlotTextClose = (
+            textCloseExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertTrue(lastSlotTextClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().isEmpty())
+    }
+
+    @Test
+    fun `grouped distribution bounds every viewable window without starving later groups`() {
+        val baseResponse = loadBaseResponse()
+        val groupedJson =
+            """{"type":"GroupedDistribution","node":{"viewableItems":[1,3],"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val outerSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$groupedJson]}}""",
+        )
+        val withinWindowSchema = scrollableColumnWithStaticImages(count = 6)
+        val withinWindowResponse = responseWithDistributionAndSlots(
+            baseResponse = baseResponse,
+            outerLayout = outerSchema,
+            slotSchema = withinWindowSchema,
+            slotCount = 6,
+        )
+        val withinWindowExperience = ExperienceModelMapperImpl(null, withinWindowResponse, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val withinWindowCounts = withinWindowExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+
+        assertEquals(listOf(6, 6, 6, 6, 6, 6), withinWindowCounts)
+
+        val oversizedSchema = scrollableColumnWithStaticImages(count = 15)
+        val oversizedResponse = responseWithDistributionAndSlots(
+            baseResponse = baseResponse,
+            outerLayout = outerSchema,
+            slotSchema = oversizedSchema,
+            slotCount = 4,
+        )
+        val oversizedExperience = ExperienceModelMapperImpl(null, oversizedResponse, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val oversizedCounts = oversizedExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+
+        assertEquals(listOf(15, 15, 2, 15), oversizedCounts)
+        for (start in 0..oversizedCounts.size - 3) {
+            assertTrue(oversizedCounts.subList(start, start + 3).sum() <= MAX_IMAGE_NODES_PER_LAYOUT)
+        }
+    }
+
+    @Test
+    fun `grouped distribution bounds ordinary background totals across outer layout and later windows`() {
+        val baseResponse = loadBaseResponse()
+        val outerBackgrounds = List(2) { index ->
+            columnWithBackgroundImageJson("https://example.com/outer-bg-$index.png")
+        }
+        val groupedJson =
+            """{"type":"GroupedDistribution","node":{"viewableItems":[1,3],"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val outerSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[${(outerBackgrounds + groupedJson).joinToString(",")}]}}""",
+        )
+        val slotBackgrounds = List(8) { index ->
+            columnWithBackgroundImageJson("https://example.com/slot-bg-$index.png")
+        }
+        val slotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson(slotBackgrounds.joinToString(",")),
+        )
+        val response = responseWithDistributionAndSlots(
+            baseResponse = baseResponse,
+            outerLayout = outerSchema,
+            slotSchema = slotSchema,
+            slotCount = 4,
+        )
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val plugin = experience.plugins.first()
+        val outerColumn = plugin.outerLayoutSchema as LayoutSchemaUiModel.ColumnUiModel
+        val outerBgCount = outerColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+            .count { it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null }
+        val slotBgCounts = plugin.slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children
+                .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+                .count { it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null }
+        }
+
+        assertEquals(2, outerBgCount)
+        assertEquals(listOf(8, 6, 0, 8), slotBgCounts)
+        for (start in 0..slotBgCounts.size - 3) {
+            assertTrue(outerBgCount + slotBgCounts.subList(start, start + 3).sum() <= MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT)
+        }
+    }
+
+    @Test
+    fun `coexisting distribution siblings divide image and background budgets by multiplicity`() {
+        val baseResponse = loadBaseResponse()
+        val oneByOneJson =
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val twoSiblingOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$oneByOneJson,$oneByOneJson]}}""",
+        )
+        val slotImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/sibling-img-$index.png")
+        }
+        val slotBackgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT) { index ->
+            columnWithBackgroundImageJson("https://example.com/sibling-bg-$index.png")
+        }
+        val slotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotImages + slotBackgrounds).joinToString(",")),
+        )
+
+        val twoSiblingExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, twoSiblingOuter, slotSchema, slotCount = 2),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val twoSiblingImageCounts = twoSiblingExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        val twoSiblingBackgroundCounts = twoSiblingExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children
+                .filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+                .count { it.ownModifiers?.firstOrNull()?.default?.backgroundImage != null }
+        }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT / 2, MAX_IMAGE_NODES_PER_LAYOUT / 2), twoSiblingImageCounts)
+        assertEquals(
+            listOf(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT / 2, MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT / 2),
+            twoSiblingBackgroundCounts,
+        )
+
+        val threeSiblingOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$oneByOneJson,$oneByOneJson,$oneByOneJson]}}""",
+        )
+        val threeSiblingExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, threeSiblingOuter, slotSchema, slotCount = 2),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val threeSiblingImageCounts = threeSiblingExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT / 3, MAX_IMAGE_NODES_PER_LAYOUT / 3), threeSiblingImageCounts)
+
+        val groupedJson =
+            """{"type":"GroupedDistribution","node":{"viewableItems":[2],"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val twoGroupedOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$groupedJson,$groupedJson]}}""",
+        )
+        val tenImageSlot = scrollableColumnWithStaticImages(count = 10)
+        val twoGroupedExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, twoGroupedOuter, tenImageSlot, slotCount = 3),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val twoGroupedCounts = twoGroupedExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        assertEquals(listOf(10, 6, 10), twoGroupedCounts)
+        for (start in 0..twoGroupedCounts.size - 2) {
+            assertTrue(2 * twoGroupedCounts.subList(start, start + 2).sum() <= MAX_IMAGE_NODES_PER_LAYOUT)
+        }
+    }
+
+    @Test
+    fun `mutually exclusive When distributions keep full budget while overlapping breakpoints multiply`() {
+        val baseResponse = loadBaseResponse()
+        val oneByOneJson =
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val slotSchema = scrollableColumnWithStaticImages(count = MAX_IMAGE_NODES_PER_LAYOUT)
+
+        val exclusiveOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """${breakpointWhenJson("is", "mobile", oneByOneJson)},""" +
+                """${breakpointWhenJson("is", "desktop", oneByOneJson)}]}}""",
+        )
+        val exclusiveExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, exclusiveOuter, slotSchema, slotCount = 2),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val exclusiveCounts = exclusiveExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), exclusiveCounts)
+
+        val overlappingOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """${breakpointWhenJson("is-not", "mobile", oneByOneJson)},""" +
+                """${breakpointWhenJson("is", "desktop", oneByOneJson)}]}}""",
+        )
+        val overlappingExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, overlappingOuter, slotSchema, slotCount = 2),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val overlappingCounts = overlappingExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT / 2, MAX_IMAGE_NODES_PER_LAYOUT / 2), overlappingCounts)
+    }
+
+    @Test
+    fun `animated outgoing When breakpoint branch counts alongside incoming distribution`() {
+        val baseResponse = loadBaseResponse()
+        val oneByOneJson =
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val slotSchema = scrollableColumnWithStaticImages(count = MAX_IMAGE_NODES_PER_LAYOUT)
+
+        val exitTransition = """{"outTransition":[{"type":"FadeOut","settings":{"duration":300}}]}"""
+        val animatedOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """${breakpointWhenJson("is", "mobile", oneByOneJson, transitionJson = exitTransition)},""" +
+                """${breakpointWhenJson("is", "desktop", oneByOneJson)}]}}""",
+        )
+        val animatedExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, animatedOuter, slotSchema, slotCount = 2),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val animatedCounts = animatedExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT / 2, MAX_IMAGE_NODES_PER_LAYOUT / 2), animatedCounts)
+
+        val enterOnlyTransition = """{"inTransition":[{"type":"FadeIn","settings":{"duration":300}}]}"""
+        val enterOnlyOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """${breakpointWhenJson("is", "mobile", oneByOneJson, transitionJson = enterOnlyTransition)},""" +
+                """${breakpointWhenJson("is", "desktop", oneByOneJson, transitionJson = enterOnlyTransition)}]}}""",
+        )
+        val enterOnlyExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, enterOnlyOuter, slotSchema, slotCount = 2),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val enterOnlyCounts = enterOnlyExperience.plugins.first().slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), enterOnlyCounts)
+    }
+
+    @Test
+    fun `animated When sibling branches in a single-slot layout keep mutually exclusive image budgets`() {
+        val baseResponse = loadBaseResponse()
+        val exitTransition = """{"outTransition":[{"type":"FadeOut","settings":{"duration":300}}]}"""
+        val lightImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/animated-light-$index.png")
+        }.joinToString(",")
+        val darkImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/animated-dark-$index.png")
+        }.joinToString(",")
+        val animatedDarkModeSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """{"type":"When","node":{"predicates":[{"type":"DarkMode","predicate":{"condition":"is","value":false}}],"transition":$exitTransition,"children":[$lightImages]}},""" +
+                """{"type":"When","node":{"predicates":[{"type":"DarkMode","predicate":{"condition":"is","value":true}}],"transition":$exitTransition,"children":[$darkImages]}}""" +
+                """]}}""",
+        )
+        val darkModeExperience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, animatedDarkModeSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val darkModeColumn = darkModeExperience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val darkModeBranchCounts = darkModeColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.WhenUiModel>()
+            .map { branch -> branch.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), darkModeBranchCounts)
+
+        val animatedCustomStateSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[""" +
+                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":1}}],"transition":$exitTransition,"children":[$lightImages]}},""" +
+                """{"type":"When","node":{"predicates":[{"type":"CustomState","predicate":{"key":"tab","condition":"is","value":2}}],"transition":$exitTransition,"children":[$darkImages]}}""" +
+                """]}}""",
+        )
+        val customStateExperience = ExperienceModelMapperImpl(
+            null,
+            replaceFirstSlotSchema(baseResponse, animatedCustomStateSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val customStateColumn = customStateExperience.plugins.first().slots.first().layoutVariant
+            ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val customStateBranchCounts = customStateColumn.children
+            .filterIsInstance<LayoutSchemaUiModel.WhenUiModel>()
+            .map { branch -> branch.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size }
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT, MAX_IMAGE_NODES_PER_LAYOUT), customStateBranchCounts)
+    }
+
+    @Test
+    fun `wrap-content CloseButton with resting background adds fallback when sizing child image is omitted`() {
+        val baseResponse = loadBaseResponse()
+        val carouselJson = """{"type":"CarouselDistribution","node":{"viewableItems":[9],"peekThroughSize":[]}}"""
+        val outerSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$carouselJson]}}""",
+        )
+        val bg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/close-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val closeImage = staticImageJson("https://example.com/close-fg.png")
+        val slotContentImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/slot-$index.png")
+        }
+
+        val wrapContentStyles = """{"elements":{"own":[{"default":{"background":$bg}}]}}"""
+        val wrapContentCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$wrapContentStyles,"children":[$closeImage]}}"""
+        val wrapContentSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + wrapContentCloseJson).joinToString(",")),
+        )
+        val wrapContentExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, wrapContentSchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastWrapClose = (
+            wrapContentExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertTrue(lastWrapClose.ownModifiers?.firstOrNull()?.default?.backgroundImage != null)
+        assertTrue(lastWrapClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty())
+        assertEquals(
+            listOf("Close"),
+            lastWrapClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().map { it.value },
+        )
+
+        val fixedDim = """{"width":{"type":"fixed","value":"24"},"height":{"type":"fixed","value":"24"}}"""
+        val fixedStyles = """{"elements":{"own":[{"default":{"dimension":$fixedDim,"background":$bg}}]}}"""
+        val fixedCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$fixedStyles,"children":[$closeImage]}}"""
+        val fixedSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + fixedCloseJson).joinToString(",")),
+        )
+        val fixedExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, fixedSchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastFixedClose = (
+            fixedExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertTrue(lastFixedClose.ownModifiers?.firstOrNull()?.default?.backgroundImage != null)
+        assertTrue(lastFixedClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty())
+        assertTrue(lastFixedClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().isEmpty())
+
+        val darkOnlyBg =
+            """{"backgroundImage":{"url":{"light":"","dark":"https://example.com/close-bg-dark.png"},"scaleType":"fit","position":"center"}}"""
+        val darkOnlyStyles = """{"elements":{"own":[{"default":{"dimension":$fixedDim,"background":$darkOnlyBg}}]}}"""
+        val darkOnlyCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$darkOnlyStyles,"children":[$closeImage]}}"""
+        val darkOnlySchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + darkOnlyCloseJson).joinToString(",")),
+        )
+        val darkOnlyExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, outerSchema, darkOnlySchema, slotCount = 10),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastDarkOnlyClose = (
+            darkOnlyExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertTrue(lastDarkOnlyClose.ownModifiers?.firstOrNull()?.default?.backgroundImage != null)
+        assertTrue(lastDarkOnlyClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty())
+        assertEquals(
+            listOf("Close"),
+            lastDarkOnlyClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().map { it.value },
+        )
+    }
+
+    @Test
+    fun `CloseButton adds fallback when retained child image leaves a theme uncovered`() {
+        val baseResponse = loadBaseResponse()
+        val carouselJson = """{"type":"CarouselDistribution","node":{"viewableItems":[5],"peekThroughSize":[]}}"""
+        val carouselOuterSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$carouselJson]}}""",
+        )
+        val imageStyles = """{"elements":{"own":[{"default":{"image":{"scale":"crop"}}}]}}"""
+        val lightOnlyBlankDark =
+            """{"type":"StaticImage","node":{"url":{"light":"https://example.com/close-light.png","dark":""},"styles":$imageStyles}}"""
+        val darkOnly =
+            """{"type":"StaticImage","node":{"url":{"light":"","dark":"https://example.com/close-dark.png"},"styles":$imageStyles}}"""
+        val lightWithNullDark =
+            """{"type":"StaticImage","node":{"url":{"light":"https://example.com/close-shared.png"},"styles":$imageStyles}}"""
+        val slotContentImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/slot-$index.png")
+        }
+
+        // Six-slot carousel window grants one reserved close image per slot: retaining light-only (dark="") omits
+        // dark-only, leaving dark mode uncovered, so the bundled Close fallback is added.
+        val splitThemeCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","children":[$lightOnlyBlankDark,$darkOnly]}}"""
+        val splitThemeSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + splitThemeCloseJson).joinToString(",")),
+        )
+        val splitThemeExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, carouselOuterSchema, splitThemeSchema, slotCount = 6),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val splitThemeClose = (
+            splitThemeExperience.plugins.first().slots.first().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertEquals(1, splitThemeClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size)
+        assertEquals(
+            listOf("Close"),
+            splitThemeClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().map { it.value },
+        )
+
+        // When dark is null (omitted), ImageComponent falls back to lightUrl in dark mode, so no fallback icon is added.
+        val nullDarkCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","children":[$lightWithNullDark,$darkOnly]}}"""
+        val nullDarkSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + nullDarkCloseJson).joinToString(",")),
+        )
+        val nullDarkExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, carouselOuterSchema, nullDarkSchema, slotCount = 6),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val nullDarkClose = (
+            nullDarkExperience.plugins.first().slots.first().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertEquals(1, nullDarkClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size)
+        assertTrue(nullDarkClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().isEmpty())
+
+        // When both light-only and dark-only images are retained alongside an omitted third image, both themes are covered.
+        val groupedJson =
+            """{"type":"GroupedDistribution","node":{"viewableItems":[1],"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val groupedOuterSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$groupedJson]}}""",
+        )
+        val extraImage = staticImageJson("https://example.com/close-extra.png")
+        val pairedThemesCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","children":[$lightOnlyBlankDark,$darkOnly,$extraImage]}}"""
+        val pairedThemesSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + pairedThemesCloseJson).joinToString(",")),
+        )
+        val pairedThemesExperience = ExperienceModelMapperImpl(
+            null,
+            responseWithDistributionAndSlots(baseResponse, groupedOuterSchema, pairedThemesSchema, slotCount = 1),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val pairedThemesClose = (
+            pairedThemesExperience.plugins.first().slots.first().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertEquals(2, pairedThemesClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size)
+        assertTrue(pairedThemesClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().isEmpty())
+    }
+
+    @Test
+    fun `CloseButton ignores background on unrendered empty BasicText child in late carousel slot`() {
+        val baseResponse = loadBaseResponse()
+        val carouselJson = """{"type":"CarouselDistribution","node":{"viewableItems":[9],"peekThroughSize":[]}}"""
+        val carouselOuterSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[$carouselJson]}}""",
+        )
+        val slotContentImages = List(MAX_IMAGE_NODES_PER_LAYOUT) { index ->
+            staticImageJson("https://example.com/slot-$index.png")
+        }
+        val closeForegroundImage = staticImageJson("https://example.com/close-fg.png")
+        val earlyCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","children":[$closeForegroundImage]}}"""
+        val earlySlotSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + earlyCloseJson).joinToString(",")),
+        )
+
+        val fixedDim = """{"width":{"type":"fixed","value":"24"},"height":{"type":"fixed","value":"24"}}"""
+        val lightOnlyBg =
+            """{"backgroundImage":{"url":{"light":"https://example.com/close-light-bg.png","dark":""},"scaleType":"fit","position":"center"}}"""
+        val darkOnlyBg =
+            """{"backgroundImage":{"url":{"light":"","dark":"https://example.com/close-dark-bg.png"},"scaleType":"fit","position":"center"}}"""
+        val lightButtonStyles = """{"elements":{"own":[{"default":{"dimension":$fixedDim,"background":$lightOnlyBg}}]}}"""
+        val darkChildStyles = """{"elements":{"own":[{"default":{"dimension":$fixedDim,"background":$darkOnlyBg}}]}}"""
+
+        fun buildLateSlotResponse(lateSlotSchema: LayoutSchemaModel): SelectResponse {
+            val baseWithSlots = responseWithDistributionAndSlots(
+                baseResponse = baseResponse,
+                outerLayout = carouselOuterSchema,
+                slotSchema = earlySlotSchema,
+                slotCount = 10,
+            )
+            return baseWithSlots.copy(
+                plugins = baseWithSlots.plugins?.map { selectPlugin ->
+                    val plugin = selectPlugin.plugin ?: return@map selectPlugin
+                    val config = plugin.config ?: return@map selectPlugin
+                    val updatedSlots = config.slots.mapIndexed { index, slot ->
+                        if (index == config.slots.lastIndex) {
+                            slot.copy(layoutVariant = slot.layoutVariant?.copy(layoutVariantSchema = lateSlotSchema))
+                        } else {
+                            slot
+                        }
+                    }
+                    selectPlugin.copy(plugin = plugin.copy(config = config.copy(slots = updatedSlots)))
+                },
+            )
+        }
+
+        val emptyBasicTextWithDarkBg =
+            """{"type":"BasicText","node":{"value":"","styles":$darkChildStyles}}"""
+        val emptyTextCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$lightButtonStyles,""" +
+                """"children":[$emptyBasicTextWithDarkBg,$closeForegroundImage]}}"""
+        val emptyTextLateSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + emptyTextCloseJson).joinToString(",")),
+        )
+        val emptyTextExperience = ExperienceModelMapperImpl(
+            null,
+            buildLateSlotResponse(emptyTextLateSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastEmptyTextClose = (
+            emptyTextExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertEquals(
+            "https://example.com/close-light-bg.png",
+            lastEmptyTextClose.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertEquals(
+            "https://example.com/close-dark-bg.png",
+            lastEmptyTextClose.children.filterIsInstance<LayoutSchemaUiModel.BasicTextUiModel>()
+                .single().ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.dark,
+        )
+        assertTrue(lastEmptyTextClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty())
+        assertEquals(
+            listOf("Close"),
+            lastEmptyTextClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().map { it.value },
+        )
+
+        val catalogEmptyDefaultBasicTextWithDarkBg =
+            """{"type":"BasicText","node":{"value":"%^DATA.catalogRuntime.closeLabel|^%","styles":$darkChildStyles}}"""
+        val catalogEmptyDefaultCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$lightButtonStyles,""" +
+                """"children":[$catalogEmptyDefaultBasicTextWithDarkBg,$closeForegroundImage]}}"""
+        val catalogEmptyDefaultLateSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + catalogEmptyDefaultCloseJson).joinToString(",")),
+        )
+        val catalogEmptyDefaultExperience = ExperienceModelMapperImpl(
+            null,
+            buildLateSlotResponse(catalogEmptyDefaultLateSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastCatalogEmptyDefaultClose = (
+            catalogEmptyDefaultExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        val catalogBasicText = lastCatalogEmptyDefaultClose.children
+            .filterIsInstance<LayoutSchemaUiModel.BasicTextUiModel>()
+            .single()
+        assertEquals(
+            "https://example.com/close-dark-bg.png",
+            catalogBasicText.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.dark,
+        )
+        assertTrue(lastCatalogEmptyDefaultClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty())
+        assertEquals(
+            listOf("Close"),
+            lastCatalogEmptyDefaultClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().map { it.value },
+        )
+
+        val catalogEmptyDefaultRichTextWithDarkBg =
+            """{"type":"RichText","node":{"value":"%^DATA.catalogRuntime.closeLabel|^%","styles":$darkChildStyles}}"""
+        val catalogEmptyDefaultRichCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$lightButtonStyles,""" +
+                """"children":[$catalogEmptyDefaultRichTextWithDarkBg,$closeForegroundImage]}}"""
+        val catalogEmptyDefaultRichLateSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + catalogEmptyDefaultRichCloseJson).joinToString(",")),
+        )
+        val catalogEmptyDefaultRichExperience = ExperienceModelMapperImpl(
+            null,
+            buildLateSlotResponse(catalogEmptyDefaultRichLateSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastCatalogEmptyDefaultRichClose = (
+            catalogEmptyDefaultRichExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertTrue(
+            lastCatalogEmptyDefaultRichClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty(),
+        )
+        assertEquals(
+            listOf("Close"),
+            lastCatalogEmptyDefaultRichClose.children
+                .filterIsInstance<LayoutSchemaUiModel.IconUiModel>()
+                .map { it.value },
+        )
+
+        val catalogNonEmptyDefaultBasicTextWithDarkBg =
+            """{"type":"BasicText","node":{"value":"%^DATA.catalogRuntime.closeLabel|Dismiss^%",""" +
+                """"styles":$darkChildStyles}}"""
+        val catalogNonEmptyDefaultCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$lightButtonStyles,""" +
+                """"children":[$catalogNonEmptyDefaultBasicTextWithDarkBg,$closeForegroundImage]}}"""
+        val catalogNonEmptyDefaultLateSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + catalogNonEmptyDefaultCloseJson).joinToString(",")),
+        )
+        val catalogNonEmptyDefaultExperience = ExperienceModelMapperImpl(
+            null,
+            buildLateSlotResponse(catalogNonEmptyDefaultLateSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastCatalogNonEmptyDefaultClose = (
+            catalogNonEmptyDefaultExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertTrue(
+            lastCatalogNonEmptyDefaultClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty(),
+        )
+        assertTrue(
+            lastCatalogNonEmptyDefaultClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().isEmpty(),
+        )
+
+        val renderedColumnWithDarkBg =
+            """{"type":"Column","node":{"styles":$darkChildStyles,"children":[]}}"""
+        val renderedChildCloseJson =
+            """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":$lightButtonStyles,""" +
+                """"children":[$renderedColumnWithDarkBg,$closeForegroundImage]}}"""
+        val renderedChildLateSchema = json.decodeFromString<LayoutSchemaModel>(
+            scrollableColumnJson((slotContentImages + renderedChildCloseJson).joinToString(",")),
+        )
+        val renderedChildExperience = ExperienceModelMapperImpl(
+            null,
+            buildLateSlotResponse(renderedChildLateSchema),
+            DataBindingImpl(),
+        ).transformResponse().getOrThrow()
+        val lastRenderedChildClose = (
+            renderedChildExperience.plugins.first().slots.last().layoutVariant
+                ?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            ).children.filterIsInstance<LayoutSchemaUiModel.CloseButtonUiModel>().single()
+        assertEquals(
+            "https://example.com/close-light-bg.png",
+            lastRenderedChildClose.ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.light,
+        )
+        assertEquals(
+            "https://example.com/close-dark-bg.png",
+            lastRenderedChildClose.children.filterIsInstance<LayoutSchemaUiModel.ColumnUiModel>()
+                .single().ownModifiers?.firstOrNull()?.default?.backgroundImage?.url?.dark,
+        )
+        assertTrue(lastRenderedChildClose.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().isEmpty())
+        assertTrue(lastRenderedChildClose.children.filterIsInstance<LayoutSchemaUiModel.IconUiModel>().isEmpty())
+    }
+
+    @Test
+    fun `grouped distribution with viewableItems of one grants each slot remaining budget after outer layout`() {
+        val baseResponse = loadBaseResponse()
+        val outerImages = List(4) { index ->
+            staticImageJson("https://example.com/outer-grouped-$index.png")
+        }
+        val groupedJson =
+            """{"type":"GroupedDistribution","node":{"viewableItems":[1],"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val outerSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[${(outerImages + groupedJson).joinToString(",")}]}}""",
+        )
+        val slotSchema = scrollableColumnWithStaticImages(count = MAX_IMAGE_NODES_PER_LAYOUT)
+        val response = responseWithDistributionAndSlots(
+            baseResponse = baseResponse,
+            outerLayout = outerSchema,
+            slotSchema = slotSchema,
+            slotCount = 2,
+        )
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val plugin = experience.plugins.first()
+        val outerColumn = plugin.outerLayoutSchema as LayoutSchemaUiModel.ColumnUiModel
+        val outerMappedImages = outerColumn.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        val slotImageCounts = plugin.slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+
+        assertEquals(4, outerMappedImages)
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT - 4, MAX_IMAGE_NODES_PER_LAYOUT - 4), slotImageCounts)
+    }
+
+    @Test
+    fun `one-by-one distribution charges outer layout images against each slot budget`() {
+        val baseResponse = loadBaseResponse()
+        val outerImages = List(6) { index ->
+            staticImageJson("https://example.com/outer-onebyone-$index.png")
+        }
+        val oneByOneJson =
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val outerSchema = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Column","node":{"children":[${(outerImages + oneByOneJson).joinToString(",")}]}}""",
+        )
+        val slotSchema = scrollableColumnWithStaticImages(count = MAX_IMAGE_NODES_PER_LAYOUT)
+        val response = responseWithDistributionAndSlots(
+            baseResponse = baseResponse,
+            outerLayout = outerSchema,
+            slotSchema = slotSchema,
+            slotCount = 2,
+        )
+
+        val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+            .transformResponse()
+            .getOrThrow()
+        val plugin = experience.plugins.first()
+        val outerColumn = plugin.outerLayoutSchema as LayoutSchemaUiModel.ColumnUiModel
+        val outerMappedImages = outerColumn.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        val slotImageCounts = plugin.slots.map { slot ->
+            val column = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+            column.children.filterIsInstance<LayoutSchemaUiModel.ImageUiModel>().size
+        }
+
+        assertEquals(6, outerMappedImages)
+        assertEquals(listOf(MAX_IMAGE_NODES_PER_LAYOUT - 6, MAX_IMAGE_NODES_PER_LAYOUT - 6), slotImageCounts)
+    }
+
+    @Test
+    fun `four-slot carousel snapshot fixtures retain all mapped image nodes on the fourth slot`() {
+        val fixtures = listOf(
+            "EmbeddedCarousel.json",
+            "OverlayCarousel.json",
+            "BottomSheetCarousel.json",
+        )
+        for (fixture in fixtures) {
+            val rawJson = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", fixture)
+            val response = json.decodeFromString<SelectResponse>(rawJson)
+            val experience = ExperienceModelMapperImpl(null, response, DataBindingImpl())
+                .transformResponse()
+                .getOrThrow()
+            val slotImageCounts = experience.plugins.first().slots.map { slot ->
+                countMappedImages(slot.layoutVariant?.layoutVariantSchema)
+            }
+            assertEquals(
+                "$fixture should retain all mapped images across every carousel slot",
+                List(4) { 6 },
+                slotImageCounts,
+            )
+        }
+    }
+
+    private fun countMappedImages(node: LayoutSchemaUiModel?): Int = when (node) {
+        null -> 0
+        is LayoutSchemaUiModel.ImageUiModel -> 1
+        is LayoutSchemaUiModel.ColumnUiModel -> node.children.sumOf(::countMappedImages)
+        is LayoutSchemaUiModel.RowUiModel -> node.children.sumOf(::countMappedImages)
+        is LayoutSchemaUiModel.BoxUiModel -> node.children.sumOf(::countMappedImages)
+        is LayoutSchemaUiModel.WhenUiModel -> node.children.sumOf(::countMappedImages)
+        is ButtonUiModel -> node.children.sumOf(::countMappedImages)
+        else -> 0
+    }
+
+    private fun responseWithDistributionAndSlots(
+        baseResponse: SelectResponse,
+        outerLayout: LayoutSchemaModel,
+        slotSchema: LayoutSchemaModel,
+        slotCount: Int,
+    ): SelectResponse {
+        val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+            val plugin = selectPlugin.plugin ?: return@map selectPlugin
+            val config = plugin.config ?: return@map selectPlugin
+            val templateSlot = config.slots.first()
+            val updatedSlots = List(slotCount) { index ->
+                templateSlot.copy(
+                    instanceGuid = "slot-$index",
+                    layoutVariant = templateSlot.layoutVariant?.copy(layoutVariantSchema = slotSchema),
+                )
+            }
+            selectPlugin.copy(
+                plugin = plugin.copy(
+                    config = config.copy(
+                        outerLayoutSchema = config.outerLayoutSchema?.copy(layout = outerLayout),
+                        slots = updatedSlots,
+                    ),
+                ),
+            )
+        }
+        return baseResponse.copy(plugins = updatedPlugins)
+    }
+
+    private fun breakpointWhenJson(
+        condition: String,
+        breakpoint: String,
+        childrenJson: String,
+        transitionJson: String? = null,
+    ): String {
         val predicates = """[{"type":"Breakpoint","predicate":{"condition":"$condition","value":"$breakpoint"}}]"""
-        return """{"type":"When","node":{"predicates":$predicates,"children":[$childrenJson]}}"""
+        val transitionField = transitionJson?.let { ""","transition":$it""" } ?: ""
+        return """{"type":"When","node":{"predicates":$predicates$transitionField,"children":[$childrenJson]}}"""
     }
 
     private fun loadBaseResponse(): SelectResponse {

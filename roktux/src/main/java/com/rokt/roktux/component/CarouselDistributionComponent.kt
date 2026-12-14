@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.PeekThroughSizeUiModel
 import com.rokt.modelmapper.utils.DEFAULT_VIEWABLE_ITEMS
+import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.ImmutableList
@@ -102,7 +103,8 @@ internal class CarouselDistributionComponent(
             }
         }
 
-        val pageSpacing = container.gap ?: 0.dp
+        val pageSpacing = (container.gap ?: 0.dp).coerceAtLeast(0.dp)
+        val probeImageBudget = LocalLayoutComponent.current.preRenderMeasureImageBudget
         val pagerModifier = modifierFactory.createModifier(
             modifierPropertiesList = model.ownModifiers,
             conditionalTransitionModifier = model.conditionalTransitionModifiers,
@@ -159,6 +161,7 @@ internal class CarouselDistributionComponent(
                 }
 
                 val equalizedHeight = tallestPageHeight
+                val probeBudgetExhausted = probeImageBudget.hasOmittedImages
                 val pagerPlaceable = subcompose(pagerState) {
                     HorizontalPager(
                         verticalAlignment = BiasAlignment.Vertical(
@@ -177,9 +180,12 @@ internal class CarouselDistributionComponent(
                         factory.CreateComposable(
                             model = LayoutSchemaUiModel.MarketingUiModel(),
                             modifier = Modifier.layout { measurable, incomingConstraints ->
-                                val placeable = measurable.measure(
-                                    incomingConstraints.fixedCarouselPageHeight(equalizedHeight),
-                                )
+                                val pageConstraints = if (probeBudgetExhausted) {
+                                    incomingConstraints.minCarouselPageHeight(equalizedHeight)
+                                } else {
+                                    incomingConstraints.fixedCarouselPageHeight(equalizedHeight)
+                                }
+                                val placeable = measurable.measure(pageConstraints)
                                 layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
                             },
                             isPressed = isPressed,
@@ -222,6 +228,11 @@ internal fun Constraints.fixedCarouselPageHeight(measuredHeight: Int): Constrain
     return Constraints.fitPrioritizingWidth(minWidth, maxWidth, height, height)
 }
 
+internal fun Constraints.minCarouselPageHeight(measuredHeight: Int): Constraints {
+    val minH = measuredHeight.coerceIn(minHeight, maxHeight).coerceAtMost(Constraints.Infinity - 1)
+    return copy(minHeight = minH)
+}
+
 internal fun Density.getPeekThroughDimension(
     breakpointIndex: Int,
     peekThroughSizeItems: ImmutableList<PeekThroughSizeUiModel>,
@@ -232,19 +243,36 @@ internal fun Density.getPeekThroughDimension(
     if (peekThroughSizeItems.isEmpty()) return PaddingValues(0.dp)
 
     val index = breakpointIndex.coerceIn(0, peekThroughSizeItems.lastIndex)
+    val size = peekThroughSizeItems[index]
     // Keep the existing percentage inset for layouts where it fits.
-    val requested = when (val size = peekThroughSizeItems[index]) {
+    val requested = when (size) {
         is PeekThroughSizeUiModel.Fixed -> size.value.dp
         is PeekThroughSizeUiModel.Percentage -> (maxWidth * (size.value / 100)).dp
     }
-    // Leave room for rounded spacing and at least one pixel per visible page. When the
-    // requested padding does not fit, show the pages without a peek-through inset.
+    // Leave room for rounded spacing and at least one pixel per visible page, and bound
+    // peek-through against the actual page width so HorizontalPager stays within the
+    // mapper's simultaneous page window (viewableItems + 2 for fixed, + 3 for percentage).
     val spacingPx = pageSpacing.roundToPx().coerceAtLeast(0).toLong()
     val pageBudget = viewableItems + spacingPx * (viewableItems - 1)
     val maxPaddingPx = (maxWidth - pageBudget).coerceAtLeast(0L) / 2
     val requestedPx = requested.toPx()
-    val fits = requestedPx.isFinite() && requestedPx >= 0f && requestedPx < maxPaddingPx + 0.5f
-    val padding = if (fits) requested else 0.dp
+    val fitsViewport = requestedPx.isFinite() && requestedPx >= 0f && requestedPx < maxPaddingPx + 0.5f
+    if (!fitsViewport) return PaddingValues(0.dp)
+    val paddingPx = requested.roundToPx().toLong()
+    val pageWidth = carouselPageWidth((maxWidth.toLong() - 2L * paddingPx).toInt(), viewableItems).toLong()
+    val stride = pageWidth + spacingPx
+    val fitsPageWindow = when (size) {
+        is PeekThroughSizeUiModel.Fixed ->
+            pageWidth > 0L &&
+                2L * paddingPx <= pageWidth &&
+                maxWidth.toLong() <= (viewableItems.toLong() + 1L) * stride
+
+        is PeekThroughSizeUiModel.Percentage ->
+            pageWidth > 0L &&
+                paddingPx <= pageWidth &&
+                maxWidth.toLong() <= (viewableItems.toLong() + 2L) * stride
+    }
+    val padding = if (fitsPageWindow) requested else 0.dp
     return PaddingValues(start = padding, end = padding)
 }
 

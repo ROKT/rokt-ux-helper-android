@@ -1,43 +1,75 @@
 package com.rokt.roktux.component
 
+import android.graphics.Color
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onChildren
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import coil3.ColorImage
+import coil3.ImageLoader
+import coil3.annotation.ExperimentalCoilApi
+import coil3.intercept.Interceptor
+import coil3.test.FakeImageLoaderEngine
 import com.rokt.core.testutils.TestJsonLoader
 import com.rokt.core.testutils.annotations.DCUI_COMPONENT_TAG
 import com.rokt.core.testutils.annotations.DcuiNodeComponentState
 import com.rokt.core.testutils.annotations.DcuiNodeJson
+import com.rokt.modelmapper.mappers.MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT
+import com.rokt.modelmapper.mappers.MAX_IMAGE_NODES_PER_LAYOUT
+import com.rokt.modelmapper.mappers.ModelMapper
+import com.rokt.modelmapper.model.txn.SelectResponse
+import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.PeekThroughSizeUiModel
+import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.roktux.RoktLayout
 import com.rokt.roktux.RoktUxConfig
+import com.rokt.roktux.di.layout.LayoutComponent
+import com.rokt.roktux.di.layout.LocalFontFamilyProvider
+import com.rokt.roktux.di.layout.LocalLayoutComponent
+import com.rokt.roktux.event.RoktUxEvent
+import com.rokt.roktux.imagehandler.ImageLoaderStrategy
 import com.rokt.roktux.testutil.BaseDcuiEspressoTest
+import com.rokt.roktux.viewmodel.layout.LayoutContract
+import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.RuntimeEnvironment
+import java.util.concurrent.CopyOnWriteArrayList
 
 @RunWith(AndroidJUnit4::class)
 class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
@@ -111,12 +143,40 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
 
     @Test
     fun `both rounded padding sides fit an odd pixel width`() {
-        val sizes = persistentListOf(PeekThroughSizeUiModel.Fixed(33.4f))
+        val sizes = persistentListOf(PeekThroughSizeUiModel.Fixed(16.6f))
 
         with(Density(1.5f)) {
             val padding = getPeekThroughDimension(0, sizes, 101, 1, 0.dp)
-            assertEquals(50, padding.calculateStartPadding(LayoutDirection.Ltr).roundToPx())
-            assertEquals(50, padding.calculateEndPadding(LayoutDirection.Ltr).roundToPx())
+            assertEquals(25, padding.calculateStartPadding(LayoutDirection.Ltr).roundToPx())
+            assertEquals(25, padding.calculateEndPadding(LayoutDirection.Ltr).roundToPx())
+        }
+    }
+
+    @Test
+    fun `peek through wider than page budget produces zero padding`() {
+        val fixedWideOdd = persistentListOf(PeekThroughSizeUiModel.Fixed(33.4f))
+        with(Density(1.5f)) {
+            val padding = getPeekThroughDimension(0, fixedWideOdd, 101, 1, 0.dp)
+            assertEquals(0.dp, padding.calculateStartPadding(LayoutDirection.Ltr))
+            assertEquals(0.dp, padding.calculateEndPadding(LayoutDirection.Ltr))
+        }
+
+        val fixedMultiPage = persistentListOf(PeekThroughSizeUiModel.Fixed(200f), PeekThroughSizeUiModel.Fixed(150f))
+        with(Density(1f)) {
+            val tooWide = getPeekThroughDimension(0, fixedMultiPage, 1000, 2, 0.dp)
+            assertEquals(0.dp, tooWide.calculateStartPadding(LayoutDirection.Ltr))
+            assertEquals(0.dp, tooWide.calculateEndPadding(LayoutDirection.Ltr))
+
+            val fits = getPeekThroughDimension(1, fixedMultiPage, 1000, 2, 0.dp)
+            assertEquals(150.dp, fits.calculateStartPadding(LayoutDirection.Ltr))
+            assertEquals(150.dp, fits.calculateEndPadding(LayoutDirection.Ltr))
+        }
+
+        val highDensityPercent = persistentListOf(PeekThroughSizeUiModel.Percentage(16f))
+        with(Density(3f)) {
+            val tooWide = getPeekThroughDimension(0, highDensityPercent, 1000, 1, 0.dp)
+            assertEquals(0.dp, tooWide.calculateStartPadding(LayoutDirection.Ltr))
+            assertEquals(0.dp, tooWide.calculateEndPadding(LayoutDirection.Ltr))
         }
     }
 
@@ -269,5 +329,521 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
             constraints.copy(minHeight = 8_190, maxHeight = 8_190),
             constraints.fixedCarouselPageHeight(9_000),
         )
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `carousel measurement subcompositions do not load foreground or background images`() {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val loader = countingImageLoader(requestedUrls)
+        val response = buildCarouselSelectResponse(slotCount = 3) { index ->
+            val fgStyles =
+                """{"elements":{"own":[{"default":{"image":{"scale":"crop"},"dimension":{"width":{"type":"fixed","value":64},"height":{"type":"fixed","value":64}}}}]}}"""
+            val bg =
+                """{"backgroundImage":{"url":{"light":"https://example.com/carousel-bg-$index.png"},"scaleType":"fit","position":"center"}}"""
+            val bgStyles = """{"elements":{"own":[{"default":{"background":$bg}}]}}"""
+            """{"type":"ScrollableColumn","node":{"styles":$bgStyles,"children":[""" +
+                """{"type":"BasicText","node":{"value":"Slide ${index + 1}"}},""" +
+                """{"type":"StaticImage","node":{"url":{"light":"https://example.com/carousel-fg-$index.png"},"styles":$fgStyles}}""" +
+                """]}}"""
+        }
+
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = null,
+                parsedExperienceResponse = response,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder()
+                    .imageHandlingStrategy(ImageLoaderStrategy(loader))
+                    .build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+        composeTestRule.waitForIdle()
+
+        assertEquals(1, requestedUrls.count { it == "https://example.com/carousel-fg-0.png" })
+        assertEquals(1, requestedUrls.count { it == "https://example.com/carousel-bg-0.png" })
+        assertEquals(0, requestedUrls.count { it == "https://example.com/carousel-fg-2.png" })
+        assertEquals(0, requestedUrls.count { it == "https://example.com/carousel-bg-2.png" })
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `carousel height probes bound wrap-content image loads while preserving later visible pages`() {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val loader = countingImageLoader(requestedUrls)
+        val response = buildCarouselSelectResponse(slotCount = 6) { index ->
+            val images = List(MAX_IMAGE_NODES_PER_LAYOUT) { imageIndex ->
+                """{"type":"StaticImage","node":{"url":{"light":"https://example.com/probe-slot-$index-img-$imageIndex.png"},"alt":"Probe Offer ${index + 1} image $imageIndex","styles":{"elements":{"own":[{"default":{"image":{"scale":"crop"}}}]}}}}"""
+            }
+            val label = """{"type":"BasicText","node":{"value":"Probe Offer ${index + 1}"}}"""
+            """{"type":"ScrollableColumn","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[${(listOf(label) + images).joinToString(",")}]}}"""
+        }
+
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = null,
+                parsedExperienceResponse = response,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder()
+                    .imageHandlingStrategy(ImageLoaderStrategy(loader))
+                    .build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+        composeTestRule.waitForIdle()
+
+        assertTrue(
+            "height probes should bound wrap-content image loads to at most $MAX_IMAGE_NODES_PER_LAYOUT",
+            requestedUrls.toSet().size <= MAX_IMAGE_NODES_PER_LAYOUT,
+        )
+        assertTrue(
+            "later slot wrap-content images past the probe bound should not load during height probes",
+            requestedUrls.none { it.startsWith("https://example.com/probe-slot-4-img-") },
+        )
+
+        val pager = composeTestRule.onNode(hasScrollToIndexAction())
+        pager.performScrollToIndex(4)
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNode(
+            hasContentDescription("Probe Offer 5 image 0") and hasAnyAncestor(hasScrollToIndexAction()),
+        ).assertIsDisplayed()
+        assertTrue(
+            "later carousel page should still load its wrap-content images in the visible pager",
+            requestedUrls.any { it == "https://example.com/probe-slot-4-img-0.png" },
+        )
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `four-slot embedded carousel fixture renders and loads the image on the fourth page`() {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val loader = countingImageLoader(requestedUrls)
+        val response = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCarousel.json")
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = response,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder()
+                    .imageHandlingStrategy(ImageLoaderStrategy(loader))
+                    .build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+        composeTestRule.waitForIdle()
+
+        val pager = composeTestRule.onNode(hasScrollToIndexAction())
+        pager.performScrollToIndex(3)
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNode(
+            hasContentDescription("Sample embedded carousel offer 4 image") and
+                hasAnyAncestor(hasScrollToIndexAction()),
+        ).assertIsDisplayed()
+        assertTrue(
+            "fourth carousel page should request its creative image",
+            requestedUrls.any { it == "https://example.com/images/embedded-carousel-offer-4.png" },
+        )
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `carousel slots past close-image reserve render visible clickable fallback close buttons`() {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val loader = countingImageLoader(requestedUrls)
+        val response = buildCarouselSelectResponse(slotCount = 10, viewableItems = listOf(1, 9)) { index ->
+            val images = List(MAX_IMAGE_NODES_PER_LAYOUT) { imageIndex ->
+                """{"type":"StaticImage","node":{"url":{"light":"https://example.com/slot-$index-img-$imageIndex.png"},"styles":{"elements":{"own":[{"default":{"image":{"scale":"crop"}}}]}}}}"""
+            }
+            val closeImage =
+                """{"type":"StaticImage","node":{"url":{"light":"https://example.com/slot-$index-close.png"},"styles":{"elements":{"own":[{"default":{"image":{"scale":"crop"}}}]}}}}"""
+            val closeButton =
+                """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":{"elements":{"own":[{"default":{}}]}},"children":[$closeImage]}}"""
+            val label = """{"type":"BasicText","node":{"value":"Offer ${index + 1}"}}"""
+            """{"type":"ScrollableColumn","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[${(listOf(label) + images + listOf(closeButton)).joinToString(",")}]}}"""
+        }
+
+        val uxEvents = mutableListOf<RoktUxEvent>()
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = null,
+                parsedExperienceResponse = response,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder()
+                    .imageHandlingStrategy(ImageLoaderStrategy(loader))
+                    .build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+                onUxEvent = { uxEvents.add(it) },
+            )
+        }
+        composeTestRule.waitForIdle()
+
+        val pager = composeTestRule.onNode(hasScrollToIndexAction())
+        for (slotIndex in listOf(8, 9)) {
+            pager.performScrollToIndex(slotIndex)
+            composeTestRule.waitForIdle()
+            val closeButton = composeTestRule.onNode(
+                hasContentDescription("Close") and
+                    hasAnySibling(hasText("Offer ${slotIndex + 1}")) and
+                    hasAnyAncestor(hasScrollToIndexAction()),
+            )
+            closeButton.assertIsDisplayed().assertHasClickAction()
+            val bounds = closeButton.getUnclippedBoundsInRoot()
+            assertTrue("fallback close button width should be positive", bounds.width > 0.dp)
+            assertTrue("fallback close button height should be positive", bounds.height > 0.dp)
+            if (slotIndex == 9) {
+                closeButton.performClick()
+                composeTestRule.waitForIdle()
+            }
+        }
+
+        assertEquals(0, requestedUrls.count { it == "https://example.com/slot-8-close.png" })
+        assertEquals(0, requestedUrls.count { it == "https://example.com/slot-9-close.png" })
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            uxEvents.any { it is RoktUxEvent.LayoutClosed }
+        }
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `carousel slots past close-background reserve render visible clickable fallback close buttons`() {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val loader = countingImageLoader(requestedUrls)
+        val response = buildCarouselSelectResponse(slotCount = 10, viewableItems = listOf(1, 9)) { index ->
+            val backgrounds = List(MAX_BACKGROUND_IMAGE_NODES_PER_LAYOUT) { bgIndex ->
+                val bg =
+                    """{"backgroundImage":{"url":{"light":"https://example.com/slot-$index-bg-$bgIndex.png"},"scaleType":"fit","position":"center"}}"""
+                """{"type":"Column","node":{"styles":{"elements":{"own":[{"default":{"background":$bg}}]}},"children":[]}}"""
+            }
+            val closeBg =
+                """{"backgroundImage":{"url":{"light":"https://example.com/slot-$index-close-bg.png"},"scaleType":"fit","position":"center"}}"""
+            val closeButton =
+                """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":{"elements":{"own":[{"default":{"background":$closeBg}}]}},"children":[]}}"""
+            val label = """{"type":"BasicText","node":{"value":"BgOffer ${index + 1}"}}"""
+            """{"type":"ScrollableColumn","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[${(listOf(label) + backgrounds + listOf(closeButton)).joinToString(",")}]}}"""
+        }
+
+        val uxEvents = mutableListOf<RoktUxEvent>()
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = null,
+                parsedExperienceResponse = response,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder()
+                    .imageHandlingStrategy(ImageLoaderStrategy(loader))
+                    .build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+                onUxEvent = { uxEvents.add(it) },
+            )
+        }
+        composeTestRule.waitForIdle()
+
+        val pager = composeTestRule.onNode(hasScrollToIndexAction())
+        pager.performScrollToIndex(9)
+        composeTestRule.waitForIdle()
+
+        val closeButton = composeTestRule.onNode(
+            hasContentDescription("Close") and
+                hasAnySibling(hasText("BgOffer 10")) and
+                hasAnyAncestor(hasScrollToIndexAction()),
+        )
+        closeButton.assertIsDisplayed().assertHasClickAction()
+        val bounds = closeButton.getUnclippedBoundsInRoot()
+        assertTrue("fallback close button width should be positive", bounds.width > 0.dp)
+        assertTrue("fallback close button height should be positive", bounds.height > 0.dp)
+        closeButton.performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(0, requestedUrls.count { it == "https://example.com/slot-9-close-bg.png" })
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            uxEvents.any { it is RoktUxEvent.LayoutClosed }
+        }
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `data image carousel measurement copy suppresses auto-advance timers and custom state events`() {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val loader = countingImageLoader(requestedUrls)
+        val dispatcher = UnconfinedTestDispatcher()
+        val layoutComponent = LayoutComponent(
+            experienceResponse = null,
+            parsedExperienceResponse = null,
+            location = "Location1",
+            startTimeStamp = 0L,
+            onUxEvent = {},
+            onPlatformEvent = {},
+            onViewStateChange = {},
+            imageLoader = loader,
+            handleUrlByApp = false,
+            currentOffer = 0,
+            customStates = emptyMap(),
+            offerCustomStates = emptyMap(),
+            domainStates = emptyMap(),
+            edgeToEdgeDisplay = false,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+        )
+        val image1 = LayoutSchemaUiModel.ImageUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            lightUrl = "https://example.com/auto-carousel-1.png",
+            darkUrl = null,
+            title = null,
+            scaleType = null,
+            alt = null,
+        )
+        val image2 = image1.copy(lightUrl = "https://example.com/auto-carousel-2.png")
+        val autoCarousel = LayoutSchemaUiModel.DataImageCarouselUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            images = mapOf(1 to image1, 2 to image2),
+            duration = 100L,
+            indicatorStyle = null,
+            indicator = null,
+            transition = null,
+            activeIndicator = null,
+            seenIndicator = null,
+            progressIndicatorContainer = null,
+            customStateKey = "DataImageCarousel.auto",
+        )
+        val emptyCarousel = autoCarousel.copy(
+            images = emptyMap(),
+            customStateKey = "DataImageCarousel.empty",
+        )
+        val offerState = OfferUiState(
+            currentOfferIndex = 0,
+            lastOfferIndex = 0,
+            viewableItems = 1,
+            creativeCopy = persistentMapOf(),
+            breakpoints = persistentMapOf(),
+            customState = persistentMapOf(),
+        )
+        val component = DataImageCarouselComponent(LayoutUiModelFactory(), ModifierFactory())
+        val preMeasureEvents = CopyOnWriteArrayList<LayoutContract.LayoutEvent>()
+        val displayedEvents = CopyOnWriteArrayList<LayoutContract.LayoutEvent>()
+        val isMeasureMode = mutableStateOf(true)
+
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+                LocalPreRenderMeasure provides isMeasureMode.value,
+            ) {
+                if (isMeasureMode.value) {
+                    component.Render(
+                        model = autoCarousel,
+                        modifier = Modifier,
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                        onEventSent = { preMeasureEvents.add(it) },
+                    )
+                    component.Render(
+                        model = emptyCarousel,
+                        modifier = Modifier,
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                        onEventSent = { preMeasureEvents.add(it) },
+                    )
+                } else {
+                    component.Render(
+                        model = autoCarousel,
+                        modifier = Modifier,
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                        onEventSent = { displayedEvents.add(it) },
+                    )
+                }
+            }
+        }
+        composeTestRule.mainClock.advanceTimeByFrame()
+        composeTestRule.mainClock.advanceTimeBy(300L)
+        composeTestRule.mainClock.advanceTimeByFrame()
+
+        assertTrue("measurement copy must not emit carousel custom-state events", preMeasureEvents.isEmpty())
+        assertEquals(
+            "measurement copy must not prefetch offscreen carousel images",
+            0,
+            requestedUrls.count { it == "https://example.com/auto-carousel-2.png" },
+        )
+
+        composeTestRule.runOnIdle {
+            Snapshot.withMutableSnapshot {
+                isMeasureMode.value = false
+            }
+        }
+        composeTestRule.mainClock.advanceTimeByFrame()
+        composeTestRule.mainClock.advanceTimeByFrame()
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            displayedEvents
+                .filterIsInstance<LayoutContract.LayoutEvent.SetCustomState>()
+                .any { it.value == 1 }
+        }
+
+        composeTestRule.mainClock.advanceTimeBy(200L)
+        composeTestRule.mainClock.advanceTimeByFrame()
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            displayedEvents
+                .filterIsInstance<LayoutContract.LayoutEvent.SetCustomState>()
+                .any { it.value == 2 }
+        }
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `pre-render measure marketing component suppresses child event forwarding to shared viewmodel`() {
+        val loader = countingImageLoader(CopyOnWriteArrayList())
+        val response = buildCarouselSelectResponse(slotCount = 1) {
+            val closeButton =
+                """{"type":"CloseButton","node":{"dismissalMethod":"close","styles":{"elements":{"own":[{"default":{}}]}},"children":[{"type":"BasicText","node":{"value":"Dismiss"}}]}}"""
+            """{"type":"ScrollableColumn","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[$closeButton]}}"""
+        }
+        val dispatcher = UnconfinedTestDispatcher()
+        val layoutComponent = LayoutComponent(
+            experienceResponse = null,
+            parsedExperienceResponse = response,
+            location = "Location1",
+            startTimeStamp = 0L,
+            onUxEvent = {},
+            onPlatformEvent = {},
+            onViewStateChange = {},
+            imageLoader = loader,
+            handleUrlByApp = false,
+            currentOffer = 0,
+            customStates = emptyMap(),
+            offerCustomStates = emptyMap(),
+            domainStates = emptyMap(),
+            edgeToEdgeDisplay = false,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+        )
+        layoutComponent[ModelMapper::class.java].transformResponse().getOrThrow()
+        val offerState = OfferUiState(
+            currentOfferIndex = 0,
+            lastOfferIndex = 0,
+            viewableItems = 1,
+            creativeCopy = persistentMapOf(),
+            breakpoints = persistentMapOf(),
+            customState = persistentMapOf(),
+        )
+        val component = LayoutVariantMarketingComponent(LayoutUiModelFactory())
+        val forwardedEvents = CopyOnWriteArrayList<LayoutContract.LayoutEvent>()
+        val isMeasureMode = mutableStateOf(true)
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                component.Render(
+                    model = LayoutSchemaUiModel.MarketingUiModel(preRenderMeasure = isMeasureMode.value),
+                    modifier = Modifier,
+                    isPressed = false,
+                    offerState = offerState,
+                    isDarkModeEnabled = false,
+                    breakpointIndex = 0,
+                    onEventSent = { forwardedEvents.add(it) },
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNode(hasText("Dismiss")).performClick()
+        composeTestRule.waitForIdle()
+        assertTrue("measurement copy must not forward events", forwardedEvents.isEmpty())
+
+        isMeasureMode.value = false
+        composeTestRule.waitForIdle()
+        assertTrue(
+            "switching to displayed copy must not drain queued measurement events",
+            forwardedEvents.none { it is LayoutContract.LayoutEvent.CloseSelected },
+        )
+
+        composeTestRule.onNode(hasText("Dismiss")).performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(
+            "displayed copy must propagate CloseSelected",
+            forwardedEvents.any { it is LayoutContract.LayoutEvent.CloseSelected },
+        )
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    private fun countingImageLoader(requestedUrls: MutableList<String>): ImageLoader {
+        val observer = Interceptor { chain ->
+            requestedUrls.add(chain.request.data.toString())
+            chain.proceed()
+        }
+        val engine = FakeImageLoaderEngine.Builder()
+            .default(ColorImage(color = Color.RED, width = 16, height = 16))
+            .build()
+        return ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components {
+                add(observer)
+                add(engine)
+            }
+            .build()
+    }
+
+    private fun buildCarouselSelectResponse(
+        slotCount: Int,
+        viewableItems: List<Int> = listOf(1),
+        slotSchemaJson: (Int) -> String,
+    ): SelectResponse {
+        val json = Json { ignoreUnknownKeys = true }
+        val baseJson = TestJsonLoader.loadJsonFromAssetsDirectory(
+            "CarouselDistributionComponent",
+            "EmbeddedCarouselUnequalOffers.json",
+        )
+        val baseResponse = json.decodeFromString<SelectResponse>(baseJson)
+        val outerLayoutOverride = if (viewableItems != listOf(1)) {
+            json.decodeFromString<LayoutSchemaModel>(
+                """{"type":"CarouselDistribution","node":{"viewableItems":[${viewableItems.joinToString(",")}],"peekThroughSize":[]}}""",
+            )
+        } else {
+            null
+        }
+        val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+            val plugin = selectPlugin.plugin ?: return@map selectPlugin
+            val config = plugin.config ?: return@map selectPlugin
+            val templateSlot = config.slots.first()
+            val slots = List(slotCount) { index ->
+                val schema = json.decodeFromString<LayoutSchemaModel>(slotSchemaJson(index))
+                templateSlot.copy(
+                    instanceGuid = "carousel-slot-$index",
+                    layoutVariant = templateSlot.layoutVariant?.copy(layoutVariantSchema = schema),
+                )
+            }
+            val updatedOuterLayout = outerLayoutOverride?.let { config.outerLayoutSchema?.copy(layout = it) }
+                ?: config.outerLayoutSchema
+            selectPlugin.copy(
+                plugin = plugin.copy(
+                    config = config.copy(
+                        outerLayoutSchema = updatedOuterLayout,
+                        slots = slots,
+                    ),
+                ),
+            )
+        }
+        return baseResponse.copy(plugins = updatedPlugins)
     }
 }

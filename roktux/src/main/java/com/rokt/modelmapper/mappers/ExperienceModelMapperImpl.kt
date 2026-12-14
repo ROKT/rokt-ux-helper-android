@@ -39,6 +39,7 @@ import com.rokt.modelmapper.uimodel.OfferImageModel
 import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.OptionsModel
 import com.rokt.modelmapper.uimodel.PaymentMethod
+import com.rokt.modelmapper.uimodel.PeekThroughSizeUiModel
 import com.rokt.modelmapper.uimodel.PlacementContextModel
 import com.rokt.modelmapper.uimodel.PluginModel
 import com.rokt.modelmapper.uimodel.ResponseOptionModel
@@ -121,14 +122,98 @@ class ExperienceModelMapperImpl(
 
     private fun SelectPluginLayout.toPluginModel(): PluginModel {
         val outer = config?.outerLayoutSchema
+        val pluginImageBudget = ImageNodeBudget()
+        val outerResult = outer?.layout?.let {
+            transformOuterLayoutSchemaModel(
+                layoutSchemaModel = it,
+                imageNodeBudget = pluginImageBudget,
+            )
+        }
+        val outerLayoutSchema = outerResult?.uiModel
+        val demand = outerResult?.distributionDemand ?: DistributionDemand.NONE
+        val rawSlots = config?.slots ?: emptyList()
+        val effectiveWindow = demand.simultaneousSlotWindow
+            .coerceAtLeast(1)
+            .coerceAtMost(rawSlots.size.coerceAtLeast(1))
+        val effectiveMultiplicity = demand.multiplicity.coerceAtLeast(1)
+        val windowImageCap = pluginImageBudget.remaining / effectiveMultiplicity
+        val windowBackgroundCap = pluginImageBudget.backgroundRemaining / effectiveMultiplicity
+        val windowCloseReserveCap =
+            (effectiveWindow.toLong() * MAX_CLOSE_BUTTON_IMAGE_NODES_PER_LAYOUT)
+                .coerceAtMost(MAX_CLOSE_BUTTON_IMAGE_NODES_PER_PLUGIN.toLong())
+                .toInt()
+        val windowCloseBackgroundReserveCap =
+            (effectiveWindow.toLong() * MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_LAYOUT)
+                .coerceAtMost(MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_PLUGIN.toLong())
+                .toInt()
+        val outerCloseReserveUsed = pluginImageBudget.closeButtonReserveUsed
+        val outerCloseBackgroundReserveUsed = pluginImageBudget.closeButtonBackgroundReserveUsed
+        val windowCloseReserveAvailable =
+            (windowCloseReserveCap - outerCloseReserveUsed).coerceAtLeast(0) / effectiveMultiplicity
+        val windowCloseBackgroundReserveAvailable =
+            (windowCloseBackgroundReserveCap - outerCloseBackgroundReserveUsed)
+                .coerceAtLeast(0) / effectiveMultiplicity
+        val perSlotCloseReserveCap =
+            (windowCloseReserveAvailable / effectiveWindow)
+                .coerceIn(1, MAX_CLOSE_BUTTON_IMAGE_NODES_PER_LAYOUT)
+        val perSlotCloseBackgroundReserveCap =
+            (windowCloseBackgroundReserveAvailable / effectiveWindow)
+                .coerceIn(1, MAX_CLOSE_BUTTON_BACKGROUND_IMAGE_NODES_PER_LAYOUT)
+        val slotImagesUsed = IntArray(rawSlots.size)
+        val slotCloseReserveUsed = IntArray(rawSlots.size)
+        val slotBackgroundImagesUsed = IntArray(rawSlots.size)
+        val slotCloseBackgroundReserveUsed = IntArray(rawSlots.size)
+        var windowImagesUsed = 0
+        var windowCloseReserveUsed = 0
+        var windowBackgroundImagesUsed = 0
+        var windowCloseBackgroundReserveUsed = 0
+        val slots = rawSlots.mapIndexed { index, slot ->
+            if (index >= effectiveWindow) {
+                val dropped = index - effectiveWindow
+                windowImagesUsed -= slotImagesUsed[dropped]
+                windowCloseReserveUsed -= slotCloseReserveUsed[dropped]
+                windowBackgroundImagesUsed -= slotBackgroundImagesUsed[dropped]
+                windowCloseBackgroundReserveUsed -= slotCloseBackgroundReserveUsed[dropped]
+            }
+            val slotImageLimit = (windowImageCap - windowImagesUsed).coerceAtLeast(0)
+            val windowCloseReserveRemaining =
+                (windowCloseReserveAvailable - windowCloseReserveUsed).coerceAtLeast(0)
+            val slotCloseReserveLimit = minOf(
+                perSlotCloseReserveCap,
+                windowCloseReserveRemaining,
+            )
+            val slotBackgroundLimit = (windowBackgroundCap - windowBackgroundImagesUsed).coerceAtLeast(0)
+            val windowCloseBackgroundReserveRemaining =
+                (windowCloseBackgroundReserveAvailable - windowCloseBackgroundReserveUsed).coerceAtLeast(0)
+            val slotCloseBackgroundReserveLimit = minOf(
+                perSlotCloseBackgroundReserveCap,
+                windowCloseBackgroundReserveRemaining,
+            )
+            val slotBudget = pluginImageBudget.fork(
+                childLimit = slotImageLimit,
+                childCloseButtonReserveLimit = slotCloseReserveLimit,
+                childBackgroundLimit = slotBackgroundLimit,
+                childCloseButtonBackgroundReserveLimit = slotCloseBackgroundReserveLimit,
+            )
+            slot.toSlotModel(slotBudget).also {
+                slotImagesUsed[index] = slotBudget.used
+                slotCloseReserveUsed[index] = slotBudget.closeButtonReserveUsed
+                slotBackgroundImagesUsed[index] = slotBudget.backgroundUsed
+                slotCloseBackgroundReserveUsed[index] = slotBudget.closeButtonBackgroundReserveUsed
+                windowImagesUsed += slotBudget.used
+                windowCloseReserveUsed += slotBudget.closeButtonReserveUsed
+                windowBackgroundImagesUsed += slotBudget.backgroundUsed
+                windowCloseBackgroundReserveUsed += slotBudget.closeButtonBackgroundReserveUsed
+            }
+        }.toImmutableList()
         return PluginModel(
             id = id.orEmpty(),
             name = name.orEmpty(),
             targetElementSelector = targetElementSelector.orEmpty(),
             instanceGuid = config?.instanceGuid.orEmpty(),
             token = config?.token.orEmpty(),
-            outerLayoutSchema = outer?.layout?.let { transformOuterLayoutSchemaModel(it) },
-            slots = (config?.slots ?: emptyList()).map { it.toSlotModel() }.toImmutableList(),
+            outerLayoutSchema = outerLayoutSchema,
+            slots = slots,
             breakpoint = outer?.breakpoints.buildBreakpoints(),
             settings = buildSettings(outer?.settings),
         )
@@ -150,13 +235,13 @@ class ExperienceModelMapperImpl(
         return breakpoints.toImmutableMap()
     }
 
-    private fun SelectSlot.toSlotModel(): SlotModel {
+    private fun SelectSlot.toSlotModel(imageNodeBudget: ImageNodeBudget): SlotModel {
         val offerModel = offer?.toOfferModel()
         return SlotModel(
             instanceGuid = instanceGuid.orEmpty(),
             token = token.orEmpty(),
             offer = offerModel,
-            layoutVariant = layoutVariant?.toLayoutVariantModel(offerModel),
+            layoutVariant = layoutVariant?.toLayoutVariantModel(offerModel, imageNodeBudget),
         )
     }
 
@@ -317,9 +402,11 @@ class ExperienceModelMapperImpl(
         },
     )
 
-    private fun SelectLayoutVariant.toLayoutVariantModel(offerModel: OfferModel?): LayoutVariantModel {
+    private fun SelectLayoutVariant.toLayoutVariantModel(
+        offerModel: OfferModel?,
+        imageNodeBudget: ImageNodeBudget,
+    ): LayoutVariantModel {
         nextCatalogDropdownAttributeIndex = 0
-        val imageNodeBudget = ImageNodeBudget()
         return LayoutVariantModel(
             layoutVariantId = layoutVariantId.orEmpty(),
             moduleName = moduleName.orEmpty(),
@@ -335,13 +422,16 @@ class ExperienceModelMapperImpl(
         )
     }
 
-    private fun transformOuterLayoutSchemaModel(layoutSchemaModel: LayoutSchemaModel): LayoutSchemaUiModel? {
+    private fun transformOuterLayoutSchemaModel(
+        layoutSchemaModel: LayoutSchemaModel,
+        imageNodeBudget: ImageNodeBudget,
+    ): MappedNode {
         nextCatalogDropdownAttributeIndex = 0
         return transformLayoutSchemaModel(
             layoutSchemaModel = layoutSchemaModel,
             allowDistribution = true,
-            imageNodeBudget = ImageNodeBudget(),
-        ).uiModel
+            imageNodeBudget = imageNodeBudget,
+        )
     }
 
     private fun transformLayoutSchemaModel(
@@ -518,11 +608,24 @@ class ExperienceModelMapperImpl(
                             allowCloseButtonReserve = scope.allowCloseButtonReserve,
                         )
                     }
+                    val collectionDemand = when (frame.node) {
+                        is LayoutSchemaModel.CatalogStackedCollection -> combineDistributionDemands(mappedChildren)
+
+                        is LayoutSchemaModel.CatalogCombinedCollection -> DistributionDemand(
+                            simultaneousSlotWindow = mappedChildren.maxOfOrNull {
+                                it.distributionDemand.simultaneousSlotWindow
+                            } ?: 0,
+                            multiplicity = mappedChildren.maxOfOrNull { it.distributionDemand.multiplicity } ?: 0,
+                        )
+
+                        else -> DistributionDemand.NONE
+                    }
                     valueStack.addLast(
                         MappedNode(
                             uiModel = uiModel,
                             stackedCost = stackedCost,
                             maxRelativeDepth = maxRelativeDepth,
+                            distributionDemand = collectionDemand,
                         ),
                     )
                 }
@@ -548,6 +651,10 @@ class ExperienceModelMapperImpl(
                             uiModel = uiModel,
                             stackedCost = totalCost,
                             maxRelativeDepth = maxRelativeDepth,
+                            distributionDemand = combineDistributionDemands(mappedChildren),
+                            exclusiveKey = frame.node.exclusiveBudgetKey().takeIf {
+                                frame.node.node.transition?.outTransition.isNullOrEmpty()
+                            },
                         ),
                     )
                 }
@@ -572,6 +679,7 @@ class ExperienceModelMapperImpl(
                             uiModel = uiModel,
                             stackedCost = totalCost,
                             maxRelativeDepth = maxRelativeDepth,
+                            distributionDemand = combineDistributionDemands(mappedChildren),
                         ),
                     )
                 }
@@ -634,21 +742,40 @@ class ExperienceModelMapperImpl(
             is LayoutSchemaModel.OneByOneDistribution -> {
                 require(allowDistribution) { "OneByOneDistribution is only allowed in outer layout" }
                 valueStack.addLast(
-                    MappedNode(uiModel = transformOneByOneDistribution(node, imageNodeBudget), stackedCost = 0),
+                    MappedNode(
+                        uiModel = transformOneByOneDistribution(node, imageNodeBudget),
+                        stackedCost = 0,
+                        distributionDemand = DistributionDemand(simultaneousSlotWindow = 1, multiplicity = 1),
+                    ),
                 )
             }
 
             is LayoutSchemaModel.GroupedDistribution -> {
                 require(allowDistribution) { "GroupedDistribution is only allowed in outer layout" }
+                val mapped = transformGroupedDistribution(node, imageNodeBudget)
+                val maxViewable = mapped.viewableItems.maxOrNull()?.coerceAtLeast(1) ?: 1
                 valueStack.addLast(
-                    MappedNode(uiModel = transformGroupedDistribution(node, imageNodeBudget), stackedCost = 0),
+                    MappedNode(
+                        uiModel = mapped,
+                        stackedCost = 0,
+                        distributionDemand = DistributionDemand(simultaneousSlotWindow = maxViewable, multiplicity = 1),
+                    ),
                 )
             }
 
             is LayoutSchemaModel.CarouselDistribution -> {
                 require(allowDistribution) { "CarouselDistribution is only allowed in outer layout" }
+                val mapped = transformCarouselDistribution(node, imageNodeBudget)
+                val simultaneousPages = carouselSimultaneousPageWindow(mapped)
                 valueStack.addLast(
-                    MappedNode(uiModel = transformCarouselDistribution(node, imageNodeBudget), stackedCost = 0),
+                    MappedNode(
+                        uiModel = mapped,
+                        stackedCost = 0,
+                        distributionDemand = DistributionDemand(
+                            simultaneousSlotWindow = simultaneousPages,
+                            multiplicity = 1,
+                        ),
+                    ),
                 )
             }
 
@@ -1119,10 +1246,92 @@ class ExperienceModelMapperImpl(
 
     private class PluginLayoutBudgetExceededException(message: String) : IllegalArgumentException(message)
 
+    private data class DistributionDemand(val simultaneousSlotWindow: Int = 0, val multiplicity: Int = 0) {
+        companion object {
+            val NONE = DistributionDemand()
+        }
+    }
+
+    private fun combineDistributionDemands(children: List<MappedNode>): DistributionDemand {
+        var maxWindow = 0
+        var unscopedMultiplicity = 0
+        val axisBranchMultiplicity = mutableMapOf<String, MutableMap<String, Int>>()
+        val breakpointIsMultiplicity = mutableMapOf<String, Int>()
+        val breakpointIsNotMultiplicity = mutableMapOf<String, Int>()
+
+        for (child in children) {
+            val demand = child.distributionDemand
+            if (demand.multiplicity <= 0) continue
+            maxWindow = maxOf(maxWindow, demand.simultaneousSlotWindow)
+            val key = child.exclusiveKey
+            when {
+                key == null -> {
+                    unscopedMultiplicity = saturatingAddMultiplicity(unscopedMultiplicity, demand.multiplicity)
+                }
+
+                key.axis == "breakpoint" -> {
+                    val isNegated = key.branch.startsWith("isNot:")
+                    val value = key.branch.substringAfter(':', missingDelimiterValue = key.branch)
+                    val target = if (isNegated) breakpointIsNotMultiplicity else breakpointIsMultiplicity
+                    target[value] = saturatingAddMultiplicity(target[value] ?: 0, demand.multiplicity)
+                }
+
+                else -> {
+                    val branches = axisBranchMultiplicity.getOrPut(key.axis) { mutableMapOf() }
+                    branches[key.branch] = saturatingAddMultiplicity(branches[key.branch] ?: 0, demand.multiplicity)
+                }
+            }
+        }
+
+        var totalMultiplicity = unscopedMultiplicity
+        if (breakpointIsMultiplicity.isNotEmpty() || breakpointIsNotMultiplicity.isNotEmpty()) {
+            val totalIsNot = breakpointIsNotMultiplicity.values.sumOf { it.toLong() }
+            val knownValues = breakpointIsMultiplicity.keys + breakpointIsNotMultiplicity.keys
+            val breakpointMax = maxOf(
+                totalIsNot.coerceAtMost((MAX_IMAGE_NODES_PER_LAYOUT + 1).toLong()).toInt(),
+                knownValues.maxOfOrNull { breakpoint ->
+                    val isCount = (breakpointIsMultiplicity[breakpoint] ?: 0).toLong()
+                    val otherIsNotCount = totalIsNot - (breakpointIsNotMultiplicity[breakpoint] ?: 0).toLong()
+                    (isCount + otherIsNotCount).coerceAtMost((MAX_IMAGE_NODES_PER_LAYOUT + 1).toLong()).toInt()
+                } ?: 0,
+            )
+            totalMultiplicity = saturatingAddMultiplicity(totalMultiplicity, breakpointMax)
+        }
+        for (branches in axisBranchMultiplicity.values) {
+            val axisMax = branches.values.maxOrNull() ?: 0
+            totalMultiplicity = saturatingAddMultiplicity(totalMultiplicity, axisMax)
+        }
+        return DistributionDemand(simultaneousSlotWindow = maxWindow, multiplicity = totalMultiplicity)
+    }
+
+    private fun saturatingAddMultiplicity(a: Int, b: Int): Int =
+        (a.toLong() + b.toLong()).coerceAtMost((MAX_IMAGE_NODES_PER_LAYOUT + 1).toLong()).toInt()
+
+    private fun carouselSimultaneousPageWindow(carousel: LayoutSchemaUiModel.CarouselDistributionUiModel): Int {
+        val breakpointCount = maxOf(carousel.viewableItems.size, carousel.peekThroughSizeUiModel.size).coerceAtLeast(1)
+        var maxPages = 2
+        for (index in 0 until breakpointCount) {
+            val viewable = (carousel.viewableItems.getOrNull(index) ?: carousel.viewableItems.lastOrNull() ?: 1)
+                .coerceAtLeast(1)
+            val peek = carousel.peekThroughSizeUiModel.getOrNull(index)
+                ?: carousel.peekThroughSizeUiModel.lastOrNull()
+            val extraPages = when (peek) {
+                null -> 1
+                is PeekThroughSizeUiModel.Fixed -> if (peek.value > 0f) 2 else 1
+                is PeekThroughSizeUiModel.Percentage -> if (peek.value > 0f) 3 else 1
+            }
+            val pages = (viewable.toLong() + extraPages).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            maxPages = maxOf(maxPages, pages)
+        }
+        return maxPages
+    }
+
     private data class MappedNode(
         val uiModel: LayoutSchemaUiModel?,
         val stackedCost: Int,
         val maxRelativeDepth: Int = 0,
+        val distributionDemand: DistributionDemand = DistributionDemand.NONE,
+        val exclusiveKey: ExclusiveWhenKey? = null,
     )
 
     private class IdentityNodeKey(private val node: LayoutSchemaModel) {
