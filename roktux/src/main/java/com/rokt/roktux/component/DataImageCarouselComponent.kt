@@ -46,6 +46,9 @@ import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal fun boundedCarouselPage(page: Int, pageCount: Int): Int? =
+    if (pageCount > 0) page.coerceIn(0, pageCount - 1) else null
+
 @OptIn(ExperimentalComposeUiApi::class)
 internal class DataImageCarouselComponent(
     private val factory: LayoutUiModelFactory,
@@ -131,16 +134,18 @@ internal class DataImageCarouselComponent(
                         if (model.duration > 0) {
                             while (true) {
                                 delay(model.duration)
-                                val pagePosition = if (pagerState.currentPage == pagerState.pageCount - 1) {
-                                    0
-                                } else {
-                                    pagerState.currentPage + 1
-                                }
+                                val count = pagerState.pageCount
+                                val current = boundedCarouselPage(pagerState.currentPage, count) ?: break
+                                val pagePosition = if (current == count - 1) 0 else current + 1
                                 pagerState.scrollToPage(pagePosition)
+                                val selectedPage = boundedCarouselPage(
+                                    page = pagerState.currentPage,
+                                    pageCount = pagerState.pageCount,
+                                ) ?: break
                                 onEventSent(
                                     LayoutContract.LayoutEvent.SetCustomState(
                                         model.customStateKey,
-                                        pagePosition + 1,
+                                        selectedPage + 1,
                                     ),
                                 )
                             }
@@ -157,7 +162,7 @@ internal class DataImageCarouselComponent(
                         snapAnimationSpec = tween(),
                     ),
                     userScrollEnabled = false,
-                ) { page ->
+                ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
