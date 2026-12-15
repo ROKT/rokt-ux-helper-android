@@ -4,7 +4,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -111,7 +110,9 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
             onStatusChange = { status -> validationStatus = status },
         )
 
-        Column(
+        BoundedScrollColumn(
+            arrangement = rootContainer.verticalArrangement,
+            alignment = BiasAlignment.Horizontal(rootContainer.alignmentBias),
             modifier = modifierFactory
                 .createModifier(
                     modifierPropertiesList = model.ownModifiers,
@@ -122,8 +123,6 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
                     offerState = offerState,
                 )
                 .then(modifier),
-            horizontalAlignment = BiasAlignment.Horizontal(rootContainer.alignmentBias),
-            verticalArrangement = rootContainer.verticalArrangement,
         ) {
             Box(
                 modifier = Modifier.onGloballyPositioned { coordinates ->
@@ -423,7 +422,9 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
             baseProperties = resolvedStyle.baseStyle?.containerProperties,
         )
 
-        Column(
+        BoundedScrollColumn(
+            arrangement = container.verticalArrangement,
+            alignment = BiasAlignment.Horizontal(container.alignmentBias),
             modifier = modifierFactory
                 .createModifier(
                     modifierPropertiesList = style?.ownModifiers,
@@ -436,8 +437,6 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
                     borderCornerRadiusMode = borderCornerRadiusMode,
                 )
                 .then(modifier),
-            horizontalAlignment = BiasAlignment.Horizontal(container.alignmentBias),
-            verticalArrangement = container.verticalArrangement,
         ) {
             model.catalogItemGroup?.attributes?.getOrNull(model.attributeIndex)?.options.orEmpty()
                 .forEachIndexed { index, option ->

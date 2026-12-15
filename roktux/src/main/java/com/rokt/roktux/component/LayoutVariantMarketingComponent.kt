@@ -1,6 +1,6 @@
 package com.rokt.roktux.component
 
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -8,6 +8,7 @@ import androidx.compose.runtime.RememberObserver
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
@@ -132,7 +133,9 @@ internal class LayoutVariantMarketingComponent(private val factory: LayoutUiMode
             }
 
             is BaseContract.BaseViewState.Success -> {
-                Column(
+                BoundedScrollColumn(
+                    arrangement = Arrangement.Top,
+                    alignment = Alignment.Start,
                     modifier = modifier.semantics {
                         isTraversalGroup = true
                     },

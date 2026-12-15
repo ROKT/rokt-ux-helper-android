@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -23,15 +24,21 @@ import com.rokt.core.testutils.annotations.DCUI_COMPONENT_TAG
 import com.rokt.core.testutils.annotations.DcuiConfig
 import com.rokt.core.testutils.annotations.DcuiNodeJson
 import com.rokt.core.testutils.annotations.DcuiOfferJson
+import com.rokt.roktux.RoktLayout
+import com.rokt.roktux.RoktUxConfig
 import com.rokt.roktux.event.RoktUserInteractionAction
 import com.rokt.roktux.event.RoktUserInteractionContext
 import com.rokt.roktux.testutil.BaseDcuiEspressoTest
 import com.rokt.roktux.validation.ValidationCoordinator
 import com.rokt.roktux.viewmodel.layout.LayoutContract
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import org.assertj.core.api.Assertions.assertThat
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(AndroidJUnit4::class)
 class CatalogDropdownComponentTest : BaseDcuiEspressoTest() {
@@ -227,5 +234,358 @@ class CatalogDropdownComponentTest : BaseDcuiEspressoTest() {
         composeTestRule.runOnIdle {
             assertThat(validationCoordinator.validate("dropDownSelection")).isTrue()
         }
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun testCatalogDropdownInStretchRowWithOversizedHeadDoesNotCrash() {
+        val tallPlaceholder = (1..2_000).joinToString("\n") { "A" }
+        val offerLayoutJson = """
+            {
+              "type": "Row",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "width": { "type": "fixed", "value": 100 } },
+                          "container": { "alignItems": "stretch" }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "CatalogDropdown",
+                    "node": {
+                      "a11yLabel": "Select option",
+                      "placeholderValue": ${JSONObject.quote(tallPlaceholder)},
+                      "unavailableValue": "Unavailable",
+                      "styles": {
+                        "elements": {
+                          "own": [
+                            {
+                              "default": {
+                                "dimension": {
+                                  "width": { "type": "fixed", "value": 100 },
+                                  "height": { "type": "fit", "value": "wrap-content" }
+                                }
+                              }
+                            }
+                          ],
+                          "head": [
+                            {
+                              "default": {
+                                "border": {
+                                  "borderColor": { "light": "#1a5fb4" },
+                                  "borderStyle": "solid",
+                                  "borderWidth": "1",
+                                  "borderRadius": 6
+                                },
+                                "dimension": {
+                                  "width": { "type": "fit", "value": "fit-width" },
+                                  "height": { "type": "fit", "value": "wrap-content" }
+                                },
+                                "text": { "fontSize": 40 }
+                              }
+                            }
+                          ],
+                          "icon": [
+                            {
+                              "default": {
+                                "text": { "fontSize": 16 }
+                              }
+                            }
+                          ],
+                          "optionList": [
+                            {
+                              "default": {
+                                "dimension": {
+                                  "width": { "type": "fit", "value": "fit-width" },
+                                  "height": { "type": "fit", "value": "wrap-content" }
+                                }
+                              }
+                            }
+                          ],
+                          "option": [
+                            {
+                              "default": {
+                                "dimension": {
+                                  "width": { "type": "fit", "value": "fit-width" },
+                                  "height": { "type": "fixed", "value": 36 }
+                                },
+                                "text": { "fontSize": 14 }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val experienceJson = stretchCatalogDropdownExperienceJson(
+            offerLayoutJson = offerLayoutJson,
+            optionLabels = listOf("Option A", "Option B"),
+        )
+        val dispatcher = UnconfinedTestDispatcher()
+
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = experienceJson,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder().build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+
+        composeTestRule.onNodeWithContentDescription("Select option").assertExists()
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun testCatalogDropdownOptionListWithOversizedOptionDoesNotCrash() {
+        val tallOption = (1..2_000).joinToString("\n") { "A" }
+        val offerLayoutJson = """
+            {
+              "type": "Row",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "dimension": { "width": { "type": "fixed", "value": 220 } },
+                          "container": { "alignItems": "stretch" }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "CatalogDropdown",
+                    "node": {
+                      "a11yLabel": "Select option",
+                      "placeholderValue": "Select option",
+                      "unavailableValue": "Unavailable",
+                      "styles": {
+                        "elements": {
+                          "own": [
+                            {
+                              "default": {
+                                "dimension": {
+                                  "width": { "type": "fixed", "value": 220 },
+                                  "height": { "type": "fit", "value": "wrap-content" }
+                                }
+                              }
+                            }
+                          ],
+                          "head": [
+                            {
+                              "default": {
+                                "dimension": {
+                                  "width": { "type": "fit", "value": "fit-width" },
+                                  "height": { "type": "fixed", "value": 44 }
+                                },
+                                "text": { "fontSize": 14 }
+                              }
+                            }
+                          ],
+                          "icon": [
+                            {
+                              "default": {
+                                "text": { "fontSize": 16 }
+                              }
+                            }
+                          ],
+                          "optionList": [
+                            {
+                              "default": {
+                                "border": {
+                                  "borderColor": { "light": "#d1d5db" },
+                                  "borderStyle": "solid",
+                                  "borderWidth": "1",
+                                  "borderRadius": 6
+                                },
+                                "dimension": {
+                                  "width": { "type": "fit", "value": "fit-width" },
+                                  "height": { "type": "fit", "value": "wrap-content" }
+                                }
+                              }
+                            }
+                          ],
+                          "option": [
+                            {
+                              "default": {
+                                "border": {
+                                  "borderColor": { "light": "#d1d5db" },
+                                  "borderStyle": "solid",
+                                  "borderWidth": "1",
+                                  "borderRadius": 4
+                                },
+                                "dimension": {
+                                  "width": { "type": "fit", "value": "fit-width" },
+                                  "height": { "type": "fit", "value": "wrap-content" }
+                                },
+                                "text": { "fontSize": 40 }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val experienceJson = stretchCatalogDropdownExperienceJson(
+            offerLayoutJson = offerLayoutJson,
+            optionLabels = listOf(tallOption, "Short option"),
+        )
+        val dispatcher = UnconfinedTestDispatcher()
+
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = experienceJson,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder().build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+
+        composeTestRule.onNodeWithText("Select option").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Short option").assertExists()
+    }
+
+    private fun stretchCatalogDropdownExperienceJson(
+        offerLayoutJson: String,
+        optionLabels: List<String>,
+    ): String {
+        val outerLayoutJson = """
+            {
+              "breakpoints": { "default": 0 },
+              "display": "EMBEDDED",
+              "settings": { "closeOnComplete": true },
+              "layout": {
+                "type": "OneByOneDistribution",
+                "node": {
+                  "transition": { "type": "FadeInOut", "settings": { "duration": 0 } }
+                }
+              }
+            }
+        """.trimIndent()
+        val catalogItemsJson = optionLabels.indices.joinToString(",") { index ->
+            val itemId = "catalog-item-${index + 1}"
+            """
+            {
+              "images": {},
+              "instance_guid": "catalog-instance-guid-${index + 1}",
+              "cart_item_id": "cart-item-${index + 1}",
+              "catalog_item_id": "$itemId",
+              "title": "Item ${index + 1}",
+              "description": "Option ${index + 1}",
+              "price": 10.0,
+              "original_price": 10.0,
+              "original_price_formatted": "10.00 USD",
+              "currency": "USD",
+              "signal_type": "SignalResponse",
+              "url": "https://example.com/products/${index + 1}",
+              "min_item_count": 0,
+              "max_item_count": 1,
+              "pre_selected_quantity": 0,
+              "provider_data": "{}",
+              "url_behavior": "External",
+              "linked_product_id": "linked-product-${index + 1}",
+              "quantity_must_be_synchronized": false,
+              "positive_response_text": "Buy Now",
+              "negative_response_text": "Decline Offer",
+              "price_formatted": "10.00 USD",
+              "inventory_status": "InStock",
+              "token": "test"
+            }
+            """.trimIndent()
+        }
+        val itemIdsJson = optionLabels.indices.joinToString(",") { index ->
+            "\"catalog-item-${index + 1}\""
+        }
+        val optionsJson = optionLabels.mapIndexed { index, label ->
+            """
+            {
+              "label": ${JSONObject.quote(label)},
+              "catalog_item_ids": ["catalog-item-${index + 1}"],
+              "metadata": {}
+            }
+            """.trimIndent()
+        }.joinToString(",")
+        return """
+            {
+              "session_id": "",
+              "session_token": { "token": "token", "expires_at": 0 },
+              "page_instance_guid": "",
+              "page_context": {
+                "rokt_tag_id": "",
+                "page_instance_guid": "",
+                "token": "page_token"
+              },
+              "plugins": [
+                {
+                  "plugin": {
+                    "id": "dropdown-stretch-test",
+                    "name": "Dropdown Stretch Test",
+                    "target_element_selector": "Location1",
+                    "config": {
+                      "instance_guid": "dropdown-stretch-instance",
+                      "token": "token",
+                      "outer_layout_schema": ${JSONObject.quote(outerLayoutJson)},
+                      "slots": [
+                        {
+                          "instance_guid": "dropdown-slot-1",
+                          "token": "token",
+                          "layout_variant": {
+                            "layout_variant_id": "dropdown-layout-1",
+                            "module_name": "standard-marketing",
+                            "layout_variant_schema": ${JSONObject.quote(offerLayoutJson)}
+                          },
+                          "offer": {
+                            "campaign_id": "dropdown-campaign-1",
+                            "creative": {
+                              "referral_creative_id": "dropdown-creative-1",
+                              "instance_guid": "dropdown-creative-guid-1",
+                              "token": "token"
+                            },
+                            "catalog_items": [$catalogItemsJson],
+                            "catalog_item_group": {
+                              "group_id": "variation-group-1",
+                              "catalog_item_ids": [$itemIdsJson],
+                              "attributes": [
+                                {
+                                  "attribute_id": "title",
+                                  "label": "Select option",
+                                  "options": [$optionsJson],
+                                  "metadata": {}
+                                }
+                              ],
+                              "metadata": {}
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
     }
 }
