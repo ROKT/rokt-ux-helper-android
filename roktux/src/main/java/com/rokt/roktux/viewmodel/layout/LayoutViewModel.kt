@@ -515,7 +515,12 @@ internal class LayoutViewModel(
     }
 
     private fun handleNextOfferLoaded(offerIndex: Int) {
-        for (id in offerIndex until offerIndex + viewableItems.get()) {
+        if (offerIndex !in pluginModel.slots.indices) return
+        val endIndex = minOf(
+            offerIndex.toLong() + viewableItems.get().coerceAtLeast(0).toLong(),
+            pluginModel.slots.size.toLong(),
+        ).toInt()
+        for (id in offerIndex until endIndex) {
             // slot impression
             handlePlatformEvent(
                 RoktPlatformEvent(

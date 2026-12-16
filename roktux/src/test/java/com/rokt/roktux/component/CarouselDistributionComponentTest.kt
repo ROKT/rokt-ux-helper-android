@@ -4,6 +4,7 @@ import android.graphics.Color
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
@@ -54,6 +55,8 @@ import com.rokt.roktux.RoktUxConfig
 import com.rokt.roktux.di.layout.LayoutComponent
 import com.rokt.roktux.di.layout.LocalFontFamilyProvider
 import com.rokt.roktux.di.layout.LocalLayoutComponent
+import com.rokt.roktux.event.EventType
+import com.rokt.roktux.event.RoktPlatformEvent
 import com.rokt.roktux.event.RoktUxEvent
 import com.rokt.roktux.imagehandler.ImageLoaderStrategy
 import com.rokt.roktux.testutil.BaseDcuiEspressoTest
@@ -124,7 +127,115 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
     fun `page width divides the padded viewport and rounds down`() {
         assertEquals(240, carouselPageWidth(800 - 320, 2))
         assertEquals(26, carouselPageWidth(80, 3))
+        assertEquals(1, carouselPageWidth(2, 3))
+        assertEquals(1, carouselPageWidth(1, 3))
         assertEquals(0, carouselPageWidth(0, 2))
+        assertEquals(0, carouselPageWidth(-10, 2))
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `zero-width carousel skips subcomposition and narrow carousel stays within image budget`() {
+        val zeroWidthUrls = CopyOnWriteArrayList<String>()
+        val zeroWidthLoader = countingImageLoader(zeroWidthUrls)
+        val zeroWidthImpressions = CopyOnWriteArrayList<RoktPlatformEvent>()
+        val zeroWidthBoxWidth = mutableStateOf(0.dp)
+        val narrowUrls = CopyOnWriteArrayList<String>()
+        val narrowLoader = countingImageLoader(narrowUrls)
+        val narrowImpressions = CopyOnWriteArrayList<RoktPlatformEvent>()
+        val zeroWidthResponse = buildCarouselSelectResponse(slotCount = 4, viewableItems = listOf(3)) { index ->
+            val images = List(4) { imageIndex ->
+                """{"type":"StaticImage","node":{"url":{"light":"https://example.com/zero-slot-$index-img-$imageIndex.png"},"styles":{"elements":{"own":[{"default":{"image":{"scale":"crop"}}}]}}}}"""
+            }
+            """{"type":"Column","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[${images.joinToString(",")}]}}"""
+        }
+        val zeroWidthPluginGuid = requireNotNull(
+            zeroWidthResponse.plugins?.firstOrNull()?.plugin?.config?.instanceGuid,
+        )
+        val narrowResponse = buildCarouselSelectResponse(slotCount = 12, viewableItems = listOf(3)) { index ->
+            val images = List(4) { imageIndex ->
+                """{"type":"StaticImage","node":{"url":{"light":"https://example.com/narrow-slot-$index-img-$imageIndex.png"},"styles":{"elements":{"own":[{"default":{"image":{"scale":"crop"},"dimension":{"width":{"type":"fixed","value":64},"height":{"type":"fixed","value":64}}}}]}}}}"""
+            }
+            """{"type":"Column","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[${images.joinToString(",")}]}}"""
+        }
+
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                Box(Modifier.width(zeroWidthBoxWidth.value)) {
+                    RoktLayout(
+                        experienceResponse = null,
+                        parsedExperienceResponse = zeroWidthResponse,
+                        location = "Location1",
+                        roktUxConfig = RoktUxConfig.builder()
+                            .imageHandlingStrategy(ImageLoaderStrategy(zeroWidthLoader))
+                            .build(),
+                        mainDispatcher = dispatcher,
+                        ioDispatcher = dispatcher,
+                        onPlatformEvent = { wrapper ->
+                            zeroWidthImpressions.addAll(
+                                wrapper.events.filter { it.eventType == EventType.SignalImpression },
+                            )
+                        },
+                    )
+                }
+                Box(Modifier.width(2.dp)) {
+                    RoktLayout(
+                        experienceResponse = null,
+                        parsedExperienceResponse = narrowResponse,
+                        location = "Location1",
+                        roktUxConfig = RoktUxConfig.builder()
+                            .imageHandlingStrategy(ImageLoaderStrategy(narrowLoader))
+                            .build(),
+                        mainDispatcher = dispatcher,
+                        ioDispatcher = dispatcher,
+                        onPlatformEvent = { wrapper ->
+                            narrowImpressions.addAll(
+                                wrapper.events.filter { it.eventType == EventType.SignalImpression },
+                            )
+                        },
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        assertEquals(0, zeroWidthUrls.size)
+        assertTrue(
+            "zero-width carousel must not emit impressions before composing a page",
+            zeroWidthImpressions.isEmpty(),
+        )
+        composeTestRule.onAllNodes(hasScrollToIndexAction()).assertCountEquals(1)
+        assertTrue(
+            "narrow carousel should still compose and load its first page",
+            narrowUrls.any { it == "https://example.com/narrow-slot-0-img-0.png" },
+        )
+        assertTrue(
+            "narrow carousel composed ${narrowUrls.toSet().size} distinct images, exceeding budget $MAX_IMAGE_NODES_PER_LAYOUT",
+            narrowUrls.toSet().size <= MAX_IMAGE_NODES_PER_LAYOUT,
+        )
+        assertTrue(
+            "narrow carousel pager should not load images from tail slots outside the viewport window",
+            narrowUrls.none { it.startsWith("https://example.com/narrow-slot-11-") },
+        )
+
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToIndex(10)
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodes(hasScrollToIndexAction()).assertCountEquals(1)
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            narrowImpressions.any { it.parentGuid == "carousel-slot-10" } &&
+                narrowImpressions.any { it.parentGuid == "carousel-slot-11" }
+        }
+
+        composeTestRule.runOnIdle {
+            zeroWidthBoxWidth.value = 100.dp
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onAllNodes(hasScrollToIndexAction()).assertCountEquals(2)
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            zeroWidthImpressions.any { it.parentGuid == zeroWidthPluginGuid }
+        }
     }
 
     @Test

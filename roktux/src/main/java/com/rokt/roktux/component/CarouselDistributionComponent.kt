@@ -63,6 +63,7 @@ internal class CarouselDistributionComponent(
     ) {
         val pagerState = rememberPagerState { offerState.lastOfferIndex + 1 }
         var canScroll by remember { mutableStateOf(true) }
+        var hasComposedPager by remember { mutableStateOf(false) }
         val focusManager = LocalFocusManager.current
         val focusRequester = remember { FocusRequester() }
         val coroutineScope = rememberCoroutineScope()
@@ -77,13 +78,15 @@ internal class CarouselDistributionComponent(
             index = breakpointIndex,
             isPressed = isPressed,
         )
-        LaunchedEffect(pagerState) {
-            snapshotFlow { pagerState.currentPage }.collect { page ->
-                onEventSent(
-                    LayoutContract.LayoutEvent.LayoutVariantSwiped(
-                        page,
-                    ),
-                )
+        LaunchedEffect(pagerState, hasComposedPager) {
+            if (hasComposedPager) {
+                snapshotFlow { pagerState.currentPage }.collect { page ->
+                    onEventSent(
+                        LayoutContract.LayoutEvent.LayoutVariantSwiped(
+                            page,
+                        ),
+                    )
+                }
             }
         }
         LaunchedEffect(key1 = offerState.targetOfferIndex) {
@@ -140,7 +143,11 @@ internal class CarouselDistributionComponent(
                 )
                 val totalHorizontalPadding = contentPadding.calculateStartPadding(layoutDirection).roundToPx() +
                     contentPadding.calculateEndPadding(layoutDirection).roundToPx()
-                val pageWidth = carouselPageWidth(constraints.maxWidth - totalHorizontalPadding, viewableItems)
+                val availableSpace = constraints.maxWidth - totalHorizontalPadding
+                if (availableSpace <= 0) {
+                    return@SubcomposeLayout layout(constraints.minWidth, constraints.minHeight) {}
+                }
+                val pageWidth = carouselPageWidth(availableSpace, viewableItems)
                 val preMeasureConstraints = constraints.carouselPageProbeConstraints(pageWidth)
 
                 var tallestPageHeight = 0
@@ -162,6 +169,9 @@ internal class CarouselDistributionComponent(
 
                 val equalizedHeight = tallestPageHeight
                 val probeBudgetExhausted = probeImageBudget.hasOmittedImages
+                if (!hasComposedPager) {
+                    hasComposedPager = true
+                }
                 val pagerPlaceable = subcompose(pagerState) {
                     HorizontalPager(
                         verticalAlignment = BiasAlignment.Vertical(
@@ -213,10 +223,12 @@ internal class CarouselDistributionComponent(
                     pagerPlaceable.placeRelative(0, 0)
                 }
             }
-            LaunchedEffect(key1 = Unit) {
-                onEventSent(
-                    LayoutContract.LayoutEvent.FirstOfferLoaded,
-                )
+            LaunchedEffect(key1 = hasComposedPager) {
+                if (hasComposedPager) {
+                    onEventSent(
+                        LayoutContract.LayoutEvent.FirstOfferLoaded,
+                    )
+                }
             }
         }
     }
@@ -281,12 +293,13 @@ internal fun Constraints.carouselPageProbeConstraints(pageWidth: Int): Constrain
     copy(minWidth = pageWidth, maxWidth = pageWidth, minHeight = 0)
 
 // Match the pager's sizing: padding reduces the viewport, and spacing separates pages after sizing.
+// Keep positive viewports at least 1 px wide so HorizontalPager never enters a zero-stride fill loop.
 internal fun carouselPageWidth(availableSpace: Int, viewableItems: Int): Int =
-    availableSpace.coerceAtLeast(0) / viewableItems
+    if (availableSpace <= 0) 0 else (availableSpace / viewableItems).coerceAtLeast(1)
 
 private fun carouselPageSize(viewableItems: Int) = object : PageSize {
     override fun Density.calculateMainAxisPageSize(availableSpace: Int, pageSpacing: Int): Int =
-        carouselPageWidth(availableSpace, viewableItems)
+        carouselPageWidth(availableSpace, viewableItems).coerceAtLeast(1)
 }
 
 private fun getAccessibilityDescription(offerState: OfferUiState): String = ACCESSIBILITY_READOUT_TEXT.format(
