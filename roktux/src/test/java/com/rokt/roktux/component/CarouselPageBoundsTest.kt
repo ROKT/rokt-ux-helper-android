@@ -163,9 +163,10 @@ class CarouselPageBoundsTest {
                 .size == 1
         }
 
-        // Advance past the autoplay tick while layout is deferred so scrollToPage(1) suspends
-        // waiting for first layout with the pre-shrink destination already computed.
-        composeTestRule.mainClock.advanceTimeBy(150L)
+        // Advance past the initial load-wait timeout and autoplay tick while layout is deferred so
+        // scrollToPage(1) suspends waiting for first layout with the pre-shrink destination
+        // already computed.
+        composeTestRule.mainClock.advanceTimeBy(5_150L)
         composeTestRule.mainClock.advanceTimeByFrame()
         assertEquals(
             listOf(1),

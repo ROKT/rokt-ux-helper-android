@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.Immutable
 import coil3.ImageLoader
 import coil3.intercept.Interceptor
+import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
 import coil3.request.Disposable
@@ -43,6 +44,10 @@ private object RejectLayoutImage : Interceptor {
         ErrorResult(null, chain.request, IllegalArgumentException("Unsupported layout image source"))
 }
 
+private fun boundedSdkMemoryCache(): MemoryCache = MemoryCache.Builder()
+    .maxSizeBytes(DecodedImageBudget.DEFAULT_MAX_BYTES)
+    .build()
+
 @Immutable
 interface ImageHandlingStrategy {
     fun getImageLoader(context: Context): ImageLoader
@@ -52,6 +57,7 @@ interface ImageHandlingStrategy {
 class NetworkStrategy : ImageHandlingStrategy {
     override fun getImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
         .diskCachePolicy(CachePolicy.DISABLED)
+        .memoryCache(::boundedSdkMemoryCache)
         .components {
             add(OkHttpNetworkFetcherFactory())
             add(SvgDecoder.Factory())
@@ -62,6 +68,7 @@ class NetworkStrategy : ImageHandlingStrategy {
 class OkHttpClientStrategy(private val client: Call.Factory) : ImageHandlingStrategy {
     override fun getImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
         .diskCachePolicy(CachePolicy.DISABLED)
+        .memoryCache(::boundedSdkMemoryCache)
         .components {
             add(OkHttpNetworkFetcherFactory(client))
             add(SvgDecoder.Factory())
@@ -72,6 +79,7 @@ class OkHttpClientStrategy(private val client: Call.Factory) : ImageHandlingStra
 class OkHttpInterceptorStrategy(private val interceptor: OkHttpInterceptor) : ImageHandlingStrategy {
     override fun getImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
         .diskCachePolicy(CachePolicy.DISABLED)
+        .memoryCache(::boundedSdkMemoryCache)
         .components {
             add(OkHttpNetworkFetcherFactory(OkHttpClient.Builder().addInterceptor(interceptor).build()))
             add(SvgDecoder.Factory())

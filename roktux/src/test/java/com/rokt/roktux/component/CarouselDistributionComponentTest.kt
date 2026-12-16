@@ -38,6 +38,7 @@ import coil3.ColorImage
 import coil3.ImageLoader
 import coil3.annotation.ExperimentalCoilApi
 import coil3.intercept.Interceptor
+import coil3.request.SuccessResult
 import coil3.test.FakeImageLoaderEngine
 import com.rokt.core.testutils.TestJsonLoader
 import com.rokt.core.testutils.annotations.DCUI_COMPONENT_TAG
@@ -73,6 +74,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
 import java.util.concurrent.CopyOnWriteArrayList
+
+private const val PROBE_TEST_IMAGE_BYTES = 12L * 1024L * 1024L
 
 @RunWith(AndroidJUnit4::class)
 class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
@@ -930,6 +933,81 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
             "displayed copy must propagate CloseSelected",
             forwardedEvents.any { it is LayoutContract.LayoutEvent.CloseSelected },
         )
+    }
+
+    @Test
+    fun `carousel height probes do not consume the visible decoded image budget`() {
+        val loader = sizedImageLoader { PROBE_TEST_IMAGE_BYTES to (16 to 16) }
+        val response = buildCarouselSelectResponse(slotCount = 3) { index -> singleImageSlot(index) }
+
+        renderCarousel(response, loader)
+
+        composeTestRule.onNode(
+            hasContentDescription("Budget Offer 1 image") and hasAnyAncestor(hasScrollToIndexAction()),
+        ).assertIsDisplayed()
+    }
+
+    @Test
+    fun `a height probe rejected by its decoded byte budget lets the page grow to its content`() {
+        val tallImageHeightPx = 300
+        val loader = sizedImageLoader { url ->
+            val height = if (url.contains("budget-slot-2")) tallImageHeightPx else 50
+            PROBE_TEST_IMAGE_BYTES to (50 to height)
+        }
+        val response = buildCarouselSelectResponse(slotCount = 3) { index -> singleImageSlot(index) }
+
+        renderCarousel(response, loader)
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToIndex(2)
+        composeTestRule.waitForIdle()
+
+        val tallImage = composeTestRule.onNode(
+            hasContentDescription("Budget Offer 3 image") and hasAnyAncestor(hasScrollToIndexAction()),
+        )
+        tallImage.assertIsDisplayed()
+        tallImage.assertHeightIsEqualTo(with(composeTestRule.density) { tallImageHeightPx.toDp() })
+    }
+
+    private fun singleImageSlot(index: Int): String {
+        val label = """{"type":"BasicText","node":{"value":"Budget Offer ${index + 1}"}}"""
+        val image =
+            """{"type":"StaticImage","node":{"url":{"light":"https://example.com/budget-slot-$index.png"},""" +
+                """"alt":"Budget Offer ${index + 1} image"}}"""
+        return """{"type":"Column","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[$label,$image]}}"""
+    }
+
+    private fun renderCarousel(response: SelectResponse, loader: ImageLoader) {
+        val dispatcher = UnconfinedTestDispatcher()
+        composeTestRule.setContent {
+            RoktLayout(
+                experienceResponse = null,
+                parsedExperienceResponse = response,
+                location = "Location1",
+                roktUxConfig = RoktUxConfig.builder()
+                    .imageHandlingStrategy(ImageLoaderStrategy(loader))
+                    .build(),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+        }
+        composeTestRule.waitForIdle()
+    }
+
+    private fun sizedImageLoader(imageFor: (String) -> Pair<Long, Pair<Int, Int>>): ImageLoader {
+        val engine = Interceptor { chain ->
+            val (bytes, dimensions) = imageFor(chain.request.data.toString())
+            SuccessResult(
+                image = ColorImage(
+                    color = Color.RED,
+                    width = dimensions.first,
+                    height = dimensions.second,
+                    size = bytes,
+                ),
+                request = chain.request,
+            )
+        }
+        return ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components { add(engine) }
+            .build()
     }
 
     @OptIn(ExperimentalCoilApi::class)

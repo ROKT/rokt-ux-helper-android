@@ -36,6 +36,7 @@ class DcuiComponentRule(
     private val extraFontMap: ImmutableMap<String, FontFamily> = persistentMapOf(),
     /** Overrides the network image loader, so image assertions don't depend on a real download. */
     private val imageLoaderFactory: (() -> ImageLoader)? = null,
+    private val initialCustomState: ImmutableMap<String, Int> = persistentMapOf(),
 ) : BaseComponentRule(composeTestRule, true) {
 
     lateinit var uiModel: LayoutSchemaUiModel
@@ -116,7 +117,7 @@ class DcuiComponentRule(
                             { it.value },
                         )?.toImmutableMap() ?: persistentMapOf(),
                         breakpoints = breakpoints,
-                        customState = persistentMapOf(),
+                        customState = initialCustomState,
                     ),
                     isDarkModeEnabled = isDarkModeEnabled,
                     breakpointIndex = getBreakpointIndex(windowSize.width, breakpoints),

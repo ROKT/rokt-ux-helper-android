@@ -2,11 +2,15 @@ package com.rokt.roktux.component
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -32,16 +36,89 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
+import coil3.BitmapImage
 import coil3.ImageLoader
 import coil3.compose.ConstraintsSizeResolver
 import coil3.compose.rememberAsyncImagePainter
 import coil3.compose.rememberConstraintsSizeResolver
+import coil3.request.CachePolicy
 import coil3.size.SizeResolver
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.di.layout.LocalLayoutComponent
+import com.rokt.roktux.imagehandler.BudgetedForegroundDecoderFactory
+import com.rokt.roktux.imagehandler.DecodedImageBudget
+import com.rokt.roktux.imagehandler.DecodedImageBudgetExceededException
+import com.rokt.roktux.imagehandler.ForegroundImageLeaseOwner
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlin.math.floor
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+private const val MAX_BUDGET_RETRIES = 3
+internal const val MAX_BUDGET_DOWNSAMPLE_ATTEMPTS = 4
+private const val BUDGET_MAX_EDGE_CACHE_KEY = "rokt.budgetMaxEdgePx"
+private const val BUDGET_RETRY_ATTEMPT_CACHE_KEY = "rokt.budgetRetryAttempt"
+
+private data class DeferredBudgetWait(
+    val releaseGeneration: Long,
+    val requiredBytes: Long,
+    val maxEdgePx: Int,
+    val controllingEdgePx: Int,
+)
+
+internal fun downsampleTargetBytes(
+    maximumBytes: Long,
+    availableBytes: Long,
+    exceedsTotalAllowance: Boolean = true,
+): Long {
+    val perImageShare = (maximumBytes / 2L).coerceAtLeast(1L)
+    if (!exceedsTotalAllowance) {
+        return if (availableBytes > 0L) minOf(perImageShare, availableBytes) else perImageShare
+    }
+    val minShare = (maximumBytes / 4L).coerceAtLeast(1L)
+    return if (availableBytes >= minShare) minOf(perImageShare, availableBytes) else perImageShare
+}
+
+internal fun shouldDownsampleForBudget(
+    exceedsTotalAllowance: Boolean,
+    requiredBytes: Long,
+    availableBytes: Long,
+    hasInFlightReservations: Boolean = false,
+    retriesExhausted: Boolean = false,
+): Boolean {
+    if (exceedsTotalAllowance) return true
+    if (requiredBytes <= 0L || availableBytes <= 0L) return false
+    if (retriesExhausted) return true
+    if (availableBytes >= requiredBytes) return false
+    if (!hasInFlightReservations) return true
+    val minHeadroom = (requiredBytes + 1L) / 2L
+    return availableBytes >= minHeadroom
+}
+
+internal fun reduceMaxEdgeForBudget(
+    currentMaxEdgePx: Int,
+    requiredBytes: Long,
+    maximumBytes: Long,
+    estimatedMaxEdgePx: Int = 0,
+    linearScaling: Boolean = false,
+): Int? {
+    if (currentMaxEdgePx <= 1 || maximumBytes <= 0L) return null
+    val baseEdge = if (estimatedMaxEdgePx in 1..currentMaxEdgePx) estimatedMaxEdgePx else currentMaxEdgePx
+    val scaled = if (requiredBytes > maximumBytes) {
+        val byteRatio = maximumBytes.toDouble() / requiredBytes.toDouble()
+        val ratio = if (linearScaling) byteRatio else sqrt(byteRatio)
+        floor(baseEdge.toDouble() * ratio).toInt()
+    } else {
+        baseEdge / 2
+    }
+    val next = minOf(scaled, baseEdge - 1)
+    return next.takeIf { it >= 1 }
+}
+
+internal val LocalImageLoadSettled = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
 internal class ImageComponent(private val modifierFactory: ModifierFactory) :
     ComposableComponent<LayoutSchemaUiModel.ImageUiModel> {
@@ -57,9 +134,9 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        var onImageError by remember(isDarkModeEnabled) { mutableStateOf(false) }
         val url = if (isDarkModeEnabled) model.darkUrl ?: model.lightUrl else model.lightUrl
         if (url.isBlank()) return
+        var onImageError by remember(url, isDarkModeEnabled) { mutableStateOf(false) }
         val isPreRenderMeasure = LocalPreRenderMeasure.current
         if (isPreRenderMeasure &&
             model.conditionalTransitionModifiers == null &&
@@ -80,8 +157,9 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
             return
         }
         if (onImageError) return
-        if (isPreRenderMeasure) {
-            val probeBudget = LocalLayoutComponent.current.preRenderMeasureImageBudget
+        val layoutComponent = LocalLayoutComponent.current
+        val probeBudget = if (isPreRenderMeasure) layoutComponent.preRenderMeasureImageBudget else null
+        if (probeBudget != null) {
             val allowed = remember(probeBudget) {
                 PreRenderMeasureImagePermit(probeBudget)
             }.allowed
@@ -101,13 +179,64 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
                 return
             }
         }
+        var deferredWait by remember(url, isDarkModeEnabled) { mutableStateOf<DeferredBudgetWait?>(null) }
+        var retryAttempt by remember(url, isDarkModeEnabled) { mutableIntStateOf(0) }
+        var maxEdgeOverridePx by remember(url, isDarkModeEnabled) { mutableStateOf<Int?>(null) }
+        var downsampleAttempt by remember(url, isDarkModeEnabled) { mutableIntStateOf(0) }
+        val decodedImageBudget = probeBudget?.decodedImageBudget ?: layoutComponent[DecodedImageBudget::class.java]
+        val onImageLoadSettled = LocalImageLoadSettled.current
+        val leaseOwner = remember(url, isDarkModeEnabled) { ForegroundImageLeaseOwner() }
+        DisposableEffect(leaseOwner) {
+            onDispose { leaseOwner.dispose() }
+        }
+        LaunchedEffect(decodedImageBudget, url, isDarkModeEnabled, deferredWait) {
+            val deferred = deferredWait ?: return@LaunchedEffect
+            combine(
+                decodedImageBudget.releaseGeneration,
+                decodedImageBudget.inFlightReservations,
+            ) { gen, inFlight -> gen to inFlight }.first { (gen, inFlight) ->
+                val fullSizeReady = gen != deferred.releaseGeneration &&
+                    (deferred.requiredBytes <= 0L || decodedImageBudget.hasAvailableBytes(deferred.requiredBytes))
+                val settledWithHeadroom = inFlight == 0 && decodedImageBudget.availableBytes() > 0L
+                fullSizeReady || settledWithHeadroom
+            }
+            deferredWait = null
+            val availableBytes = decodedImageBudget.availableBytes()
+            if (deferred.requiredBytes <= 0L || availableBytes >= deferred.requiredBytes) {
+                retryAttempt++
+            } else {
+                val reducedMaxEdge =
+                    if (downsampleAttempt < MAX_BUDGET_DOWNSAMPLE_ATTEMPTS) {
+                        reduceMaxEdgeForBudget(
+                            currentMaxEdgePx = deferred.maxEdgePx,
+                            requiredBytes = deferred.requiredBytes,
+                            maximumBytes = downsampleTargetBytes(
+                                maximumBytes = decodedImageBudget.maximumBytes,
+                                availableBytes = availableBytes,
+                                exceedsTotalAllowance = false,
+                            ),
+                            estimatedMaxEdgePx = deferred.controllingEdgePx,
+                            linearScaling = downsampleAttempt > 0,
+                        )
+                    } else {
+                        null
+                    }
+                if (reducedMaxEdge != null) {
+                    downsampleAttempt++
+                    maxEdgeOverridePx = reducedMaxEdge
+                } else {
+                    retryAttempt++
+                }
+            }
+        }
+        if (deferredWait != null) return
         // A decorative image (accessibilityHidden) or one without alt text is skipped by screen readers.
         val label = model.alt?.takeUnless { model.accessibilityHidden || it.isBlank() }
         if (label != null) ReportReadableContentToGroup()
         val context = LocalContext.current
-        val imageLoader = LocalLayoutComponent.current[ImageLoader::class.java]
+        val imageLoader = layoutComponent[ImageLoader::class.java]
         val contentScale = model.scaleType ?: ContentScale.None
-        val maxEdgePx = resolveMaxImageDecodeDimensionPx(context)
+        val maxEdgePx = maxEdgeOverridePx ?: resolveMaxImageDecodeDimensionPx(context)
         var sampledDecodeScale by remember(url, maxEdgePx) { mutableFloatStateOf(1f) }
         val effectiveContentScale = resolveEffectiveImageContentScale(
             contentScale = contentScale,
@@ -115,7 +244,18 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
             decodeScaleFactor = sampledDecodeScale,
         )
         val sizeResolver = if (contentScale == ContentScale.None) null else rememberConstraintsSizeResolver()
-        val request = remember(context, imageLoader, url, maxEdgePx, contentScale, sizeResolver) {
+        val request = remember(
+            context,
+            imageLoader,
+            url,
+            maxEdgePx,
+            maxEdgeOverridePx,
+            contentScale,
+            sizeResolver,
+            decodedImageBudget,
+            leaseOwner,
+            retryAttempt,
+        ) {
             val boundedRequest = buildBoundedImageRequest(
                 context = context,
                 imageLoader = imageLoader,
@@ -123,13 +263,28 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
                 maxEdgePx = maxEdgePx,
                 useOriginalSize = contentScale == ContentScale.None,
             )
-            if (sizeResolver != null) {
-                boundedRequest.newBuilder()
-                    .size(imageRequestSizeResolver(sizeResolver))
-                    .build()
-            } else {
-                boundedRequest
-            }
+            boundedRequest.newBuilder()
+                .decoderFactory(
+                    BudgetedForegroundDecoderFactory(
+                        budget = decodedImageBudget,
+                        leaseOwner = leaseOwner,
+                        delegateFactory = boundedRequest.decoderFactory,
+                    ),
+                )
+                .apply {
+                    if (sizeResolver != null) {
+                        size(imageRequestSizeResolver(sizeResolver))
+                    }
+                    if (maxEdgeOverridePx != null) {
+                        memoryCachePolicy(CachePolicy.DISABLED)
+                        memoryCacheKeyExtra(BUDGET_MAX_EDGE_CACHE_KEY, maxEdgeOverridePx.toString())
+                    }
+                    if (retryAttempt > 0) {
+                        memoryCachePolicy(CachePolicy.DISABLED)
+                        memoryCacheKeyExtra(BUDGET_RETRY_ATTEMPT_CACHE_KEY, retryAttempt.toString())
+                    }
+                }
+                .build()
         }
         val painter = rememberAsyncImagePainter(
             model = request,
@@ -137,8 +292,141 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
             contentScale = effectiveContentScale,
             onSuccess = { state ->
                 sampledDecodeScale = lookupSampledDecodeScale(state.result)
+                val image = state.result.image
+                val actualBytes = image.size
+                val identity: Any = (image as? BitmapImage)?.bitmap ?: image
+                if (actualBytes > 0L && !leaseOwner.hasLeaseFor(identity)) {
+                    leaseOwner.release()
+                    when (val result = decodedImageBudget.tryAttachRetainedResult(identity, actualBytes)) {
+                        is DecodedImageBudget.LeaseResult.Acquired -> {
+                            if (!leaseOwner.attach(result.lease, identity)) {
+                                result.lease.close()
+                            }
+                            onImageLoadSettled?.invoke(url)
+                        }
+
+                        is DecodedImageBudget.LeaseResult.Rejected -> {
+                            if (probeBudget != null) {
+                                probeBudget.markOmitted()
+                                onImageError = true
+                                onImageLoadSettled?.invoke(url)
+                            } else {
+                                val availableBytes = decodedImageBudget.availableBytes()
+                                if (!result.exceedsTotalAllowance &&
+                                    result.requiredBytes > 0L &&
+                                    availableBytes >= result.requiredBytes &&
+                                    retryAttempt < MAX_BUDGET_RETRIES
+                                ) {
+                                    retryAttempt++
+                                } else {
+                                    val shouldDownsample = shouldDownsampleForBudget(
+                                        exceedsTotalAllowance = result.exceedsTotalAllowance,
+                                        requiredBytes = result.requiredBytes,
+                                        availableBytes = availableBytes,
+                                        hasInFlightReservations = decodedImageBudget.hasInFlightReservations(),
+                                        retriesExhausted = retryAttempt >= MAX_BUDGET_RETRIES,
+                                    )
+                                    val isCropOrClipped = contentScale == ContentScale.Crop ||
+                                        maxOf(image.width, image.height) > maxEdgePx
+                                    val controllingEdge = if (isCropOrClipped) {
+                                        minOf(image.width, image.height)
+                                    } else {
+                                        maxOf(image.width, image.height)
+                                    }
+                                    val reducedMaxEdge =
+                                        if (shouldDownsample && downsampleAttempt < MAX_BUDGET_DOWNSAMPLE_ATTEMPTS) {
+                                            reduceMaxEdgeForBudget(
+                                                currentMaxEdgePx = maxEdgePx,
+                                                requiredBytes = result.requiredBytes,
+                                                maximumBytes = downsampleTargetBytes(
+                                                    maximumBytes = decodedImageBudget.maximumBytes,
+                                                    availableBytes = availableBytes,
+                                                    exceedsTotalAllowance = result.exceedsTotalAllowance,
+                                                ),
+                                                estimatedMaxEdgePx = controllingEdge,
+                                                linearScaling = downsampleAttempt > 0,
+                                            )
+                                        } else {
+                                            null
+                                        }
+                                    if (reducedMaxEdge != null) {
+                                        downsampleAttempt++
+                                        maxEdgeOverridePx = reducedMaxEdge
+                                    } else if (!result.exceedsTotalAllowance && retryAttempt < MAX_BUDGET_RETRIES) {
+                                        deferredWait = DeferredBudgetWait(
+                                            releaseGeneration = result.releaseGeneration,
+                                            requiredBytes = result.requiredBytes,
+                                            maxEdgePx = maxEdgePx,
+                                            controllingEdgePx = controllingEdge,
+                                        )
+                                    } else {
+                                        onImageError = true
+                                        onImageLoadSettled?.invoke(url)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    onImageLoadSettled?.invoke(url)
+                }
             },
-            onError = { onImageError = true },
+            onError = { state ->
+                leaseOwner.release()
+                val error = state.result.throwable
+                if (error is DecodedImageBudgetExceededException) probeBudget?.markOmitted()
+                if (probeBudget == null && error is DecodedImageBudgetExceededException) {
+                    val availableBytes = decodedImageBudget.availableBytes()
+                    if (!error.exceedsTotalAllowance &&
+                        error.requiredBytes > 0L &&
+                        availableBytes >= error.requiredBytes &&
+                        retryAttempt < MAX_BUDGET_RETRIES
+                    ) {
+                        retryAttempt++
+                    } else {
+                        val shouldDownsample = shouldDownsampleForBudget(
+                            exceedsTotalAllowance = error.exceedsTotalAllowance,
+                            requiredBytes = error.requiredBytes,
+                            availableBytes = availableBytes,
+                            hasInFlightReservations = decodedImageBudget.hasInFlightReservations(),
+                            retriesExhausted = retryAttempt >= MAX_BUDGET_RETRIES,
+                        )
+                        val reducedMaxEdge =
+                            if (shouldDownsample && downsampleAttempt < MAX_BUDGET_DOWNSAMPLE_ATTEMPTS) {
+                                reduceMaxEdgeForBudget(
+                                    currentMaxEdgePx = maxEdgePx,
+                                    requiredBytes = error.requiredBytes,
+                                    maximumBytes = downsampleTargetBytes(
+                                        maximumBytes = decodedImageBudget.maximumBytes,
+                                        availableBytes = availableBytes,
+                                        exceedsTotalAllowance = error.exceedsTotalAllowance,
+                                    ),
+                                    estimatedMaxEdgePx = error.estimatedMaxEdgePx,
+                                    linearScaling = downsampleAttempt > 0,
+                                )
+                            } else {
+                                null
+                            }
+                        if (reducedMaxEdge != null) {
+                            downsampleAttempt++
+                            maxEdgeOverridePx = reducedMaxEdge
+                        } else if (!error.exceedsTotalAllowance && retryAttempt < MAX_BUDGET_RETRIES) {
+                            deferredWait = DeferredBudgetWait(
+                                releaseGeneration = error.releaseGenerationAtFailure,
+                                requiredBytes = error.requiredBytes,
+                                maxEdgePx = maxEdgePx,
+                                controllingEdgePx = error.estimatedMaxEdgePx,
+                            )
+                        } else {
+                            onImageError = true
+                            onImageLoadSettled?.invoke(url)
+                        }
+                    }
+                } else {
+                    onImageError = true
+                    onImageLoadSettled?.invoke(url)
+                }
+            },
         )
         Layout(
             modifier = modifier

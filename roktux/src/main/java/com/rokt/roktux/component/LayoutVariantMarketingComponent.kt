@@ -20,6 +20,7 @@ import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.di.variants.marketing.MarketingComponent
 import com.rokt.roktux.extensions.transformHeightForAllMatching
+import com.rokt.roktux.imagehandler.DecodedImageBudget
 import com.rokt.roktux.logging.RoktUXLogger
 import com.rokt.roktux.utils.componentVisibilityChange
 import com.rokt.roktux.utils.onUserInteractionDetected
@@ -41,7 +42,10 @@ internal val LocalActiveMarketingOffers = compositionLocalOf { emptySet<Int>() }
 @Suppress("ComposeCompositionLocalUsage")
 internal val LocalPreRenderMeasure = compositionLocalOf { false }
 
-internal class PreRenderMeasureImageBudget(private val limit: Int = MAX_IMAGE_NODES_PER_LAYOUT) {
+internal class PreRenderMeasureImageBudget(
+    private val limit: Int = MAX_IMAGE_NODES_PER_LAYOUT,
+    val decodedImageBudget: DecodedImageBudget = DecodedImageBudget(DecodedImageBudget.DEFAULT_MAX_BYTES),
+) {
     private val activeCount = AtomicInteger(0)
     private val omitted = AtomicBoolean(false)
 
@@ -57,6 +61,10 @@ internal class PreRenderMeasureImageBudget(private val limit: Int = MAX_IMAGE_NO
             }
             if (activeCount.compareAndSet(current, current + 1)) return true
         }
+    }
+
+    fun markOmitted() {
+        omitted.set(true)
     }
 
     fun release() {
@@ -157,6 +165,7 @@ internal class LayoutVariantMarketingComponent(private val factory: LayoutUiMode
                         state.value
                     }
 
+                    val selectionScope = remember(viewModel) { CatalogGallerySelectionScope() }
                     val contentModifier = if (isPreRenderMeasure) {
                         Modifier
                     } else {
@@ -181,6 +190,7 @@ internal class LayoutVariantMarketingComponent(private val factory: LayoutUiMode
                         LocalMarketingRenderDepth provides renderDepth + 1,
                         LocalActiveMarketingOffers provides activeOffers + offerState.currentOfferIndex,
                         LocalPreRenderMeasure provides isPreRenderMeasure,
+                        LocalCatalogGallerySelectionScope provides selectionScope,
                     ) {
                         factory.CreateComposable(
                             model = updatedState.uiModel,

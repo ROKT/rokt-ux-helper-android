@@ -10,6 +10,7 @@ import com.rokt.roktux.component.BackgroundImageMemory
 import com.rokt.roktux.component.PreRenderMeasureImageBudget
 import com.rokt.roktux.event.RoktPlatformEvent
 import com.rokt.roktux.event.RoktUxEvent
+import com.rokt.roktux.imagehandler.DecodedImageBudget
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.coroutines.CoroutineDispatcher
 
@@ -31,6 +32,7 @@ internal class LayoutComponent(
     completedDevicePayCartItemIds: Set<String> = emptySet(),
     mainDispatcher: CoroutineDispatcher,
     ioDispatcher: CoroutineDispatcher,
+    decodedImageBudget: DecodedImageBudget = DecodedImageBudget(DecodedImageBudget.DEFAULT_MAX_BYTES),
     val backgroundImageMemory: BackgroundImageMemory = BackgroundImageMemory(),
     val preRenderMeasureImageBudget: PreRenderMeasureImageBudget = PreRenderMeasureImageBudget(),
 ) : Component(
@@ -53,6 +55,7 @@ internal class LayoutComponent(
             completedDevicePayCartItemIds,
             mainDispatcher,
             ioDispatcher,
+            decodedImageBudget,
         ),
     ),
 )

@@ -20,31 +20,35 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
-import coil3.ImageLoader
 import com.rokt.modelmapper.uimodel.DataImageTransition
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
-import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val MIN_CAROUSEL_LOAD_WAIT_MS = 5_000L
 
 internal fun boundedCarouselPage(page: Int, pageCount: Int): Int? =
     if (pageCount > 0) page.coerceIn(0, pageCount - 1) else null
@@ -71,41 +75,20 @@ internal class DataImageCarouselComponent(
         )
         // State is stored from 1 to n, but the pager starts from 0
         val carouselPosition = (offerState.customState[model.customStateKey] ?: 1) - 1
-        val context = LocalContext.current
-        val imageLoader = LocalLayoutComponent.current[ImageLoader::class.java]
+        // Let the composed image own its request; off-screen entries do not need a separate decode.
         val carouselImages = remember(model.images, isDarkModeEnabled) {
-            model.images
+            model.images.entries
                 .asSequence()
-                .mapNotNull { (key, image) ->
+                .filter { (_, image) ->
                     val url = if (isDarkModeEnabled) image.darkUrl else image.lightUrl
-                    if (!url.isNullOrBlank()) {
-                        Triple(key, image, url)
-                    } else {
-                        null
-                    }
+                    !url.isNullOrBlank()
                 }
-                .sortedBy { it.first }
-                .map { (_, image, url) -> image to url }
+                .sortedBy { it.key }
+                .map { it.value }
                 .toList()
         }
 
         val isPreRenderMeasure = LocalPreRenderMeasure.current
-        val maxEdgePx = resolveMaxImageDecodeDimensionPx(context)
-        if (!isPreRenderMeasure) {
-            LaunchedEffect(context, imageLoader, carouselImages, maxEdgePx) {
-                carouselImages.take(MAX_CAROUSEL_PREFETCH_IMAGES).forEach { (_, url) ->
-                    launch {
-                        val request = buildBoundedImageRequest(
-                            context = context,
-                            imageLoader = imageLoader,
-                            url = url,
-                            maxEdgePx = maxEdgePx,
-                        )
-                        imageLoader.execute(request)
-                    }
-                }
-            }
-        }
 
         if (carouselImages.isNotEmpty()) {
             Box(
@@ -122,6 +105,9 @@ internal class DataImageCarouselComponent(
                 contentAlignment = BiasAlignment(container.arrangementBias, container.alignmentBias),
             ) {
                 val pagerState = rememberPagerState { carouselImages.size }
+                val settledImageUrls = remember { mutableStateMapOf<String, Boolean>() }
+                val latestCarouselImages by rememberUpdatedState(carouselImages)
+                val latestDarkMode by rememberUpdatedState(isDarkModeEnabled)
                 if (!isPreRenderMeasure) {
                     LaunchedEffect(Unit) {
                         onEventSent(
@@ -132,11 +118,37 @@ internal class DataImageCarouselComponent(
                         )
                         // Skip auto-scroll if duration is 0 or negative (useful for tests)
                         if (model.duration > 0) {
+                            val maxLoadWaitMs = maxOf(model.duration * 3L, MIN_CAROUSEL_LOAD_WAIT_MS)
                             while (true) {
+                                withTimeoutOrNull(maxLoadWaitMs) {
+                                    snapshotFlow {
+                                        val activeImage = latestCarouselImages.getOrNull(pagerState.currentPage)
+                                        val currentUrl = activeImage?.let { image ->
+                                            if (latestDarkMode) image.darkUrl ?: image.lightUrl else image.lightUrl
+                                        }
+                                        currentUrl.isNullOrBlank() || settledImageUrls[currentUrl] == true
+                                    }.first { it }
+                                }
                                 delay(model.duration)
                                 val count = pagerState.pageCount
                                 val current = boundedCarouselPage(pagerState.currentPage, count) ?: break
                                 val pagePosition = if (current == count - 1) 0 else current + 1
+                                val currentImage = latestCarouselImages.getOrNull(current)
+                                val nextImage = latestCarouselImages.getOrNull(pagePosition)
+                                val hasNewNextImage =
+                                    pagePosition != current &&
+                                        nextImage != null &&
+                                        nextImage != currentImage
+                                if (hasNewNextImage) {
+                                    val nextUrl = if (latestDarkMode) {
+                                        nextImage.darkUrl ?: nextImage.lightUrl
+                                    } else {
+                                        nextImage.lightUrl
+                                    }
+                                    if (!nextUrl.isNullOrBlank()) {
+                                        settledImageUrls.remove(nextUrl)
+                                    }
+                                }
                                 pagerState.scrollToPage(pagePosition)
                                 val selectedPage = boundedCarouselPage(
                                     page = pagerState.currentPage,
@@ -183,7 +195,7 @@ internal class DataImageCarouselComponent(
                         val duration =
                             model.transition?.settings?.durationMillis(model.transition?.type)?.toInt() ?: 300
                         AnimatedContent(
-                            targetState = carouselImages[currentPage].first,
+                            targetState = carouselImages.getOrNull(currentPage),
                             transitionSpec = {
                                 if (model.transition?.type == DataImageTransition.Type.FadeInOut) {
                                     fadeIn(animationSpec = tween<Float>(durationMillis = duration)) togetherWith
@@ -200,15 +212,21 @@ internal class DataImageCarouselComponent(
                             },
                         ) { image ->
                             image?.let {
-                                factory.CreateComposable(
-                                    model = image,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    isPressed = isPressed,
-                                    offerState = offerState,
-                                    isDarkModeEnabled = isDarkModeEnabled,
-                                    breakpointIndex = breakpointIndex,
-                                    onEventSent = onEventSent,
-                                )
+                                CompositionLocalProvider(
+                                    LocalImageLoadSettled provides { settledUrl ->
+                                        settledImageUrls[settledUrl] = true
+                                    },
+                                ) {
+                                    factory.CreateComposable(
+                                        model = image,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        isPressed = isPressed,
+                                        offerState = offerState,
+                                        isDarkModeEnabled = isDarkModeEnabled,
+                                        breakpointIndex = breakpointIndex,
+                                        onEventSent = onEventSent,
+                                    )
+                                }
                             }
                         }
                     }

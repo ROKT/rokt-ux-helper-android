@@ -11,6 +11,7 @@ import com.rokt.roktux.RoktViewState
 import com.rokt.roktux.component.LayoutUiModelFactory
 import com.rokt.roktux.event.RoktPlatformEvent
 import com.rokt.roktux.event.RoktUxEvent
+import com.rokt.roktux.imagehandler.DecodedImageBudget
 import com.rokt.roktux.validation.ValidationCoordinator
 import com.rokt.roktux.viewmodel.layout.LayoutViewModel
 import kotlinx.coroutines.CoroutineDispatcher
@@ -33,6 +34,7 @@ internal class LayoutModule(
     private val completedDevicePayCartItemIds: Set<String>,
     private val mainDispatcher: CoroutineDispatcher,
     private val ioDispatcher: CoroutineDispatcher,
+    private val decodedImageBudget: DecodedImageBudget = DecodedImageBudget(DecodedImageBudget.DEFAULT_MAX_BYTES),
 ) : Module() {
     init {
         this.bind<DataBinding, DataBindingImpl>()
@@ -67,6 +69,9 @@ internal class LayoutModule(
         }
         this.provideModuleScoped {
             imageLoader
+        }
+        this.provideModuleScoped {
+            decodedImageBudget
         }
     }
 

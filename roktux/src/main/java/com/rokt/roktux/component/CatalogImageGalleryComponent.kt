@@ -18,9 +18,14 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -39,6 +44,32 @@ import com.rokt.roktux.event.RoktUserInteractionContext
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 
+// Share visibility only among galleries writing to the same custom-state owner.
+internal val LocalCatalogGallerySelectionScope = compositionLocalOf<CatalogGallerySelectionScope?> { null }
+
+internal class CatalogGallerySelectionScope {
+    private data class Counts(val mounted: Int = 0, val visible: Int = 0)
+
+    private val countsByKey = mutableStateMapOf<String, Counts>()
+
+    fun hasVisibleGallery(key: String): Boolean = (countsByKey[key]?.visible ?: 0) > 0
+
+    fun hasSibling(key: String): Boolean = (countsByKey[key]?.mounted ?: 0) > 1
+
+    fun updateGalleryCount(key: String, hasImages: Boolean, delta: Int) {
+        val counts = countsByKey[key] ?: Counts()
+        val mounted = counts.mounted + delta
+        if (mounted == 0) {
+            countsByKey.remove(key)
+        } else {
+            countsByKey[key] = Counts(
+                mounted = mounted,
+                visible = counts.visible + if (hasImages) delta else 0,
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 internal class CatalogImageGalleryComponent(
     private val factory: LayoutUiModelFactory,
@@ -55,11 +86,6 @@ internal class CatalogImageGalleryComponent(
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        val container = modifierFactory.createContainerUiProperties(
-            containerProperties = model.containerProperties,
-            index = breakpointIndex,
-            isPressed = isPressed,
-        )
         val galleryImages = remember(model.images, isDarkModeEnabled) {
             model.images
                 .asSequence()
@@ -76,14 +102,35 @@ internal class CatalogImageGalleryComponent(
                 .toList()
         }
 
-        if (galleryImages.isEmpty()) {
-            LaunchedEffect(Unit) {
-                onEventSent(LayoutContract.LayoutEvent.SetCustomState(model.customStateKey, -1))
+        val selectionScope = LocalCatalogGallerySelectionScope.current
+        val stateKey = model.customStateKey
+        val selectedPageStateValue = offerState.customState[stateKey]
+        val currentSelection by rememberUpdatedState(selectedPageStateValue)
+        val hasImages = galleryImages.isNotEmpty()
+        val sendEvent by rememberUpdatedState(onEventSent)
+        DisposableEffect(selectionScope, stateKey, hasImages) {
+            selectionScope?.updateGalleryCount(stateKey, hasImages, delta = 1)
+            onDispose { selectionScope?.updateGalleryCount(stateKey, hasImages, delta = -1) }
+        }
+        if (!hasImages) {
+            val hasVisibleSibling = selectionScope?.hasVisibleGallery(stateKey) == true
+            LaunchedEffect(selectionScope, stateKey, hasVisibleSibling) {
+                if (!hasVisibleSibling) {
+                    // Let siblings entering in the same composition or layout pass register first.
+                    withFrameNanos { }
+                    if (selectionScope?.hasVisibleGallery(stateKey) != true && currentSelection != -1) {
+                        sendEvent(LayoutContract.LayoutEvent.SetCustomState(stateKey, -1))
+                    }
+                }
             }
             return
         }
 
-        val selectedPageStateValue = offerState.customState[model.customStateKey]
+        val container = modifierFactory.createContainerUiProperties(
+            containerProperties = model.containerProperties,
+            index = breakpointIndex,
+            isPressed = isPressed,
+        )
         val selectedPage = ((selectedPageStateValue ?: 1) - 1)
             .coerceIn(0, galleryImages.lastIndex)
 
@@ -105,7 +152,7 @@ internal class CatalogImageGalleryComponent(
                 ),
             contentAlignment = BiasAlignment(container.arrangementBias, container.alignmentBias),
         ) {
-            val pagerState = rememberPagerState { galleryImages.size }
+            val pagerState = rememberPagerState(initialPage = selectedPage) { galleryImages.size }
             val isScrollInProgress = pagerState.isScrollInProgress
             val swipeTracker = remember { CatalogImageGallerySwipeTracker() }
 
@@ -120,19 +167,19 @@ internal class CatalogImageGalleryComponent(
                 )
             }
 
-            fun navigateToPage(targetPage: Int, action: RoktUserInteractionAction? = null) {
+            fun publishPage(page: Int) {
+                onEventSent(LayoutContract.LayoutEvent.SetCustomState(stateKey, page + 1))
+            }
+
+            fun navigateToPage(targetPage: Int, action: RoktUserInteractionAction) {
                 val page = targetPage.coerceIn(0, galleryImages.lastIndex)
-                if (page != pagerState.currentPage) {
-                    action?.let {
-                        swipeTracker.markExplicitNavigationTarget(page)
-                        sendUserInteraction(it)
-                    }
-                    onEventSent(
-                        LayoutContract.LayoutEvent.SetCustomState(
-                            model.customStateKey,
-                            page + 1,
-                        ),
-                    )
+                val movesPager = page != pagerState.currentPage
+                val selectsFallbackIndicator = action == RoktUserInteractionAction.ThumbnailClick &&
+                    selectedPageStateValue != page + 1
+                if (movesPager || selectsFallbackIndicator) {
+                    if (movesPager) swipeTracker.markExplicitNavigationTarget(page)
+                    sendUserInteraction(action)
+                    publishPage(page)
                 }
             }
 
@@ -141,7 +188,10 @@ internal class CatalogImageGalleryComponent(
                     isScrollInProgress = isScrollInProgress,
                     settledPage = pagerState.settledPage,
                     currentPage = pagerState.currentPage,
-                )?.let(::sendUserInteraction)
+                )?.let { action ->
+                    sendUserInteraction(action)
+                    publishPage(pagerState.currentPage)
+                }
             }
 
             LaunchedEffect(selectedPage, galleryImages.size) {
@@ -151,15 +201,18 @@ internal class CatalogImageGalleryComponent(
                 }
             }
 
-            LaunchedEffect(pagerState.currentPage, galleryImages.size) {
-                val currentPageStateValue = pagerState.currentPage + 1
-                if (selectedPageStateValue != currentPageStateValue) {
-                    onEventSent(
-                        LayoutContract.LayoutEvent.SetCustomState(
-                            model.customStateKey,
-                            currentPageStateValue,
-                        ),
-                    )
+            val pageCount = galleryImages.size
+            val isOutOfRange = selectedPageStateValue != null && selectedPageStateValue > pageCount
+            val hasSibling = isOutOfRange && selectionScope?.hasSibling(stateKey) == true
+            LaunchedEffect(selectionScope, stateKey, selectedPageStateValue, pageCount, hasSibling) {
+                if (selectedPageStateValue == null || selectedPageStateValue < 1) {
+                    publishPage(0)
+                } else if (isOutOfRange && !hasSibling) {
+                    // Only a standalone gallery can replace an out-of-range shared page.
+                    withFrameNanos { }
+                    if (selectionScope?.hasSibling(stateKey) != true && currentSelection == selectedPageStateValue) {
+                        sendEvent(LayoutContract.LayoutEvent.SetCustomState(stateKey, pageCount))
+                    }
                 }
             }
 

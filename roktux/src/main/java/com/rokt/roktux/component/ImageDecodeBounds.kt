@@ -27,7 +27,6 @@ import androidx.compose.ui.geometry.Size as ComposeSize
 
 internal const val MIN_IMAGE_DECODE_DIMENSION_PX = 1024
 internal const val MAX_IMAGE_DECODE_DIMENSION_PX = 4096
-internal const val MAX_CAROUSEL_PREFETCH_IMAGES = 32
 
 private val sampledDecodeScales = Collections.synchronizedMap(WeakHashMap<Bitmap, Float>())
 

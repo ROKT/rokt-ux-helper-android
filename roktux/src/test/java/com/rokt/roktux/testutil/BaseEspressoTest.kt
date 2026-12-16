@@ -16,10 +16,11 @@ import org.robolectric.shadows.ShadowLog
 abstract class BaseDcuiEspressoTest(
     extraFontMap: ImmutableMap<String, FontFamily> = persistentMapOf(),
     imageLoaderFactory: (() -> ImageLoader)? = null,
+    initialCustomState: ImmutableMap<String, Int> = persistentMapOf(),
 ) {
 
     val composeTestRule = createComposeRule()
-    val dcuiComponentRule: DcuiComponentRule = DcuiComponentRule(composeTestRule, extraFontMap, imageLoaderFactory)
+    val dcuiComponentRule = DcuiComponentRule(composeTestRule, extraFontMap, imageLoaderFactory, initialCustomState)
 
     @get:Rule
     val ruleChain = RuleChain.outerRule(composeTestRule)
