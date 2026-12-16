@@ -200,10 +200,32 @@ internal class BudgetedForegroundDecoder(
         data object Unbounded : PreflightEstimate
     }
 
-    private data class RootSvgTag(val content: String, val isComplete: Boolean)
+    private data class RootSvgTag(
+        val content: String,
+        val isComplete: Boolean,
+        val doctypeEntities: Map<String, String?> = emptyMap(),
+    )
+
+    private data class DoctypeSkipResult(
+        val scanned: Long,
+        val hasRiskyInternalSubset: Boolean,
+        val doctypeEntities: Map<String, String?> = emptyMap(),
+    )
+
+    private data class ParsedSvgAttributes(val attributes: Map<String, String>, val isWellFormed: Boolean)
+
+    private data class SvgParsedDimensions(
+        val width: Double?,
+        val height: Double?,
+        val altWidth: Double? = null,
+        val altHeight: Double? = null,
+        val hasUnparsed: Boolean,
+    )
 
     internal companion object {
         private const val SVG_MIME_TYPE = "image/svg+xml"
+        private const val SVG_NAMESPACE_URI = "http://www.w3.org/2000/svg"
+        private val XML_PREDEFINED_ENTITIES = setOf("amp", "lt", "gt", "quot", "apos")
         private const val EXIF_HEADER_PEEK_BYTES = 131_072L
         private const val WEBP_EXIF_MAX_SCAN_BYTES = 4L * 1024L * 1024L
         private const val WEBP_VP8X_EXIF_FLAG = 0x08
@@ -229,39 +251,74 @@ internal class BudgetedForegroundDecoder(
         private const val SVG_BYTES_PER_PIXEL = 4L
         private const val SVG_DEFAULT_SIZE_PX = 512L
         private const val SVG_CONSERVATIVE_FALLBACK_PX = 4096L
-        private const val SVG_VIEWBOX_PREFIX =
-            """(?:^|\s)viewBox\s*=\s*["']\s*[-+]?[0-9.eE+-]+[\s,]+[-+]?[0-9.eE+-]+[\s,]+"""
-        private const val SVG_VIEWBOX_SIZE = """([0-9]+(?:\.[0-9]+)?)[\s,]+([0-9]+(?:\.[0-9]+)?)\s*["']"""
-        private val SVG_WIDTH_REGEX = Regex(
-            """(?:^|\s)width\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(px|in|cm|mm|pt|pc)?\s*["']""",
+        private const val SVG_NUMBER_PATTERN = """[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"""
+        private const val SVG_VIEWBOX_SEP = """(?:\s*,\s*|\s+)"""
+        private const val SVG_VIEWBOX_PAIR = "($SVG_NUMBER_PATTERN)$SVG_VIEWBOX_SEP($SVG_NUMBER_PATTERN)"
+        private val SVG_VIEWBOX_VALUE_REGEX = Regex("^$SVG_VIEWBOX_PAIR$SVG_VIEWBOX_SEP$SVG_VIEWBOX_PAIR$")
+        private val SVG_LENGTH_VALUE_REGEX = Regex(
+            "^($SVG_NUMBER_PATTERN)\\s*(px|in|cm|mm|pt|pc)?$",
             RegexOption.IGNORE_CASE,
         )
-        private val SVG_HEIGHT_REGEX = Regex(
-            """(?:^|\s)height\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(px|in|cm|mm|pt|pc)?\s*["']""",
-            RegexOption.IGNORE_CASE,
-        )
-        private val SVG_WIDTH_ATTR_REGEX = Regex("""(?:^|\s)width\s*=\s*["']\s*([^"']*?)\s*["']""")
-        private val SVG_HEIGHT_ATTR_REGEX = Regex("""(?:^|\s)height\s*=\s*["']\s*([^"']*?)\s*["']""")
-        private val SVG_VIEWBOX_REGEX = Regex(SVG_VIEWBOX_PREFIX + SVG_VIEWBOX_SIZE)
+        private val SVG_PERCENT_VALUE_REGEX = Regex("^($SVG_NUMBER_PATTERN)%$")
 
         @OptIn(ExperimentalCoilApi::class)
         internal fun isUnboundedFillSvg(result: SourceFetchResult, options: Options): Boolean {
             if (options.scale != Scale.FILL) return false
             val source = result.source.source()
-            return isSvg(result.mimeType, source) && estimateSvgBytes(source, options) == null
+            if (!isSvg(result.mimeType, source)) return false
+            if (!isSvgMimeType(result.mimeType) && hasRasterBounds(source)) return false
+            return estimateSvgBytes(source, options) == null
         }
 
         @OptIn(ExperimentalCoilApi::class)
         internal fun estimatePeakBytes(result: SourceFetchResult, options: Options): PreflightEstimate {
             val source = result.source.source()
-            if (isSvg(result.mimeType, source)) {
+            val svgCandidate = isSvg(result.mimeType, source)
+            val rasterEstimate = estimateRasterFromSource(
+                result = result,
+                source = source,
+                options = options,
+                requireMimeType = svgCandidate,
+            )
+            if (rasterEstimate !is PreflightEstimate.UnknownFormat) {
+                if (!isSvgMimeType(result.mimeType)) return rasterEstimate
+                val svgEstimate = estimateSvgBytes(source, options) ?: PreflightEstimate.Unbounded
+                return maxPreflightEstimate(rasterEstimate, svgEstimate)
+            }
+            if (svgCandidate) {
                 return estimateSvgBytes(source, options) ?: PreflightEstimate.Unbounded
             }
+            return PreflightEstimate.UnknownFormat
+        }
+
+        private fun hasRasterBounds(source: BufferedSource): Boolean {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(source.peek().inputStream(), null, bounds)
+            return bounds.outWidth > 0 && bounds.outHeight > 0 && !bounds.outMimeType.isNullOrEmpty()
+        }
+
+        private fun maxPreflightEstimate(a: PreflightEstimate, b: PreflightEstimate): PreflightEstimate {
+            if (a is PreflightEstimate.Unbounded || b is PreflightEstimate.Unbounded) {
+                return PreflightEstimate.Unbounded
+            }
+            val knownA = a as? PreflightEstimate.Known ?: return b
+            val knownB = b as? PreflightEstimate.Known ?: return a
+            return if (knownB.peakBytes > knownA.peakBytes) knownB else knownA
+        }
+
+        @OptIn(ExperimentalCoilApi::class)
+        private fun estimateRasterFromSource(
+            result: SourceFetchResult,
+            source: BufferedSource,
+            options: Options,
+            requireMimeType: Boolean = false,
+        ): PreflightEstimate {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeStream(source.peek().inputStream(), null, bounds)
             val rawWidth = bounds.outWidth
             val rawHeight = bounds.outHeight
             if (rawWidth <= 0 || rawHeight <= 0) return PreflightEstimate.UnknownFormat
+            if (requireMimeType && bounds.outMimeType.isNullOrEmpty()) return PreflightEstimate.UnknownFormat
 
             val requestedBpp = options.bitmapConfig.bytesPerPixel()
             val sourceBpp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -542,14 +599,18 @@ internal class BudgetedForegroundDecoder(
             return b0 or b1 or b2 or b3
         }
 
+        private fun isSvgMimeType(mimeType: String?): Boolean =
+            mimeType?.substringBefore(';')?.trim()?.equals(SVG_MIME_TYPE, ignoreCase = true) == true
+
         private fun isSvg(mimeType: String?, source: BufferedSource): Boolean {
-            if (mimeType == SVG_MIME_TYPE) return true
+            if (isSvgMimeType(mimeType)) return true
             val peek = source.peek()
             val prefix = peek.indexOf('<'.code.toByte(), 0L, SVG_HEADER_PEEK_BYTES)
             if (prefix < 0L) return false
             val header = readSvgHeader(source)
             if (header.contains("<svg", ignoreCase = true)) return true
-            return header.trimStart().startsWith("<") && readRootSvgTag(source).content.isNotEmpty()
+            val startsWithTag = header.removePrefix("\uFEFF").trimStart().startsWith("<")
+            return startsWithTag && readRootSvgTag(source).content.isNotEmpty()
         }
 
         @OptIn(ExperimentalCoilApi::class)
@@ -561,45 +622,36 @@ internal class BudgetedForegroundDecoder(
             val conservativeW = if (maxW < Long.MAX_VALUE) maxW else SVG_CONSERVATIVE_FALLBACK_PX
             val conservativeH = if (maxH < Long.MAX_VALUE) maxH else SVG_CONSERVATIVE_FALLBACK_PX
             val rootTag = readRootSvgTag(source)
-            val (intrinsicW, intrinsicH) = parseSvgDimensions(rootTag.content)
+            val dims = parseSvgDimensions(rootTag)
+            val intrinsicW = dims.width
+            val intrinsicH = dims.height
+            var knownDimsOverflow = false
 
-            if (rootTag.isComplete && intrinsicW != null && intrinsicH != null) {
-                val srcW = intrinsicW.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                val srcH = intrinsicH.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                val (dstW, dstH) = DecodeUtils.computeDstSize(
-                    srcWidth = srcW,
-                    srcHeight = srcH,
-                    targetSize = options.size,
-                    scale = options.scale,
-                    maxSize = options.maxBitmapSize,
-                )
-                val multiplier = DecodeUtils.computeSizeMultiplier(
-                    srcWidth = srcW.toDouble(),
-                    srcHeight = srcH.toDouble(),
-                    dstWidth = dstW.toDouble(),
-                    dstHeight = dstH.toDouble(),
-                    scale = options.scale,
-                )
-                return knownSvgEstimate(
-                    width = ceil(srcW * multiplier).toLong(),
-                    height = ceil(srcH * multiplier).toLong(),
-                    scale = options.scale,
-                )
+            if (rootTag.isComplete && !dims.hasUnparsed && intrinsicW != null && intrinsicH != null) {
+                val primary = estimateKnownSvgDims(intrinsicW, intrinsicH, options)
+                val altW = dims.altWidth
+                val altH = dims.altHeight
+                val alt = if (altW != null && altH != null) estimateKnownSvgDims(altW, altH, options) else null
+                if (primary != null && (altW == null || altH == null || alt != null)) {
+                    return if (alt != null && alt.peakBytes > primary.peakBytes) alt else primary
+                }
+                knownDimsOverflow = true
             }
 
-            val hasUnparsed = hasUnparsedNonPercentDim(rootTag.content, intrinsicW, intrinsicH)
-            val hasUnknownIntrinsicAspect = !rootTag.isComplete || hasUnparsed
+            val hasUnknownIntrinsicAspect = !rootTag.isComplete || dims.hasUnparsed || knownDimsOverflow
             if (options.scale == Scale.FILL && hasUnknownIntrinsicAspect) {
                 return null
             }
 
             val hasKnownDims = !hasUnknownIntrinsicAspect
+            val intrinsicWL = if (!knownDimsOverflow) intrinsicW?.let { ceil(it).toLong() } else null
+            val intrinsicHL = if (!knownDimsOverflow) intrinsicH?.let { ceil(it).toLong() } else null
             val (rawW, rawH) = when {
                 widthPx != null && heightPx != null -> widthPx to heightPx
-                widthPx != null -> widthPx to if (hasKnownDims) intrinsicH ?: widthPx else conservativeH
-                heightPx != null -> (if (hasKnownDims) intrinsicW ?: heightPx else conservativeW) to heightPx
-                intrinsicW != null -> intrinsicW to if (hasKnownDims) intrinsicW else conservativeH
-                intrinsicH != null -> (if (hasKnownDims) intrinsicH else conservativeW) to intrinsicH
+                widthPx != null -> widthPx to if (hasKnownDims) intrinsicHL ?: widthPx else conservativeH
+                heightPx != null -> (if (hasKnownDims) intrinsicWL ?: heightPx else conservativeW) to heightPx
+                intrinsicWL != null -> intrinsicWL to if (hasKnownDims) intrinsicWL else conservativeH
+                intrinsicHL != null -> (if (hasKnownDims) intrinsicHL else conservativeW) to intrinsicHL
                 hasUnknownIntrinsicAspect -> conservativeW to conservativeH
                 else -> SVG_DEFAULT_SIZE_PX to SVG_DEFAULT_SIZE_PX
             }
@@ -607,6 +659,41 @@ internal class BudgetedForegroundDecoder(
             val w = rawW.coerceAtLeast(1L).coerceAtMost(maxW)
             val h = rawH.coerceAtLeast(1L).coerceAtMost(maxH)
             return knownSvgEstimate(w, h, options.scale)
+        }
+
+        @OptIn(ExperimentalCoilApi::class)
+        private fun estimateKnownSvgDims(
+            intrinsicW: Double,
+            intrinsicH: Double,
+            options: Options,
+        ): PreflightEstimate.Known? {
+            if (intrinsicW > Int.MAX_VALUE.toDouble() || intrinsicH > Int.MAX_VALUE.toDouble()) return null
+            val srcW = ceil(intrinsicW).toInt().coerceAtLeast(1)
+            val srcH = ceil(intrinsicH).toInt().coerceAtLeast(1)
+            val (dstW, dstH) = DecodeUtils.computeDstSize(
+                srcWidth = srcW,
+                srcHeight = srcH,
+                targetSize = options.size,
+                scale = options.scale,
+                maxSize = options.maxBitmapSize,
+            )
+            val multiplier = DecodeUtils.computeSizeMultiplier(
+                srcWidth = intrinsicW,
+                srcHeight = intrinsicH,
+                dstWidth = dstW.toDouble(),
+                dstHeight = dstH.toDouble(),
+                scale = options.scale,
+            )
+            if (!multiplier.isFinite() || multiplier <= 0.0) return null
+            val outW = ceil(intrinsicW * multiplier)
+            val outH = ceil(intrinsicH * multiplier)
+            if (!outW.isFinite() || !outH.isFinite()) return null
+            if (outW > Long.MAX_VALUE.toDouble() || outH > Long.MAX_VALUE.toDouble()) return null
+            return knownSvgEstimate(
+                width = outW.toLong().coerceAtLeast(1L),
+                height = outH.toLong().coerceAtLeast(1L),
+                scale = options.scale,
+            )
         }
 
         private fun knownSvgEstimate(width: Long, height: Long, scale: Scale): PreflightEstimate.Known? {
@@ -632,85 +719,332 @@ internal class BudgetedForegroundDecoder(
         private fun readRootSvgTag(source: BufferedSource): RootSvgTag {
             val peek = source.peek()
             var scanned = 0L
-            var inComment = false
-            var commentDashes = 0
-            var inSvgTag = false
-            var quote = 0
-            val tagBytes = ByteArrayOutputStream()
+            if (hasUtf8Bom(peek)) {
+                peek.skip(3L)
+                scanned += 3L
+            }
 
+            var seenDoctype = false
+            var hasRiskyDoctypeSubset = false
+            var doctypeEntities: Map<String, String?> = emptyMap()
             while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
-                if (!peek.request(1L)) break
-                val remaining = SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned
-                if (inComment) {
+                if (!peek.request(1L)) return RootSvgTag("", isComplete = false)
+                val first = peek.buffer[0L].toInt() and 0xFF
+                if (isXmlWhitespaceByte(first)) {
+                    peek.skip(1L)
+                    scanned++
+                    continue
+                }
+                if (first != '<'.code) return RootSvgTag("", isComplete = false)
+
+                val lookahead = minOf(10L, SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned)
+                peek.request(lookahead)
+                val available = minOf(peek.buffer.size, lookahead).toInt()
+                when {
+                    available >= 4 && isXmlCommentStart(peek.buffer) -> {
+                        peek.skip(4L)
+                        scanned += 4L
+                        scanned = skipXmlComment(peek, scanned)
+                        if (scanned < 0L) return RootSvgTag("", isComplete = false)
+                    }
+
+                    available >= 2 && peek.buffer[1L] == '?'.code.toByte() -> {
+                        peek.skip(2L)
+                        scanned += 2L
+                        scanned = skipXmlProcessingInstruction(peek, scanned)
+                        if (scanned < 0L) return RootSvgTag("", isComplete = false)
+                    }
+
+                    available >= 10 && !seenDoctype && isXmlDoctypeStart(peek.buffer) -> {
+                        seenDoctype = true
+                        peek.skip(9L)
+                        scanned += 9L
+                        val doctypeResult = skipXmlDoctype(peek, scanned)
+                        if (doctypeResult.scanned < 0L) return RootSvgTag("", isComplete = false)
+                        scanned = doctypeResult.scanned
+                        hasRiskyDoctypeSubset = doctypeResult.hasRiskyInternalSubset
+                        doctypeEntities = doctypeResult.doctypeEntities
+                    }
+
+                    available >= 5 && isSvgTagStart(peek.buffer) -> {
+                        val tag = readSvgStartTag(peek, scanned)
+                        val withEntities = if (doctypeEntities.isEmpty()) {
+                            tag
+                        } else {
+                            tag.copy(doctypeEntities = doctypeEntities)
+                        }
+                        return if (hasRiskyDoctypeSubset) withEntities.copy(isComplete = false) else withEntities
+                    }
+
+                    else -> return RootSvgTag("", isComplete = false)
+                }
+            }
+            return RootSvgTag("", isComplete = false)
+        }
+
+        private fun hasUtf8Bom(peek: BufferedSource): Boolean {
+            if (!peek.request(3L)) return false
+            if ((peek.buffer[0L].toInt() and 0xFF) != 0xEF) return false
+            if ((peek.buffer[1L].toInt() and 0xFF) != 0xBB) return false
+            return (peek.buffer[2L].toInt() and 0xFF) == 0xBF
+        }
+
+        private fun skipXmlComment(peek: BufferedSource, startScanned: Long): Long {
+            var scanned = startScanned
+            var dashes = 0
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                if (b == '-'.code) {
+                    dashes++
+                } else if (b == '>'.code && dashes >= 2) {
+                    return scanned
+                } else {
+                    dashes = 0
+                }
+            }
+            return -1L
+        }
+
+        private fun skipXmlProcessingInstruction(peek: BufferedSource, startScanned: Long): Long {
+            var scanned = startScanned
+            var prevQuestion = false
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                if (prevQuestion && b == '>'.code) return scanned
+                prevQuestion = b == '?'.code
+            }
+            return -1L
+        }
+
+        private fun skipXmlDoctype(peek: BufferedSource, startScanned: Long): DoctypeSkipResult {
+            var scanned = startScanned
+            var bracketDepth = 0
+            var hasRiskyInternalSubset = false
+            var quote = 0
+            val entities = HashMap<String, String?>()
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
+                if (quote != 0) {
                     val b = peek.readByte().toInt() and 0xFF
                     scanned++
-                    if (b == '-'.code) {
-                        commentDashes++
-                    } else if (b == '>'.code && commentDashes >= 2) {
-                        inComment = false
-                        commentDashes = 0
-                    } else {
-                        commentDashes = 0
+                    if (b == quote) quote = 0
+                    continue
+                }
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (bracketDepth > 0 && b == '<'.code) {
+                    val lookahead = minOf(9L, SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned)
+                    peek.request(lookahead)
+                    val available = minOf(peek.buffer.size, lookahead)
+                    if (available >= 4L && isXmlCommentStart(peek.buffer)) {
+                        peek.skip(4L)
+                        scanned += 4L
+                        scanned = skipXmlComment(peek, scanned)
+                        if (scanned < 0L) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
+                        continue
                     }
-                    continue
-                }
-                if (inSvgTag) {
-                    val b = peek.readByte().toInt() and 0xFF
-                    scanned++
-                    tagBytes.write(b)
-                    if (quote != 0) {
-                        if (b == quote) quote = 0
-                    } else if (b == '"'.code || b == '\''.code) {
-                        quote = b
-                    } else if (b == '>'.code) {
-                        return RootSvgTag(
-                            content = String(tagBytes.toByteArray(), Charsets.UTF_8),
-                            isComplete = true,
-                        )
+                    if (available >= 2L && peek.buffer[1L] == '?'.code.toByte()) {
+                        peek.skip(2L)
+                        scanned += 2L
+                        scanned = skipXmlProcessingInstruction(peek, scanned)
+                        if (scanned < 0L) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
+                        continue
                     }
-                    continue
-                }
-                val available = minOf(peek.buffer.size, remaining)
-                val ltIndex = peek.indexOf('<'.code.toByte(), 0L, available)
-                if (ltIndex < 0L) {
-                    peek.skip(available)
-                    scanned += available
-                    continue
-                }
-                if (ltIndex > 0L) {
-                    peek.skip(ltIndex)
-                    scanned += ltIndex
-                }
-                val lookaheadLen = minOf(5L, SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned)
-                peek.request(lookaheadLen)
-                val bufLen = minOf(peek.buffer.size, lookaheadLen).toInt()
-                if (bufLen >= 4 && isXmlCommentStart(peek.buffer)) {
-                    peek.skip(4L)
-                    scanned += 4L
-                    inComment = true
-                    commentDashes = 0
-                    continue
-                }
-                if (bufLen >= 5 && isSvgTagStart(peek.buffer)) {
-                    inSvgTag = true
-                    val prefix = peek.readByteArray(4L)
-                    scanned += 4L
-                    tagBytes.write(prefix)
-                    continue
+                    if (available >= 9L && isXmlAttlistStart(peek.buffer)) {
+                        hasRiskyInternalSubset = true
+                    }
+                    if (bracketDepth == 1 && available >= 9L && isXmlEntityStart(peek.buffer)) {
+                        peek.skip(8L)
+                        scanned += 8L
+                        scanned = parseXmlEntityDecl(peek, scanned, entities)
+                        if (scanned < 0L) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
+                        continue
+                    }
                 }
                 peek.skip(1L)
                 scanned++
+                if (b == '>'.code && bracketDepth == 0) {
+                    return DoctypeSkipResult(
+                        scanned = scanned,
+                        hasRiskyInternalSubset = hasRiskyInternalSubset,
+                        doctypeEntities = entities,
+                    )
+                }
+                when {
+                    b == '"'.code || b == '\''.code -> quote = b
+                    b == '['.code -> bracketDepth++
+                    b == ']'.code && bracketDepth > 0 -> bracketDepth--
+                    b == '%'.code && bracketDepth > 0 -> hasRiskyInternalSubset = true
+                }
+            }
+            return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
+        }
+
+        private fun parseXmlEntityDecl(
+            peek: BufferedSource,
+            startScanned: Long,
+            entities: MutableMap<String, String?>,
+        ): Long {
+            var scanned = startScanned
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (!isXmlWhitespaceByte(b)) break
+                peek.skip(1L)
+                scanned++
+            }
+            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES || !peek.request(1L)) return -1L
+            val first = peek.buffer[0L].toInt() and 0xFF
+            if (first == '%'.code) return scanned
+
+            val nameBytes = ByteArrayOutputStream()
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (isXmlEntityNameDelimiter(b)) break
+                peek.skip(1L)
+                scanned++
+                nameBytes.write(b)
+            }
+            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES) return -1L
+            val name = String(nameBytes.toByteArray(), Charsets.UTF_8)
+            if (!isXmlName(name)) return scanned
+
+            var sawWhitespace = false
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (!isXmlWhitespaceByte(b)) break
+                sawWhitespace = true
+                peek.skip(1L)
+                scanned++
+            }
+            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES || !peek.request(1L)) return -1L
+            val quote = peek.buffer[0L].toInt() and 0xFF
+            if (!sawWhitespace || (quote != '"'.code && quote != '\''.code)) {
+                if (name !in entities) entities[name] = null
+                return scanned
+            }
+            peek.skip(1L)
+            scanned++
+
+            val valueBytes = ByteArrayOutputStream()
+            var valueTooLong = false
+            var closed = false
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                if (b == quote) {
+                    closed = true
+                    break
+                }
+                if (valueBytes.size() <= SVG_NAMESPACE_URI.length) {
+                    valueBytes.write(b)
+                } else {
+                    valueTooLong = true
+                }
+            }
+            if (!closed) return -1L
+
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (!isXmlWhitespaceByte(b)) break
+                peek.skip(1L)
+                scanned++
+            }
+            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES || !peek.request(1L)) return -1L
+            if ((peek.buffer[0L].toInt() and 0xFF) == '>'.code) {
+                peek.skip(1L)
+                scanned++
+                if (name !in entities) {
+                    entities[name] = if (valueTooLong) null else String(valueBytes.toByteArray(), Charsets.UTF_8)
+                }
+            } else if (name !in entities) {
+                entities[name] = null
+            }
+            return scanned
+        }
+
+        private fun readSvgStartTag(peek: BufferedSource, startScanned: Long): RootSvgTag {
+            var scanned = startScanned
+            var quote = 0
+            val tagBytes = ByteArrayOutputStream()
+            val prefix = peek.readByteArray(4L)
+            scanned += 4L
+            tagBytes.write(prefix)
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) break
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                tagBytes.write(b)
+                if (quote != 0) {
+                    if (b == quote) quote = 0
+                } else if (b == '"'.code || b == '\''.code) {
+                    quote = b
+                } else if (b == '>'.code) {
+                    return RootSvgTag(
+                        content = String(tagBytes.toByteArray(), Charsets.UTF_8),
+                        isComplete = true,
+                    )
+                }
             }
             return RootSvgTag(
-                content = if (inSvgTag) String(tagBytes.toByteArray(), Charsets.UTF_8) else "",
+                content = String(tagBytes.toByteArray(), Charsets.UTF_8),
                 isComplete = false,
             )
         }
+
+        private fun isXmlWhitespaceByte(b: Int): Boolean =
+            b == ' '.code || b == '\t'.code || b == '\r'.code || b == '\n'.code
 
         private fun isXmlCommentStart(buffer: Buffer): Boolean {
             if (buffer[1L] != '!'.code.toByte()) return false
             if (buffer[2L] != '-'.code.toByte()) return false
             return buffer[3L] == '-'.code.toByte()
+        }
+
+        private fun isXmlDoctypeStart(buffer: Buffer): Boolean {
+            val expected = "<!DOCTYPE"
+            for (i in expected.indices) {
+                if (buffer[i.toLong()] != expected[i].code.toByte()) return false
+            }
+            return isXmlWhitespaceByte(buffer[9L].toInt() and 0xFF)
+        }
+
+        private fun isXmlAttlistStart(buffer: Buffer): Boolean {
+            val expected = "<!ATTLIST"
+            for (i in expected.indices) {
+                if (buffer[i.toLong()] != expected[i].code.toByte()) return false
+            }
+            return true
+        }
+
+        private fun isXmlEntityStart(buffer: Buffer): Boolean {
+            val expected = "<!ENTITY"
+            for (i in expected.indices) {
+                if (buffer[i.toLong()] != expected[i].code.toByte()) return false
+            }
+            return isXmlWhitespaceByte(buffer[8L].toInt() and 0xFF)
+        }
+
+        private fun isXmlEntityNameDelimiter(b: Int): Boolean = when {
+            isXmlWhitespaceByte(b) -> true
+            b == '>'.code || b == '<'.code || b == '"'.code || b == '\''.code -> true
+            b == '['.code || b == ']'.code || b == '%'.code -> true
+            else -> false
+        }
+
+        private fun isXmlName(name: String): Boolean {
+            if (name.isEmpty() || !isAttrNameStartChar(name[0])) return false
+            for (i in 1 until name.length) {
+                if (!isAttrNameChar(name[i])) return false
+            }
+            return true
         }
 
         private fun isSvgTagStart(buffer: Buffer): Boolean {
@@ -725,28 +1059,183 @@ internal class BudgetedForegroundDecoder(
             return c4 == '>' || c4 == '/' || c4 == ' ' || c4 == '\t' || c4 == '\n' || c4 == '\r'
         }
 
-        private fun hasUnparsedNonPercentDim(rootSvgTag: String, intrinsicW: Long?, intrinsicH: Long?): Boolean {
-            val rawW = SVG_WIDTH_ATTR_REGEX.find(rootSvgTag)?.groupValues?.get(1)
-            val rawH = SVG_HEIGHT_ATTR_REGEX.find(rootSvgTag)?.groupValues?.get(1)
-            val unparsedW = intrinsicW == null && rawW != null && rawW.isNotEmpty() && !rawW.endsWith("%")
-            val unparsedH = intrinsicH == null && rawH != null && rawH.isNotEmpty() && !rawH.endsWith("%")
-            return unparsedW || unparsedH
+        private fun parseRootSvgAttributes(rootSvgTag: String): ParsedSvgAttributes {
+            if (rootSvgTag.length < 5 || !rootSvgTag.endsWith(">")) {
+                return ParsedSvgAttributes(emptyMap(), isWellFormed = false)
+            }
+            var i = 4
+            var end = rootSvgTag.length - 1
+            if (end > i && rootSvgTag[end - 1] == '/') {
+                end--
+            }
+            val attrs = HashMap<String, String>()
+            while (i < end) {
+                val wsStart = i
+                while (i < end && isXmlWhitespaceChar(rootSvgTag[i])) {
+                    i++
+                }
+                if (i >= end) break
+                if (i == wsStart) return ParsedSvgAttributes(attrs, isWellFormed = false)
+
+                val nameStart = i
+                if (!isAttrNameStartChar(rootSvgTag[i])) {
+                    return ParsedSvgAttributes(attrs, isWellFormed = false)
+                }
+                i++
+                while (i < end && isAttrNameChar(rootSvgTag[i])) {
+                    i++
+                }
+                val name = rootSvgTag.substring(nameStart, i)
+
+                while (i < end && isXmlWhitespaceChar(rootSvgTag[i])) {
+                    i++
+                }
+                if (i >= end || rootSvgTag[i] != '=') {
+                    return ParsedSvgAttributes(attrs, isWellFormed = false)
+                }
+                i++
+                while (i < end && isXmlWhitespaceChar(rootSvgTag[i])) {
+                    i++
+                }
+                if (i >= end) return ParsedSvgAttributes(attrs, isWellFormed = false)
+
+                val quote = rootSvgTag[i]
+                if (quote != '"' && quote != '\'') {
+                    return ParsedSvgAttributes(attrs, isWellFormed = false)
+                }
+                i++
+                val valueStart = i
+                while (i < end && rootSvgTag[i] != quote) {
+                    if (rootSvgTag[i] == '<') {
+                        return ParsedSvgAttributes(attrs, isWellFormed = false)
+                    }
+                    i++
+                }
+                if (i >= end) return ParsedSvgAttributes(attrs, isWellFormed = false)
+                val value = rootSvgTag.substring(valueStart, i)
+                i++
+
+                if (attrs.containsKey(name)) {
+                    return ParsedSvgAttributes(attrs, isWellFormed = false)
+                }
+                attrs[name] = value
+            }
+            return ParsedSvgAttributes(attrs, isWellFormed = true)
         }
 
-        private fun parseSvgDimensions(rootSvgTag: String): Pair<Long?, Long?> {
-            val viewBox = SVG_VIEWBOX_REGEX.find(rootSvgTag)
-            val vbWidth = parsePositiveCeil(viewBox?.groupValues?.get(1))
-            val vbHeight = parsePositiveCeil(viewBox?.groupValues?.get(2))
-            if (vbWidth != null && vbHeight != null) return vbWidth to vbHeight
-            val widthMatch = SVG_WIDTH_REGEX.find(rootSvgTag)
-            val heightMatch = SVG_HEIGHT_REGEX.find(rootSvgTag)
-            val width = parseSvgLengthPx(widthMatch?.groupValues?.get(1), widthMatch?.groupValues?.get(2))
-            val height = parseSvgLengthPx(heightMatch?.groupValues?.get(1), heightMatch?.groupValues?.get(2))
-            return width to height
+        private fun isXmlWhitespaceChar(c: Char): Boolean = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+
+        private fun isAttrNameStartChar(c: Char): Boolean = c.isLetter() || c == '_' || c == ':'
+
+        private fun isAttrNameChar(c: Char): Boolean {
+            if (isAttrNameStartChar(c) || c.isDigit()) return true
+            if (c == '-' || c == '.' || c == '\u00B7') return true
+            return c.category == CharCategory.NON_SPACING_MARK || c.category == CharCategory.COMBINING_SPACING_MARK
         }
 
-        private fun parseSvgLengthPx(raw: String?, unit: String?): Long? {
-            val parsed = raw?.toDoubleOrNull() ?: return null
+        private fun parseSvgDimensions(rootTag: RootSvgTag): SvgParsedDimensions {
+            if (!rootTag.isComplete || rootTag.content.isEmpty()) {
+                return SvgParsedDimensions(null, null, hasUnparsed = true)
+            }
+            val parsed = parseRootSvgAttributes(rootTag.content)
+            if (!parsed.isWellFormed) {
+                return SvgParsedDimensions(null, null, hasUnparsed = true)
+            }
+            if (hasPrefixedSizingAttribute(parsed.attributes.keys)) {
+                return SvgParsedDimensions(null, null, hasUnparsed = true)
+            }
+            val rawXmlns = parsed.attributes["xmlns"]
+            if (!isValidSvgXmlns(rawXmlns, rootTag.doctypeEntities)) {
+                return SvgParsedDimensions(null, null, hasUnparsed = true)
+            }
+            val rawViewBox = parsed.attributes["viewBox"]
+            val rawWidth = parsed.attributes["width"]
+            val rawHeight = parsed.attributes["height"]
+
+            val (width, unparsedW) = parseSvgLengthAttribute(rawWidth)
+            val (height, unparsedH) = parseSvgLengthAttribute(rawHeight)
+
+            if (rawViewBox != null) {
+                val viewBoxDims = parseViewBoxAttribute(rawViewBox)
+                    ?: return SvgParsedDimensions(null, null, hasUnparsed = true)
+                val usableAlt = !unparsedW && !unparsedH && width != null && height != null
+                return SvgParsedDimensions(
+                    width = viewBoxDims.first,
+                    height = viewBoxDims.second,
+                    altWidth = if (usableAlt) width else null,
+                    altHeight = if (usableAlt) height else null,
+                    hasUnparsed = false,
+                )
+            }
+            return SvgParsedDimensions(
+                width = width,
+                height = height,
+                hasUnparsed = unparsedW || unparsedH,
+            )
+        }
+
+        private fun isValidSvgXmlns(rawXmlns: String?, doctypeEntities: Map<String, String?>): Boolean {
+            if (rawXmlns == null || rawXmlns.isEmpty() || rawXmlns == SVG_NAMESPACE_URI) {
+                return true
+            }
+            if (!rawXmlns.startsWith("&") || !rawXmlns.endsWith(";") || rawXmlns.length <= 2) {
+                return false
+            }
+            val entityName = rawXmlns.substring(1, rawXmlns.length - 1)
+            if (entityName in XML_PREDEFINED_ENTITIES) {
+                return false
+            }
+            if (entityName.any { it == '&' || it == ';' || isXmlWhitespaceChar(it) }) {
+                return false
+            }
+            val resolved = doctypeEntities[entityName] ?: return false
+            return resolved.isEmpty() || resolved == SVG_NAMESPACE_URI
+        }
+
+        private fun hasPrefixedSizingAttribute(names: Set<String>): Boolean = names.any { name ->
+            val colon = name.indexOf(':')
+            if (colon < 0) {
+                false
+            } else {
+                val local = name.substring(colon + 1)
+                local == "viewBox" || local == "width" || local == "height"
+            }
+        }
+
+        private fun parseViewBoxAttribute(raw: String): Pair<Double, Double>? {
+            if ('&' in raw) return null
+            val match = SVG_VIEWBOX_VALUE_REGEX.matchEntire(raw.trim()) ?: return null
+            val minX = match.groupValues[1].toFloatOrNull() ?: return null
+            val minY = match.groupValues[2].toFloatOrNull() ?: return null
+            val vbWidth = match.groupValues[3].toFloatOrNull() ?: return null
+            val vbHeight = match.groupValues[4].toFloatOrNull() ?: return null
+            if (!minX.isFinite() || !minY.isFinite()) return null
+            if (!vbWidth.isFinite() || !vbHeight.isFinite() || vbWidth <= 0f || vbHeight <= 0f) return null
+            val rectW = (minX + vbWidth) - minX
+            val rectH = (minY + vbHeight) - minY
+            if (!rectW.isFinite() || !rectH.isFinite() || rectW <= 0f || rectH <= 0f) return null
+            return rectW.toDouble() to rectH.toDouble()
+        }
+
+        private fun parseSvgLengthAttribute(raw: String?): Pair<Double?, Boolean> {
+            if (raw == null) return null to false
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null to false
+            if ('&' in trimmed) return null to true
+            val percentMatch = SVG_PERCENT_VALUE_REGEX.matchEntire(trimmed)
+            if (percentMatch != null) {
+                val pct = percentMatch.groupValues[1].toDoubleOrNull()
+                return if (pct != null && pct.isFinite() && pct > 0.0) null to false else null to true
+            }
+            val match = SVG_LENGTH_VALUE_REGEX.matchEntire(trimmed) ?: return null to true
+            val px = parseSvgLengthPx(match.groupValues[1], match.groupValues[2]) ?: return null to true
+            return px to false
+        }
+
+        private fun parseSvgLengthPx(raw: String?, unit: String?): Double? {
+            val parsed = parsePositiveDouble(raw) ?: return null
+            val parsedFloat = parsed.toFloat()
+            if (!parsedFloat.isFinite() || parsedFloat <= 0f) return null
             val px = when (unit?.lowercase()) {
                 null, "", "px" -> parsed
                 "in" -> parsed * 96.0
@@ -756,14 +1245,13 @@ internal class BudgetedForegroundDecoder(
                 "pc" -> parsed * 16.0
                 else -> return null
             }
-            val rounded = ceil(px).toLong()
-            return rounded.takeIf { it > 0L }
+            val pxFloat = px.toFloat()
+            return px.takeIf { it.isFinite() && it > 0.0 && pxFloat.isFinite() && pxFloat > 0f }
         }
 
-        private fun parsePositiveCeil(raw: String?): Long? {
+        private fun parsePositiveDouble(raw: String?): Double? {
             val parsed = raw?.toDoubleOrNull() ?: return null
-            val rounded = ceil(parsed).toLong()
-            return rounded.takeIf { it > 0L }
+            return parsed.takeIf { it.isFinite() && it > 0.0 }
         }
 
         @Suppress("DEPRECATION")

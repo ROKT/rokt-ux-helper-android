@@ -15,6 +15,7 @@ import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Scale
 import coil3.size.Size
+import coil3.svg.SvgDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import okio.Buffer
@@ -745,6 +746,404 @@ class BudgetedForegroundDecoderTest {
             }
         }
         assertEquals(0, delegateCalls)
+    }
+
+    @Test
+    fun estimatesRasterImageContainingDecoySvgMetadataAtTrueRasterSize() = runTest {
+        val jpegWithSvgComment = encodeJpegWithComment(
+            width = 200,
+            height = 200,
+            comment = """<svg width="1" height="1"></svg>""",
+        )
+        val options = Options(
+            context = context,
+            size = Size.ORIGINAL,
+            extras = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build(),
+        )
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(200L * 200L * 4L, maxEdgePx = 200),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(jpegWithSvgComment, "image/jpeg"), options),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(jpegWithSvgComment, "image/svg+xml"), options),
+        )
+        val rotatedJpeg = encodeJpegWithExifOrientation(width = 200, height = 200, orientation = 6)
+        val cappedOptions = Options(
+            context = context,
+            size = Size.ORIGINAL,
+            extras = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(200, 200)).build(),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(200L * 200L * 4L * 2L, maxEdgePx = 200),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(rotatedJpeg, "image/svg+xml"), cappedOptions),
+        )
+
+        val budget = DecodedImageBudget(maximumBytes = 10_000L)
+        val owner = ForegroundImageLeaseOwner()
+        var delegateCalls = 0
+        val decoder = BudgetedForegroundDecoder(
+            result = sourceResult(jpegWithSvgComment, mimeType = "image/jpeg"),
+            options = options,
+            delegate = Decoder {
+                delegateCalls++
+                DecodeResult(Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+            },
+            budget = budget,
+            leaseOwner = owner,
+        )
+
+        try {
+            decoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (_: DecodedImageBudgetExceededException) {
+            // Expected
+        }
+        assertEquals(0, delegateCalls)
+    }
+
+    @Test
+    fun ignoresDecoySvgTagsInProcessingInstructionsAndDoctype() {
+        val options = Options(
+            context = context,
+            size = Size.ORIGINAL,
+            extras = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build(),
+        )
+        val piDecoySvg =
+            """<?xml version="1.0"?><?xml-stylesheet title="<svg width='1' height='1'>"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray()
+        val externalDoctypeSvg =
+            """<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray()
+        val doctypeDecoySvg =
+            """<!DOCTYPE svg [ <!ENTITY decoy "<svg width='1' height='1'>"> ]><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray()
+        val doctypePiSvg =
+            """<!DOCTYPE svg [ <?pi ' ]> <svg width="1" height="1"> ?> ]><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray()
+        val doctypeAttlistSvg =
+            """<!DOCTYPE svg [<!ENTITY e "x"><!ATTLIST svg viewBox CDATA "0 0 40000 40000">]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"""
+                .toByteArray()
+        val doctypeParamEntitySvg =
+            """<!DOCTYPE svg [<!ENTITY % p "<!ATTLIST svg viewBox CDATA '0 0 40000 40000'>">%p;]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"""
+                .toByteArray()
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(piDecoySvg, "image/svg+xml"), options),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(externalDoctypeSvg, "image/svg+xml"), options),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(doctypeDecoySvg, "image/svg+xml"), options),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(doctypePiSvg, "image/svg+xml"), options),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(doctypeAttlistSvg, "image/svg+xml"), options),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(doctypeParamEntitySvg, "image/svg+xml"), options),
+        )
+    }
+
+    @Test
+    fun ignoresDecoySizingAttributesInsideOtherAttributeValues() {
+        val options = Options(
+            context = context,
+            size = Size.ORIGINAL,
+            extras = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build(),
+        )
+        val spoofedAttrSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" data-decoy=" viewBox='0 0 1 1' width='1' height='1' " viewBox="0 0 2000 1000"></svg>"""
+                .toByteArray()
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(spoofedAttrSvg, "image/svg+xml"), options),
+        )
+    }
+
+    @Test
+    fun parsesScientificAndSignedViewBoxAndRejectsUnparseableViewBoxFallback() {
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val fitOptions = Options(context = context, size = Size.ORIGINAL, scale = Scale.FIT, extras = max2400)
+        val fillOptions = Options(context = context, size = Size(1000, 1000), scale = Scale.FILL, extras = max2400)
+
+        val sciViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 4e3 4e3"></svg>"""
+                .toByteArray()
+        val signedViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 +2000. +1000."></svg>"""
+                .toByteArray()
+        val entityViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 &#x34;000 &#x34;000"></svg>"""
+                .toByteArray()
+        val largerWidthHeightSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000" viewBox="0 0 1 1"></svg>"""
+                .toByteArray()
+        val nonXmlWithDecoy = """not-xml <svg width="1" height="1"></svg>""".toByteArray()
+        val subpixelSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="0.5" height="0.5"></svg>""".toByteArray()
+        val malformedPercentSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="abc%" height="60"></svg>""".toByteArray()
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(sciViewBoxSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(signedViewBoxSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(entityViewBoxSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(entityViewBoxSvg, "image/svg+xml"), fillOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(largerWidthHeightSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(nonXmlWithDecoy, "application/octet-stream"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(nonXmlWithDecoy, "application/octet-stream"), fillOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(4L, maxEdgePx = 1),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(subpixelSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(malformedPercentSvg, "image/svg+xml"), fillOptions),
+        )
+    }
+
+    @Test
+    fun matchesAndroidSvgFloatViewBoxAndLengthEdgeCases() {
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val fitOptions = Options(context = context, size = Size.ORIGINAL, scale = Scale.FIT, extras = max2400)
+        val fillOptions = Options(context = context, size = Size(100, 100), scale = Scale.FILL, extras = max2400)
+
+        val collapsedPositiveOriginSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="100000000 100000000 1e0 1e0"></svg>""".toByteArray()
+        val collapsedNegativeOriginSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100000000 -100000000 1e0 1e0"></svg>""".toByteArray()
+        val floatRoundUpViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="100000000 100000000 4.1 4.1"></svg>""".toByteArray()
+        val floatOverflowSumViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="3.4e38 0 1e38 10"></svg>""".toByteArray()
+        val floatUnderflowViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1e-50 1e-50"></svg>""".toByteArray()
+        val floatUnderflowLengthSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1e-50" height="1e-50"></svg>""".toByteArray()
+        val emWithViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="1em" height="1em"></svg>""".toByteArray()
+        val prefixedViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" xmlns:a="urn:x" width="1" height="1" a:viewBox="0 0 40000 40000"></svg>"""
+                .toByteArray()
+        val foreignDefaultNamespaceSvg =
+            """<svg xmlns="urn:x" width="1" height="1"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40000 40000"/></svg>"""
+                .toByteArray()
+        val oversizedAltDimsSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="3000000000" height="3000000000"></svg>"""
+                .toByteArray()
+
+        for (fallbackSvg in listOf(
+            collapsedPositiveOriginSvg,
+            collapsedNegativeOriginSvg,
+            floatOverflowSumViewBoxSvg,
+            floatUnderflowViewBoxSvg,
+            floatUnderflowLengthSvg,
+            prefixedViewBoxSvg,
+            foreignDefaultNamespaceSvg,
+            oversizedAltDimsSvg,
+        )) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(fallbackSvg, "image/svg+xml"), fitOptions),
+            )
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(fallbackSvg, "image/svg+xml"), fillOptions),
+            )
+        }
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(8L * 8L * 4L, maxEdgePx = 8),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(floatRoundUpViewBoxSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(24L * 24L * 4L, maxEdgePx = 24),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(emWithViewBoxSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(100L * 100L * 4L, maxEdgePx = 100),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(emWithViewBoxSvg, "image/svg+xml"), fillOptions),
+        )
+    }
+
+    @Test
+    fun reservesAtLeastRealSvgDecoderAllocationForFloatCollapsedViewBox() = runTest {
+        val collapsedViewBoxSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="100000000 100000000 1e0 1e0"></svg>"""
+                .toByteArray()
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val options = Options(context = context, size = Size.ORIGINAL, scale = Scale.FIT, extras = max2400)
+        val imageLoader = ImageLoader(context)
+
+        val estimate = BudgetedForegroundDecoder.estimatePeakBytes(
+            sourceResult(collapsedViewBoxSvg, "image/svg+xml"),
+            options,
+        )
+        assertTrue(estimate is BudgetedForegroundDecoder.PreflightEstimate.Known)
+        val preflightBytes = (estimate as BudgetedForegroundDecoder.PreflightEstimate.Known).peakBytes
+        assertTrue(preflightBytes >= 512L * 512L * 4L)
+
+        val realDecoder = checkNotNull(
+            SvgDecoder.Factory().create(
+                result = sourceResult(collapsedViewBoxSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        val decoded = checkNotNull(realDecoder.decode())
+        val actualBytes = decoded.image.size
+        assertEquals(512L * 512L * 4L, actualBytes)
+        assertTrue(preflightBytes >= actualBytes)
+
+        val tightBudget = DecodedImageBudget(maximumBytes = 512L * 512L * 4L - 1L)
+        val tightOwner = ForegroundImageLeaseOwner()
+        val factory = BudgetedForegroundDecoderFactory(
+            budget = tightBudget,
+            leaseOwner = tightOwner,
+            delegateFactory = SvgDecoder.Factory(),
+        )
+        val budgetedDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(collapsedViewBoxSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            budgetedDecoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (e: DecodedImageBudgetExceededException) {
+            assertEquals(preflightBytes, e.requiredBytes)
+            assertTrue(e.exceedsTotalAllowance)
+        }
+        assertNotNull(tightBudget.tryReserve(512L * 512L * 4L - 1L))
+    }
+
+    @Test
+    fun resolvesLiteralDoctypeEntityForSvgXmlnsAndKeepsNonSvgEntitiesConservative() = runTest {
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val fitOptions = Options(context = context, size = Size.ORIGINAL, scale = Scale.FIT, extras = max2400)
+        val fillOptions = Options(context = context, size = Size(200, 200), scale = Scale.FILL, extras = max2400)
+
+        val illustratorSvg =
+            """<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg xmlns="&ns_svg;" viewBox="0 0 300 200"></svg>"""
+                .toByteArray()
+        val nonSvgEntitySvg =
+            """<!DOCTYPE svg [<!ENTITY ns_x "urn:x">]><svg xmlns="&ns_x;" viewBox="0 0 300 200"></svg>"""
+                .toByteArray()
+        val undeclaredEntitySvg =
+            """<!DOCTYPE svg [<!ENTITY ns_other "http://www.w3.org/2000/svg">]><svg xmlns="&ns_missing;" viewBox="0 0 300 200"></svg>"""
+                .toByteArray()
+        val commentedEntitySvg =
+            """<!DOCTYPE svg [<!-- <!ENTITY ns_svg "http://www.w3.org/2000/svg"> -->]><svg xmlns="&ns_svg;" viewBox="0 0 300 200"></svg>"""
+                .toByteArray()
+        val duplicateEntityFirstWinsSvg =
+            """<!DOCTYPE svg [<!ENTITY ns_svg "urn:x"><!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg xmlns="&ns_svg;" viewBox="0 0 300 200"></svg>"""
+                .toByteArray()
+        val externalEntityFirstWinsSvg =
+            """<!DOCTYPE svg [<!ENTITY ns_svg SYSTEM "http://example.com/svg.ent"><!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg xmlns="&ns_svg;" viewBox="0 0 300 200"></svg>"""
+                .toByteArray()
+        val predefinedEntityRedeclaredSvg =
+            """<!DOCTYPE svg [<!ENTITY amp "http://www.w3.org/2000/svg">]><svg xmlns="&amp;" viewBox="0 0 300 200"></svg>"""
+                .toByteArray()
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(300L * 200L * 4L, maxEdgePx = 300),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(illustratorSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(300L * 200L * 4L, maxEdgePx = 200),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(illustratorSvg, "image/svg+xml"), fillOptions),
+        )
+
+        val budget = DecodedImageBudget(maximumBytes = 8_000_000L)
+        val owner = ForegroundImageLeaseOwner()
+        val bitmap = Bitmap.createBitmap(300, 200, Bitmap.Config.ARGB_8888)
+        var seenScale: Scale? = null
+        val factory = BudgetedForegroundDecoderFactory(
+            budget = budget,
+            leaseOwner = owner,
+            delegateFactory = { _, delegateOptions, _ ->
+                seenScale = delegateOptions.scale
+                Decoder { DecodeResult(bitmap.asImage(), isSampled = false) }
+            },
+        )
+        val decoder = checkNotNull(
+            factory.create(
+                result = sourceResult(illustratorSvg, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        assertNotNull(decoder.decode())
+        assertEquals(Scale.FILL, seenScale)
+
+        for (conservativeSvg in listOf(
+            nonSvgEntitySvg,
+            undeclaredEntitySvg,
+            commentedEntitySvg,
+            duplicateEntityFirstWinsSvg,
+            externalEntityFirstWinsSvg,
+            predefinedEntityRedeclaredSvg,
+        )) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(conservativeSvg, "image/svg+xml"), fitOptions),
+            )
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(conservativeSvg, "image/svg+xml"), fillOptions),
+            )
+        }
+    }
+
+    private fun encodeJpegWithComment(width: Int, height: Int, comment: String): ByteArray {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val jpegOut = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 90, jpegOut)
+        val jpeg = jpegOut.toByteArray()
+        val commentBytes = comment.toByteArray(Charsets.UTF_8)
+        val segLen = commentBytes.size + 2
+        val out = ByteArrayOutputStream()
+        out.write(jpeg, 0, 2)
+        out.write(0xFF)
+        out.write(0xFE)
+        out.write((segLen ushr 8) and 0xFF)
+        out.write(segLen and 0xFF)
+        out.write(commentBytes)
+        out.write(jpeg, 2, jpeg.size - 2)
+        return out.toByteArray()
     }
 
     private fun buildFtypHeader(majorBrand: String, compatibleBrands: List<String> = emptyList()): ByteArray {
