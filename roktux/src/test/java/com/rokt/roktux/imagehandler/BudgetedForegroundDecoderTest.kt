@@ -21,6 +21,7 @@ import kotlinx.coroutines.test.runTest
 import okio.Buffer
 import okio.FileSystem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -1125,6 +1126,207 @@ class BudgetedForegroundDecoderTest {
                 BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
                 BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(conservativeSvg, "image/svg+xml"), fillOptions),
             )
+        }
+    }
+
+    @Test
+    fun treatsNonUtf8XmlDeclaredEncodingAndMimeCharsetAsConservative() = runTest {
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val fitOptions = Options(context = context, size = Size.ORIGINAL, scale = Scale.FIT, extras = max2400)
+        val fillOptions = Options(context = context, size = Size(1000, 1000), scale = Scale.FILL, extras = max2400)
+
+        val iso2022Svg =
+            "<?xml version=\"1.0\" encoding=\"ISO-2022-JP\"?><svg xmlns=\"http://www.w3.org/2000/svg\" data-x=\"\u001B\$B\">\u001B(B\" viewBox=\"0 0 10000 10000\"></svg>"
+                .toByteArray(Charsets.ISO_8859_1)
+        val singleQuoteIso2022Svg =
+            """<?xml version='1.0' encoding='ISO-2022-JP'?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val uppercaseXmlUtf8Svg =
+            """<?XML version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val malformedXmlSlashSvg =
+            """<?xml/ version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val utf16DeclaredSvg =
+            """<?xml version="1.0" encoding="UTF-16"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val shiftJisDeclaredSvg =
+            """<?xml version="1.0" encoding="Shift_JIS"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val bomThenIso2022Svg = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + iso2022Svg
+        val duplicateEncodingSvg =
+            """<?xml version="1.0" encoding="UTF-8" encoding="US-ASCII"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val missingVersionDeclSvg =
+            """<?xml encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val outOfOrderDeclSvg =
+            """<?xml encoding="UTF-8" version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val leadingSpaceDeclSvg =
+            """ <?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val lateXmlDeclSvg =
+            """<!-- c --><?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val xmlStylesheetIso2022Svg =
+            """<?xml-stylesheet encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val xmPrefixIso2022Svg =
+            """<?xm encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val xmlFooIso2022Svg =
+            """<?xmlfoo encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+        val xmlMultiByteStartIso2022Svg =
+            """<?xmlא encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"""
+                .toByteArray()
+
+        for (unsafeSvg in listOf(
+            iso2022Svg,
+            singleQuoteIso2022Svg,
+            uppercaseXmlUtf8Svg,
+            malformedXmlSlashSvg,
+            utf16DeclaredSvg,
+            shiftJisDeclaredSvg,
+            bomThenIso2022Svg,
+            duplicateEncodingSvg,
+            missingVersionDeclSvg,
+            outOfOrderDeclSvg,
+            leadingSpaceDeclSvg,
+            lateXmlDeclSvg,
+            xmlStylesheetIso2022Svg,
+            xmPrefixIso2022Svg,
+            xmlFooIso2022Svg,
+            xmlMultiByteStartIso2022Svg,
+        )) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(unsafeSvg, "image/svg+xml"), fitOptions),
+            )
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(unsafeSvg, "image/svg+xml"), fillOptions),
+            )
+            assertTrue(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(unsafeSvg, "image/svg+xml"), fillOptions))
+        }
+
+        val paddedNonUtf8Svg =
+            buildString {
+                append("""<?xml version="1.0" encoding="ISO-2022-JP"?>""")
+                append("<!-- ")
+                append("a".repeat(9000))
+                append(" -->")
+                append("""<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>""")
+            }.toByteArray()
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(paddedNonUtf8Svg, ""), fitOptions),
+        )
+
+        val plainSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>""".toByteArray()
+        for (unsafeMime in listOf(
+            "image/svg+xml; charset=ISO-2022-JP",
+            "image/svg+xml; charset=\"UTF-16\"",
+            "image/svg+xml; charset=Shift_JIS",
+            "image/svg+xml; charset=utf-8; charset=us-ascii",
+            "image/svg+xml; charset",
+            "image/svg+xml; charset=",
+            "image/svg+xml; charset=\u00A0utf-8",
+            "image/svg+xml; charset(c)=ISO-2022-JP",
+        )) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(plainSvg, unsafeMime), fitOptions),
+            )
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(plainSvg, unsafeMime), fillOptions),
+            )
+            assertTrue(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(plainSvg, unsafeMime), fillOptions))
+        }
+
+        var seenScale: Scale? = null
+        val factory = BudgetedForegroundDecoderFactory(
+            budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+            delegateFactory = Decoder.Factory { _, opts, _ ->
+                seenScale = opts.scale
+                Decoder {
+                    DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                }
+            },
+        )
+        val downgradedDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(iso2022Svg, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        assertNotNull(downgradedDecoder.decode())
+        assertEquals(Scale.FIT, seenScale)
+
+        var delegateCalls = 0
+        val directFillDecoder = BudgetedForegroundDecoder(
+            result = sourceResult(iso2022Svg, "image/svg+xml"),
+            options = fillOptions,
+            delegate = Decoder {
+                delegateCalls++
+                DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+            },
+            budget = DecodedImageBudget(maximumBytes = 32L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+        )
+        try {
+            directFillDecoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (_: DecodedImageBudgetExceededException) {
+            assertEquals(0, delegateCalls)
+        }
+
+        val safeSvgs = listOf(
+            """<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+            """<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+            """<?xml version="1.0" encoding="utf-8" standalone="yes"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+            """<?xml version='1.0' encoding='US-ASCII'?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+            """<?xml version="1.0" encoding="iso-8859-1"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+            """<?xml version="1.0" encoding="windows-1252"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+            byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+                """<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                    .toByteArray(),
+            """<?xml version="1.0"?><?xml-stylesheet type="text/css" href="a.css"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+            """<?xml version="1.0"?><?xmlא data="x"?><svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"></svg>"""
+                .toByteArray(),
+        )
+        for (safeSvg in safeSvgs) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(safeSvg, "image/svg+xml"), fitOptions),
+            )
+            assertFalse(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(safeSvg, "image/svg+xml"), fillOptions))
+        }
+        for (safeMime in listOf(
+            "image/svg+xml; charset=utf-8",
+            "image/svg+xml; charset=\"UTF-8\"",
+            "image/svg+xml; charset=ISO646-US",
+            "image/svg+xml; charset=iso-8859-1",
+            "image/svg+xml; charset=windows-1252",
+            "image/svg+xml; charset=latin1",
+            "image/svg+xml; note=\"; charset=latin1;\"; charset=\"UTF\\-8\"",
+        )) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2000L * 1000L * 4L, maxEdgePx = 2000),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(plainSvg, safeMime), fitOptions),
+            )
+            assertFalse(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(plainSvg, safeMime), fillOptions))
         }
     }
 

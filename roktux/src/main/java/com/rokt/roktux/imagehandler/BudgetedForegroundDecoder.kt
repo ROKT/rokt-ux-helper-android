@@ -22,6 +22,8 @@ import okio.Buffer
 import okio.BufferedSource
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.charset.Charset
+import java.util.Locale
 import kotlin.math.ceil
 
 /** Thrown when a foreground image exceeds the experience decoded-byte allowance. */
@@ -212,6 +214,8 @@ internal class BudgetedForegroundDecoder(
         val doctypeEntities: Map<String, String?> = emptyMap(),
     )
 
+    private data class XmlDeclParseResult(val scanned: Long, val isSafe: Boolean)
+
     private data class ParsedSvgAttributes(val attributes: Map<String, String>, val isWellFormed: Boolean)
 
     private data class SvgParsedDimensions(
@@ -225,6 +229,34 @@ internal class BudgetedForegroundDecoder(
     internal companion object {
         private const val SVG_MIME_TYPE = "image/svg+xml"
         private const val SVG_NAMESPACE_URI = "http://www.w3.org/2000/svg"
+        private val SAFE_SINGLE_BYTE_SVG_CHARSETS = setOf(
+            "iso-8859-1",
+            "iso-8859-2",
+            "iso-8859-3",
+            "iso-8859-4",
+            "iso-8859-5",
+            "iso-8859-6",
+            "iso-8859-7",
+            "iso-8859-8",
+            "iso-8859-8-i",
+            "iso-8859-9",
+            "iso-8859-10",
+            "iso-8859-11",
+            "iso-8859-13",
+            "iso-8859-14",
+            "iso-8859-15",
+            "iso-8859-16",
+            "tis-620",
+            "windows-1250",
+            "windows-1251",
+            "windows-1252",
+            "windows-1253",
+            "windows-1254",
+            "windows-1255",
+            "windows-1256",
+            "windows-1257",
+            "windows-1258",
+        )
         private val XML_PREDEFINED_ENTITIES = setOf("amp", "lt", "gt", "quot", "apos")
         private const val EXIF_HEADER_PEEK_BYTES = 131_072L
         private const val WEBP_EXIF_MAX_SCAN_BYTES = 4L * 1024L * 1024L
@@ -267,7 +299,7 @@ internal class BudgetedForegroundDecoder(
             val source = result.source.source()
             if (!isSvg(result.mimeType, source)) return false
             if (!isSvgMimeType(result.mimeType) && hasRasterBounds(source)) return false
-            return estimateSvgBytes(source, options) == null
+            return estimateSvgBytes(source, options, result.mimeType) == null
         }
 
         @OptIn(ExperimentalCoilApi::class)
@@ -282,11 +314,11 @@ internal class BudgetedForegroundDecoder(
             )
             if (rasterEstimate !is PreflightEstimate.UnknownFormat) {
                 if (!isSvgMimeType(result.mimeType)) return rasterEstimate
-                val svgEstimate = estimateSvgBytes(source, options) ?: PreflightEstimate.Unbounded
+                val svgEstimate = estimateSvgBytes(source, options, result.mimeType) ?: PreflightEstimate.Unbounded
                 return maxPreflightEstimate(rasterEstimate, svgEstimate)
             }
             if (svgCandidate) {
-                return estimateSvgBytes(source, options) ?: PreflightEstimate.Unbounded
+                return estimateSvgBytes(source, options, result.mimeType) ?: PreflightEstimate.Unbounded
             }
             return PreflightEstimate.UnknownFormat
         }
@@ -614,14 +646,22 @@ internal class BudgetedForegroundDecoder(
         }
 
         @OptIn(ExperimentalCoilApi::class)
-        private fun estimateSvgBytes(source: BufferedSource, options: Options): PreflightEstimate.Known? {
+        private fun estimateSvgBytes(
+            source: BufferedSource,
+            options: Options,
+            mimeType: String? = null,
+        ): PreflightEstimate.Known? {
             val widthPx = (options.size.width as? Dimension.Pixels)?.px?.toLong()
             val heightPx = (options.size.height as? Dimension.Pixels)?.px?.toLong()
             val maxW = (options.maxBitmapSize.width as? Dimension.Pixels)?.px?.toLong() ?: Long.MAX_VALUE
             val maxH = (options.maxBitmapSize.height as? Dimension.Pixels)?.px?.toLong() ?: Long.MAX_VALUE
             val conservativeW = if (maxW < Long.MAX_VALUE) maxW else SVG_CONSERVATIVE_FALLBACK_PX
             val conservativeH = if (maxH < Long.MAX_VALUE) maxH else SVG_CONSERVATIVE_FALLBACK_PX
-            val rootTag = readRootSvgTag(source)
+            val rootTag = if (hasSafeSvgMimeCharset(mimeType)) {
+                readRootSvgTag(source)
+            } else {
+                RootSvgTag("", isComplete = false)
+            }
             val dims = parseSvgDimensions(rootTag)
             val intrinsicW = dims.width
             val intrinsicH = dims.height
@@ -724,6 +764,10 @@ internal class BudgetedForegroundDecoder(
                 scanned += 3L
             }
 
+            val prologStart = scanned
+            var seenXmlDecl = false
+            var seenPrologConstruct = false
+            var hasUnsafeXmlDecl = false
             var seenDoctype = false
             var hasRiskyDoctypeSubset = false
             var doctypeEntities: Map<String, String?> = emptyMap()
@@ -742,13 +786,33 @@ internal class BudgetedForegroundDecoder(
                 val available = minOf(peek.buffer.size, lookahead).toInt()
                 when {
                     available >= 4 && isXmlCommentStart(peek.buffer) -> {
+                        seenPrologConstruct = true
                         peek.skip(4L)
                         scanned += 4L
                         scanned = skipXmlComment(peek, scanned)
                         if (scanned < 0L) return RootSvgTag("", isComplete = false)
                     }
 
+                    available >= 6 && isXmlDeclarationCandidate(peek.buffer) -> {
+                        val atPrologStart = !seenXmlDecl && !seenPrologConstruct && scanned == prologStart
+                        val isExactStart = atPrologStart && isLowercaseXmlDeclStart(peek.buffer)
+                        seenXmlDecl = true
+                        peek.skip(5L)
+                        scanned += 5L
+                        val declResult = parseXmlDeclaration(peek, scanned)
+                        if (declResult.scanned < 0L) return RootSvgTag("", isComplete = false)
+                        scanned = declResult.scanned
+                        if (!isExactStart || !declResult.isSafe) {
+                            hasUnsafeXmlDecl = true
+                        }
+                    }
+
                     available >= 2 && peek.buffer[1L] == '?'.code.toByte() -> {
+                        val atPrologStart = !seenXmlDecl && !seenPrologConstruct && scanned == prologStart
+                        if (atPrologStart && available >= 4 && isXmlPrefixPiStart(peek.buffer)) {
+                            hasUnsafeXmlDecl = true
+                        }
+                        seenPrologConstruct = true
                         peek.skip(2L)
                         scanned += 2L
                         scanned = skipXmlProcessingInstruction(peek, scanned)
@@ -756,6 +820,7 @@ internal class BudgetedForegroundDecoder(
                     }
 
                     available >= 10 && !seenDoctype && isXmlDoctypeStart(peek.buffer) -> {
+                        seenPrologConstruct = true
                         seenDoctype = true
                         peek.skip(9L)
                         scanned += 9L
@@ -773,7 +838,11 @@ internal class BudgetedForegroundDecoder(
                         } else {
                             tag.copy(doctypeEntities = doctypeEntities)
                         }
-                        return if (hasRiskyDoctypeSubset) withEntities.copy(isComplete = false) else withEntities
+                        return if (hasRiskyDoctypeSubset || hasUnsafeXmlDecl) {
+                            withEntities.copy(isComplete = false)
+                        } else {
+                            withEntities
+                        }
                     }
 
                     else -> return RootSvgTag("", isComplete = false)
@@ -820,6 +889,207 @@ internal class BudgetedForegroundDecoder(
             return -1L
         }
 
+        private fun isSafeSvgEncoding(encoding: String): Boolean {
+            if (encoding.isEmpty()) return false
+            val resolved = try {
+                Charset.forName(encoding)
+            } catch (_: IllegalArgumentException) {
+                return false
+            }
+            if (resolved == Charsets.UTF_8 || resolved == Charsets.US_ASCII) return true
+            return resolved.name().lowercase(Locale.ROOT) in SAFE_SINGLE_BYTE_SVG_CHARSETS
+        }
+
+        private fun isHttpWhitespace(c: Char): Boolean = c == ' ' || c == '\t'
+
+        private fun hasSafeSvgMimeCharset(mimeType: String?): Boolean {
+            if (mimeType == null) return true
+            val firstSemicolon = mimeType.indexOf(';')
+            if (firstSemicolon < 0) return true
+            var i = firstSemicolon + 1
+            val len = mimeType.length
+            var seenCharset = false
+            while (i < len) {
+                while (i < len && (isHttpWhitespace(mimeType[i]) || mimeType[i] == ';')) {
+                    i++
+                }
+                if (i >= len) break
+                val nameStart = i
+                while (i < len && mimeType[i] != '=' && mimeType[i] != ';') {
+                    i++
+                }
+                val rawKey = mimeType.substring(nameStart, i)
+                if ('(' in rawKey || ')' in rawKey) return false
+                val key = rawKey.trim { isHttpWhitespace(it) }
+                val isCharset = key.equals("charset", ignoreCase = true)
+                if (i >= len || mimeType[i] == ';') {
+                    if (isCharset) return false
+                    i++
+                    continue
+                }
+                i++
+                while (i < len && isHttpWhitespace(mimeType[i])) {
+                    i++
+                }
+                val value: String
+                if (i < len && mimeType[i] == '"') {
+                    i++
+                    val sb = StringBuilder()
+                    var closed = false
+                    while (i < len) {
+                        val ch = mimeType[i++]
+                        if (ch == '\\') {
+                            if (i >= len) return false
+                            sb.append(mimeType[i++])
+                        } else if (ch == '"') {
+                            closed = true
+                            break
+                        } else {
+                            sb.append(ch)
+                        }
+                    }
+                    if (!closed) return false
+                    while (i < len && isHttpWhitespace(mimeType[i])) {
+                        i++
+                    }
+                    if (i < len && mimeType[i] != ';') return false
+                    value = sb.toString()
+                } else {
+                    val valueStart = i
+                    while (i < len && mimeType[i] != ';') {
+                        i++
+                    }
+                    value = mimeType.substring(valueStart, i).trim { isHttpWhitespace(it) }
+                }
+                if (isCharset) {
+                    if (seenCharset || !isSafeSvgEncoding(value)) return false
+                    seenCharset = true
+                }
+                if (i < len && mimeType[i] == ';') i++
+            }
+            return true
+        }
+
+        private fun isXmlPrefixPiStart(buffer: Buffer): Boolean {
+            if (buffer[1L] != '?'.code.toByte()) return false
+            val b2 = buffer[2L].toInt() and 0xFF
+            val b3 = buffer[3L].toInt() and 0xFF
+            return (b2 == 'x'.code || b2 == 'X'.code) && (b3 == 'm'.code || b3 == 'M'.code)
+        }
+
+        private fun isXmlDeclarationCandidate(buffer: Buffer): Boolean {
+            if (buffer[1L] != '?'.code.toByte()) return false
+            val b2 = buffer[2L].toInt() and 0xFF
+            val b3 = buffer[3L].toInt() and 0xFF
+            val b4 = buffer[4L].toInt() and 0xFF
+            val b5 = buffer[5L].toInt() and 0xFF
+            if (b2 != 'x'.code && b2 != 'X'.code) return false
+            if (b3 != 'm'.code && b3 != 'M'.code) return false
+            if (b4 != 'l'.code && b4 != 'L'.code) return false
+            return b5 < 0x80 && (isXmlWhitespaceByte(b5) || b5 == '?'.code || !isAttrNameChar(b5.toChar()))
+        }
+
+        private fun isLowercaseXmlDeclStart(buffer: Buffer): Boolean {
+            if (buffer[2L] != 'x'.code.toByte()) return false
+            if (buffer[3L] != 'm'.code.toByte()) return false
+            if (buffer[4L] != 'l'.code.toByte()) return false
+            return isXmlWhitespaceByte(buffer[5L].toInt() and 0xFF)
+        }
+
+        private fun parseXmlDeclaration(peek: BufferedSource, startScanned: Long): XmlDeclParseResult {
+            var scanned = startScanned
+            var prevQuestion = false
+            val bodyBytes = ByteArrayOutputStream()
+            var closed = false
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return XmlDeclParseResult(-1L, isSafe = false)
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                if (prevQuestion && b == '>'.code) {
+                    closed = true
+                    break
+                }
+                if (prevQuestion) {
+                    bodyBytes.write('?'.code)
+                }
+                if (b == '?'.code) {
+                    prevQuestion = true
+                } else {
+                    prevQuestion = false
+                    bodyBytes.write(b)
+                }
+            }
+            if (!closed) return XmlDeclParseResult(-1L, isSafe = false)
+            val body = String(bodyBytes.toByteArray(), Charsets.UTF_8)
+            return XmlDeclParseResult(scanned, isSafe = isSafeXmlDeclaration(body))
+        }
+
+        private fun isSafeXmlDeclaration(body: String): Boolean {
+            var i = 0
+            val end = body.length
+            var stage = 0
+            var encoding: String? = null
+            while (i < end) {
+                val wsStart = i
+                while (i < end && isXmlWhitespaceChar(body[i])) {
+                    i++
+                }
+                if (i >= end) break
+                if (i == wsStart) return false
+
+                val nameStart = i
+                while (i < end && body[i] in 'a'..'z') {
+                    i++
+                }
+                if (i == nameStart) return false
+                val name = body.substring(nameStart, i)
+                val nextStage = when (name) {
+                    "version" -> if (stage == 0) 1 else return false
+                    "encoding" -> if (stage == 1) 2 else return false
+                    "standalone" -> if (stage in 1..2) 3 else return false
+                    else -> return false
+                }
+
+                while (i < end && isXmlWhitespaceChar(body[i])) {
+                    i++
+                }
+                if (i >= end || body[i] != '=') return false
+                i++
+                while (i < end && isXmlWhitespaceChar(body[i])) {
+                    i++
+                }
+                if (i >= end) return false
+
+                val quote = body[i]
+                if (quote != '"' && quote != '\'') return false
+                i++
+                val valueStart = i
+                while (i < end && body[i] != quote) {
+                    i++
+                }
+                if (i >= end) return false
+                val value = body.substring(valueStart, i)
+                i++
+
+                when (name) {
+                    "version" -> {
+                        if (!value.startsWith("1.") || value.length <= 2) return false
+                        if (!value.substring(2).all { it in '0'..'9' }) return false
+                    }
+
+                    "encoding" -> encoding = value
+
+                    "standalone" -> {
+                        if (value != "yes" && value != "no") return false
+                    }
+                }
+                stage = nextStage
+            }
+            if (stage < 1) return false
+            val declaredEncoding = encoding ?: return true
+            return isSafeSvgEncoding(declaredEncoding)
+        }
+
         private fun skipXmlDoctype(peek: BufferedSource, startScanned: Long): DoctypeSkipResult {
             var scanned = startScanned
             var bracketDepth = 0
@@ -847,6 +1117,9 @@ internal class BudgetedForegroundDecoder(
                         continue
                     }
                     if (available >= 2L && peek.buffer[1L] == '?'.code.toByte()) {
+                        if (available >= 6L && isXmlDeclarationCandidate(peek.buffer)) {
+                            hasRiskyInternalSubset = true
+                        }
                         peek.skip(2L)
                         scanned += 2L
                         scanned = skipXmlProcessingInstruction(peek, scanned)
