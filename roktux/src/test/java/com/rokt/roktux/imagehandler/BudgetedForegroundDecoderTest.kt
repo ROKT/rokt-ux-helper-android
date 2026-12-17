@@ -1128,6 +1128,36 @@ class BudgetedForegroundDecoderTest {
         }
     }
 
+    @Test(timeout = 5_000L)
+    fun estimatesMalformedSvgWithLargeUnterminatedWhitespaceWidthInLinearTime() {
+        val max500 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(500, 500)).build()
+        val fillOptions = Options(context = context, size = Size(300, 300), scale = Scale.FILL, extras = max500)
+        val fitOptions = Options(context = context, size = Size(300, 300), scale = Scale.FIT, extras = max500)
+        val unterminatedWidthSvg = """<svg width="${" ".repeat(262_144)}""".toByteArray()
+        val unterminatedHeightSvg = """<svg height="100${" ".repeat(262_144)}""".toByteArray()
+        val largeCompleteSvg = """<svg data-pad="${"a".repeat(20_000)}" width="100" height="200"></svg>""".toByteArray()
+
+        val startNanos = System.nanoTime()
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(unterminatedWidthSvg, "image/svg+xml"), fillOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(300L * 300L * 4L, maxEdgePx = 300),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(unterminatedWidthSvg, "image/svg+xml"), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(unterminatedHeightSvg, "image/svg+xml"), fillOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(150L * 300L * 4L, maxEdgePx = 300),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(largeCompleteSvg, "image/svg+xml"), fitOptions),
+        )
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+        assertTrue("Expected linear-time SVG pre-flight estimation, took ${elapsedMs}ms", elapsedMs < 2_000L)
+    }
+
     private fun encodeJpegWithComment(width: Int, height: Int, comment: String): ByteArray {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val jpegOut = ByteArrayOutputStream()
