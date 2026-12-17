@@ -258,7 +258,27 @@ jobs:
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             args+=(--prerelease)
           elif [[ "$IS_MAIN" == "true" ]]; then
-            args+=(--latest)
+            if release_tags=$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name'
+            ); then
+              latest_stable=$(
+                printf '%s\n' "$release_tags" \
+                  | sed 's/^v//' \
+                  | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+                  | sort -V \
+                  | tail -n 1
+              )
+              tag_semver="${TAG#v}"
+              if [[ -z "$latest_stable" || "$(printf '%s\n%s\n' "$latest_stable" "$tag_semver" | sort -V | tail -n 1)" == "$tag_semver" ]]; then
+                args+=(--latest)
+              else
+                args+=(--latest=false)
+              fi
+            else
+              echo "::warning::Failed to list existing GitHub releases for $GITHUB_REPOSITORY; defaulting $TAG to --latest."
+              args+=(--latest)
+            fi
           else
             args+=(--latest=false)
           fi

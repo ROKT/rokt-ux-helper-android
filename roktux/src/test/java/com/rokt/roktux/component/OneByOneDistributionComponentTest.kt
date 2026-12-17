@@ -253,8 +253,10 @@ class OneByOneDistributionComponentTest {
         composeTestRule.waitForIdle()
         composeTestRule.mainClock.advanceTimeBy(1_000)
 
+        // Replacing an offer with no text announces via the live region and falls back to focusing the position label.
         composeTestRule.onNode(hasContentDescription("Offer 2 of 4"))
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+            .assertIsFocused()
     }
 
     @Test

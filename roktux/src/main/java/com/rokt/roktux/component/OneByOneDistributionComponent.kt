@@ -18,7 +18,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.TransitionUiModel
 import com.rokt.roktux.utils.AnimationState
@@ -53,6 +55,7 @@ internal class OneByOneDistributionComponent(
         val focusRequester = remember { FocusRequester() }
         val onePixel = with(LocalDensity.current) { 1.toDp() }
         val focusManager = LocalFocusManager.current
+        val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         val coroutineScope = rememberCoroutineScope()
         val storeCache = rememberOfferViewModelStoreCache()
         // Null for the first offer, which screen readers reach in page order; set for each offer that replaces one.
@@ -93,7 +96,7 @@ internal class OneByOneDistributionComponent(
                         ) ?: 0,
                 ) {
                     // An offer with no text: focus the position label instead.
-                    val entry = OfferEntryFocus(onNoText = { focusRequester.requestFocus() })
+                    val entry = OfferEntryFocus(onNoText = { focusRequester.requestFocus() }, isRtl = isRtl)
                     entryFocus = entry
                     onEventSent(LayoutContract.LayoutEvent.SetCurrentOffer(offerState.targetOfferIndex))
                     animationState = AnimationState.Show

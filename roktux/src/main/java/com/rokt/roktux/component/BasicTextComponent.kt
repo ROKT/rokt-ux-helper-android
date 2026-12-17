@@ -34,7 +34,8 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
             onEventSent = onEventSent,
         )
         if (value.isNotEmpty()) {
-            ReportReadableContentToGroup()
+            val hasReadableContent = textStyleUiState.value.isNotBlank()
+            if (hasReadableContent) ReportReadableContentToGroup()
             Text(
                 text = textStyleUiState.value,
                 style = textStyleUiState.textStyle,
@@ -48,7 +49,7 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
                         offerState = offerState,
                     )
                     .then(modifier)
-                    .then(offerEntryFocusModifier()),
+                    .then(if (hasReadableContent) offerEntryFocusModifier() else Modifier),
                 maxLines = boundedTextMaxLines(
                     requestedLineLimit = textStyleUiState.lineLimit,
                     textStyle = textStyleUiState.textStyle,

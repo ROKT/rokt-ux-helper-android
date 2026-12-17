@@ -1522,6 +1522,32 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
     }
 
     @Test
+    fun `SetCurrentOffer to a short last page clamps slot impressions to slots size`() = runTest {
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.ViewableItemsChanged(viewableItems = 2))
+        clearMocks(platformEvent, answers = false)
+
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.SetCurrentOffer(1))
+
+        val successState = layoutViewModel.viewState.first {
+            it is BaseContract.BaseViewState.Success && it.value.offerUiState.currentOfferIndex == 1
+        }
+            as BaseContract.BaseViewState.Success
+        assertEquals(1, successState.value.offerUiState.currentOfferIndex)
+        verify(timeout = 2000) {
+            platformEvent.invoke(
+                withArg { events ->
+                    assertThat(events).anyMatch {
+                        it.eventType == EventType.SignalImpression && it.parentGuid == "slotInstanceGuid1"
+                    }
+                    assertThat(events).anyMatch {
+                        it.eventType == EventType.SignalImpression && it.parentGuid == "creativeInstanceGuid1"
+                    }
+                },
+            )
+        }
+    }
+
+    @Test
     fun `FirstOfferLoaded should send the RoktPlatformEvent with SignalImpression for the layout and required metadata`() {
         // Act
         layoutViewModel.setEvent(LayoutContract.LayoutEvent.FirstOfferLoaded)

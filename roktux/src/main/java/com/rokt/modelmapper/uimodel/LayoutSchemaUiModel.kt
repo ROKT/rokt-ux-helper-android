@@ -76,7 +76,7 @@ sealed class LayoutSchemaUiModel(
         }
     }
 
-    data class ColumnUiModel(
+    data class ColumnUiModel @JvmOverloads constructor(
         override val ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
         override val containerProperties: ImmutableList<StateBlock<ContainerProperties>>?,
         override val conditionalTransitionModifiers: ConditionalTransitionModifier?,
@@ -85,7 +85,7 @@ sealed class LayoutSchemaUiModel(
         val accessibilityGrouped: Boolean = false,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
-    data class RowUiModel(
+    data class RowUiModel @JvmOverloads constructor(
         override val ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
         override val containerProperties: ImmutableList<StateBlock<ContainerProperties>>?,
         override val conditionalTransitionModifiers: ConditionalTransitionModifier?,
@@ -94,7 +94,7 @@ sealed class LayoutSchemaUiModel(
         val accessibilityGrouped: Boolean = false,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
-    data class BoxUiModel(
+    data class BoxUiModel @JvmOverloads constructor(
         override val ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
         override val containerProperties: ImmutableList<StateBlock<ContainerProperties>>?,
         override val conditionalTransitionModifiers: ConditionalTransitionModifier?,
@@ -305,7 +305,7 @@ sealed class LayoutSchemaUiModel(
         val edgeToEdgeDisplay: Boolean = true,
     ) : LayoutSchemaUiModel(ownModifiers, containerProperties, conditionalTransitionModifiers)
 
-    data class ImageUiModel(
+    data class ImageUiModel @JvmOverloads constructor(
         override val ownModifiers: ImmutableList<StateBlock<ModifierProperties>>?,
         override val containerProperties: ImmutableList<StateBlock<ContainerProperties>>?,
         override val conditionalTransitionModifiers: ConditionalTransitionModifier?,

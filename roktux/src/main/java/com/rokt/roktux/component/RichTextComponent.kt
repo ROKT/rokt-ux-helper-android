@@ -126,9 +126,12 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
             ) { url ->
                 onEventSent(LayoutContract.LayoutEvent.UrlSelected(url, model.openLinks))
             }
+            val hasReadableContent = content.text.isNotBlank()
             // Keep linked paragraphs in reading order while letting button labels merge into their button.
             val hasLinks = content.hasLinkAnnotations(0, content.length)
             val mergeDescendants = hasLinks && !LocalIsButtonContent.current
+            // Compose does not merge a self-merging child into an ancestor group, so reporting it could leave an empty stop.
+            if (hasReadableContent && !mergeDescendants) ReportReadableContentToGroup()
             val maxSpanFontSizeSp = remember(content, hasLinks, linkStyleUiState.textStyle.fontSize) {
                 val spanMax = content.spanStyles.maxOfOrNull { range ->
                     range.item.fontSize.takeIf { it.isSp }?.value ?: 0f
@@ -165,7 +168,7 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
                     )
                     .then(modifier)
                     .semantics(mergeDescendants = mergeDescendants) {}
-                    .then(offerEntryFocusModifier()),
+                    .then(if (hasReadableContent) offerEntryFocusModifier() else Modifier),
                 maxLines = boundedTextMaxLines(
                     requestedLineLimit = textStyleUiState.lineLimit,
                     textStyle = textStyleUiState.textStyle,

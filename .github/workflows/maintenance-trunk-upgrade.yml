@@ -130,12 +130,15 @@ jobs:
                 throw error;
               }
             };
+            let repositoryId = null;
             const fileAt = async (oid) => {
               const { repository } = await github.graphql(`query($owner: String!, $repo: String!, $oid: GitObjectID!) {
                 repository(owner: $owner, name: $repo) {
+                  id
                   object(oid: $oid) { ... on Commit { file(path: ".trunk/trunk.yaml") { oid mode type } } }
                 }
               }`, { ...target, oid });
+              repositoryId = repository.id;
               const file = repository.object?.file;
               if (file?.type !== 'blob' || file.mode !== 0o100644) {
                 throw new Error('Expected a regular tracked .trunk/trunk.yaml file');
@@ -159,23 +162,63 @@ jobs:
               throw new Error('The automation branch already has a different open pull request');
             }
             let headBlob = baseBlob;
+            let resetBranch = false;
             if (head && head !== baseSha) {
               const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
                 ...target, basehead: `${baseSha}...${head}`, per_page: 1
               });
               if (!Array.isArray(comparison.files) ||
-                  comparison.files.some(file => file.filename !== path || file.status !== 'modified') ||
-                  (comparison.merge_base_commit.sha !== baseSha &&
-                   await fileAt(comparison.merge_base_commit.sha) !== baseBlob)) {
+                  comparison.files.some(file => file.filename !== path || file.status !== 'modified')) {
                 throw new Error('The automation branch is no longer safe to update. Review its differences first.');
               }
               headBlob = await fileAt(head);
+              if (comparison.merge_base_commit.sha !== baseSha &&
+                  await fileAt(comparison.merge_base_commit.sha) !== baseBlob) {
+                if (open.length) {
+                  throw new Error('The automation branch is no longer safe to update. Review its differences first.');
+                }
+                const { data: closed } = await github.rest.pulls.list({
+                  ...target, state: 'closed', head: `${target.owner}:${branch}`,
+                  sort: 'updated', direction: 'desc', per_page: 20
+                });
+                const wasMerged = closed.some(pr => Boolean(pr.merged_at) && pr.base.ref === base &&
+                  pr.head.sha === head && pr.head.repo?.full_name?.toLowerCase() === repoName.toLowerCase());
+                if (!wasMerged) {
+                  throw new Error('The automation branch is no longer safe to update. Review its differences first.');
+                }
+                resetBranch = true;
+                headBlob = baseBlob;
+              }
             }
 
             await checkBase();
             if (!head) {
               await github.rest.git.createRef({ ...target, ref: `${refPrefix}${branch}`, sha: baseSha });
               head = baseSha;
+            } else if (resetBranch) {
+              try {
+                await github.graphql(`mutation($input: UpdateRefsInput!) {
+                  updateRefs(input: $input) { clientMutationId }
+                }`, {
+                  input: {
+                    repositoryId,
+                    refUpdates: [{ name: `${refPrefix}${branch}`, beforeOid: head, afterOid: baseSha, force: true }]
+                  },
+                  headers: { accept: 'application/vnd.github.update-refs-preview+json' }
+                });
+                head = baseSha;
+              } catch {
+                let currentHead = head;
+                try {
+                  currentHead = await tip(branch, true);
+                } catch {
+                  // Preserve the reset failure message below if the tip check also fails.
+                }
+                if (currentHead !== head) {
+                  throw new Error('Automation branch advanced; rerun the upgrade');
+                }
+                throw new Error('Could not reset the stale automation branch. Check permissions or rerun the upgrade.');
+              }
             }
             if (headBlob !== blob) {
               try {

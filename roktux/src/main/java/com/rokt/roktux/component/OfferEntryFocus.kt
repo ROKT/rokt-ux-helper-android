@@ -45,11 +45,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  * entry closes, so text that appears later never takes focus.
  */
 @Stable
-internal class OfferEntryFocus(private val onNoText: () -> Unit = {}) {
+internal class OfferEntryFocus(private val onNoText: () -> Unit = {}, private val isRtl: Boolean = false) {
     internal class Candidate {
         val focusRequester = FocusRequester()
         var top: Float = Float.NaN
         var left: Float = Float.NaN
+        var right: Float = Float.NaN
     }
 
     private val candidates = mutableListOf<Candidate>()
@@ -76,11 +77,16 @@ internal class OfferEntryFocus(private val onNoText: () -> Unit = {}) {
     suspend fun select(waitForTextMs: Long) {
         val hasText = withTimeoutOrNull(waitForTextMs) { firstText.await() } != null
         if (hasText) waitForTextsToSettle()
-        val chosen = choose() ?: return
-        // Wait for the chosen node to attach its focus modifiers before moving focus to it.
-        withFrameNanos { }
-        // A text that left during that frame has no focus target attached any more.
-        if (chosen in candidates) chosen.focusRequester.requestFocus()
+        var chosen = choose() ?: return
+        while (true) {
+            // Wait for the chosen node to attach its focus modifiers before moving focus to it.
+            withFrameNanos { }
+            if (chosen in candidates) {
+                chosen.focusRequester.requestFocus()
+                return
+            }
+            chosen = rechoose() ?: return
+        }
     }
 
     private suspend fun waitForTextsToSettle() {
@@ -96,12 +102,28 @@ internal class OfferEntryFocus(private val onNoText: () -> Unit = {}) {
     /** Picks the placed candidate nearest the top, then the start, of the offer. With none, falls back and closes. */
     fun choose(): Candidate? {
         if (target == null && !isClosed) {
-            target = candidates
-                .filter { !it.top.isNaN() }
-                .minWithOrNull(compareBy<Candidate>({ it.top }, { it.left }))
+            target = pickCandidate()
             if (target == null) close()
         }
         return target
+    }
+
+    private fun rechoose(): Candidate? {
+        if (isClosed) return null
+        target = pickCandidate()
+        if (target == null) close()
+        return target
+    }
+
+    private fun pickCandidate(): Candidate? {
+        val comparator = if (isRtl) {
+            compareBy<Candidate>({ it.top }, { -(if (!it.right.isNaN()) it.right else it.left) })
+        } else {
+            compareBy<Candidate>({ it.top }, { it.left })
+        }
+        return candidates
+            .filter { !it.top.isNaN() }
+            .minWithOrNull(comparator)
     }
 
     private fun close() {
@@ -156,6 +178,7 @@ internal fun offerEntryFocusModifier(): Modifier {
         val offset = it.positionInRoot()
         candidate.top = offset.y
         candidate.left = offset.x
+        candidate.right = offset.x + it.size.width
     }
     if (entry.target !== candidate || !isActive) return positioned
     return positioned

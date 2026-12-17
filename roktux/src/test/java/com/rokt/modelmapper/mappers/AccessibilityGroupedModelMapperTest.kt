@@ -1,5 +1,7 @@
 package com.rokt.modelmapper.mappers
 
+import androidx.compose.ui.layout.ContentScale
+import com.rokt.modelmapper.uimodel.ConditionalTransitionModifier
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.network.model.AccessibilityGroupedLayoutChildren
 import com.rokt.network.model.BasicTextModel
@@ -12,6 +14,7 @@ import com.rokt.network.model.StaticImageModel
 import com.rokt.network.model.StaticImageUrl
 import com.rokt.network.model.WhenModel
 import com.rokt.network.model.ZStackModel
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.serialization.json.Json
 import org.assertj.core.api.Assertions.assertThat
@@ -93,6 +96,51 @@ class AccessibilityGroupedModelMapperTest {
         assertThat(transformStaticImage(hidden).accessibilityHidden).isTrue()
         assertThat(transformStaticImage(shown).accessibilityHidden).isFalse()
         assertThat(transformStaticImage(shown).alt).isEqualTo("Logo")
+    }
+
+    @Test
+    fun `ui model data classes expose legacy JVM constructor overloads without new trailing booleans`() {
+        val columnCtor = LayoutSchemaUiModel.ColumnUiModel::class.java.getConstructor(
+            ImmutableList::class.java,
+            ImmutableList::class.java,
+            ConditionalTransitionModifier::class.java,
+            Boolean::class.javaPrimitiveType,
+            ImmutableList::class.java,
+        )
+        val column = columnCtor.newInstance(null, null, null, false, persistentListOf<LayoutSchemaUiModel?>())
+        assertThat(column.accessibilityGrouped).isFalse()
+
+        val rowCtor = LayoutSchemaUiModel.RowUiModel::class.java.getConstructor(
+            ImmutableList::class.java,
+            ImmutableList::class.java,
+            ConditionalTransitionModifier::class.java,
+            Boolean::class.javaPrimitiveType,
+            ImmutableList::class.java,
+        )
+        val row = rowCtor.newInstance(null, null, null, false, persistentListOf<LayoutSchemaUiModel?>())
+        assertThat(row.accessibilityGrouped).isFalse()
+
+        val boxCtor = LayoutSchemaUiModel.BoxUiModel::class.java.getConstructor(
+            ImmutableList::class.java,
+            ImmutableList::class.java,
+            ConditionalTransitionModifier::class.java,
+            ImmutableList::class.java,
+        )
+        val box = boxCtor.newInstance(null, null, null, persistentListOf<LayoutSchemaUiModel?>())
+        assertThat(box.accessibilityGrouped).isFalse()
+
+        val imageCtor = LayoutSchemaUiModel.ImageUiModel::class.java.getConstructor(
+            ImmutableList::class.java,
+            ImmutableList::class.java,
+            ConditionalTransitionModifier::class.java,
+            String::class.java,
+            String::class.java,
+            String::class.java,
+            ContentScale::class.java,
+            String::class.java,
+        )
+        val image = imageCtor.newInstance(null, null, null, "https://example.com/a.png", null, null, null, "Logo")
+        assertThat(image.accessibilityHidden).isFalse()
     }
 
     private fun staticImage(node: String): LayoutSchemaModel.StaticImage = Json.decodeFromString<LayoutSchemaModel>("""{"type":"StaticImage","node":$node}""") as LayoutSchemaModel.StaticImage

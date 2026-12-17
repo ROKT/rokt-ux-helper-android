@@ -59,14 +59,25 @@ const existingPR = {
     base: { ref: "main" },
     head: { sha: oldHead, repo: { full_name: repoName } },
 };
+const mergedPR = {
+    ...existingPR,
+    merged_at: "2026-11-01T00:00:00Z",
+};
+const repoId = "R_kgDOExample";
 
 function fixture({
     input = contents,
     baseTips = [baseSha],
     head = null,
     open = [],
+    closed = [],
     files = [{ filename: path, status: "modified" }],
+    mergeBase = baseSha,
+    mergeBaseBlob = oldBlob,
     baseBlob = oldBlob,
+    headMode = 0o100644,
+    moveBeforeReset = false,
+    failReset = false,
     moveBeforeCommit = false,
     moveAfterCommit = false,
 } = {}) {
@@ -96,8 +107,8 @@ function fixture({
                 },
             },
             pulls: {
-                async list() {
-                    return { data: open };
+                async list({ state }) {
+                    return { data: state === "closed" ? closed : open };
                 },
                 async create({ owner, repo, head, base }) {
                     writes.push(["createPR", { owner, repo, head, base }]);
@@ -106,32 +117,51 @@ function fixture({
             repos: {
                 async compareCommitsWithBasehead() {
                     return {
-                        data: { files, merge_base_commit: { sha: baseSha } },
+                        data: { files, merge_base_commit: { sha: mergeBase } },
                     };
                 },
             },
         },
-        async graphql(query, { input: commit, oid }) {
+        async graphql(query, { input: mutationInput, oid }) {
             if (query.includes("createCommitOnBranch(")) {
-                writes.push(["commit", commit]);
+                writes.push(["commit", mutationInput]);
                 if (moveBeforeCommit) head = movedHead;
-                if (commit.expectedHeadOid !== head) {
+                if (mutationInput.expectedHeadOid !== head) {
                     throw new Error("Mock API error: example request details");
                 }
                 head = moveAfterCommit ? movedHead : newHead;
                 return { createCommitOnBranch: { commit: { oid: newHead } } };
             }
+            if (query.includes("updateRefs(")) {
+                writes.push(["updateRefs", mutationInput]);
+                if (failReset) {
+                    throw new Error("Mock API error: updateRefs failed");
+                }
+                if (moveBeforeReset) head = movedHead;
+                const [update] = mutationInput.refUpdates;
+                if (update.beforeOid !== head) {
+                    throw new Error("Ref moved before updateRefs");
+                }
+                head = update.afterOid;
+                return { updateRefs: { clientMutationId: null } };
+            }
             assert.ok(query.includes("object(oid:"));
             assert.ok(
-                oid === baseSha || oid === oldHead,
+                oid === baseSha || oid === oldHead || oid === mergeBase,
                 "Unexpected commit read",
             );
+            const oidBlob =
+                oid === baseSha
+                    ? baseBlob
+                    : oid === mergeBase
+                      ? mergeBaseBlob
+                      : oldBlob;
             const file = {
                 type: "blob",
-                mode: 0o100644,
-                oid: oid === baseSha ? baseBlob : oldBlob,
+                mode: oid === oldHead ? headMode : 0o100644,
+                oid: oidBlob,
             };
-            return { repository: { object: { file } } };
+            return { repository: { id: repoId, object: { file } } };
         },
     };
     const execute = () => {
@@ -257,4 +287,146 @@ test("does not open a PR if the branch advances after the commit", async () => {
     });
     await assert.rejects(execute, /Automation branch advanced/);
     assert.deepEqual(calls(writes), [expectedCommit(oldHead)]);
+});
+
+test("resets a stale automation branch left behind after a squash merge when no PR is open", async () => {
+    const staleMergeBase = "f".repeat(40);
+    const { execute, writes } = fixture({
+        head: oldHead,
+        open: [],
+        closed: [mergedPR],
+        mergeBase: staleMergeBase,
+        mergeBaseBlob: "1".repeat(40),
+        baseBlob: oldBlob,
+    });
+    await execute();
+    assert.deepEqual(calls(writes), [
+        [
+            "updateRefs",
+            {
+                repositoryId: repoId,
+                refUpdates: [
+                    {
+                        name: `refs/heads/${branch}`,
+                        beforeOid: oldHead,
+                        afterOid: baseSha,
+                        force: true,
+                    },
+                ],
+            },
+        ],
+        expectedCommit(baseSha),
+        ["createPR", { ...repo, head: branch, base: "main" }],
+    ]);
+});
+
+test("keeps updating a diverged branch without reset when base config blob still matches merge base", async () => {
+    const staleMergeBase = "f".repeat(40);
+    const { execute, writes } = fixture({
+        head: oldHead,
+        open: [],
+        closed: [{ ...existingPR, merged_at: null }],
+        mergeBase: staleMergeBase,
+        mergeBaseBlob: oldBlob,
+        baseBlob: oldBlob,
+    });
+    await execute();
+    assert.deepEqual(calls(writes), [
+        expectedCommit(oldHead),
+        ["createPR", { ...repo, head: branch, base: "main" }],
+    ]);
+});
+
+test("rejects a diverged branch whose closed PR was not merged", async () => {
+    const staleMergeBase = "f".repeat(40);
+    const { execute, writes } = fixture({
+        head: oldHead,
+        open: [],
+        closed: [{ ...existingPR, merged_at: null }],
+        mergeBase: staleMergeBase,
+        mergeBaseBlob: "1".repeat(40),
+        baseBlob: oldBlob,
+    });
+    await assert.rejects(
+        execute,
+        /automation branch is no longer safe to update/,
+    );
+    assert.deepEqual(writes, []);
+});
+
+test("rejects a diverged branch when an open PR exists and base config changed", async () => {
+    const staleMergeBase = "f".repeat(40);
+    const { execute, writes } = fixture({
+        head: oldHead,
+        open: [existingPR],
+        mergeBase: staleMergeBase,
+        mergeBaseBlob: "1".repeat(40),
+        baseBlob: oldBlob,
+    });
+    await assert.rejects(
+        execute,
+        /automation branch is no longer safe to update/,
+    );
+    assert.deepEqual(writes, []);
+});
+
+test("does not reset a stale branch if it advances before updateRefs", async () => {
+    const staleMergeBase = "f".repeat(40);
+    const { execute, writes } = fixture({
+        head: oldHead,
+        open: [],
+        closed: [mergedPR],
+        mergeBase: staleMergeBase,
+        mergeBaseBlob: "1".repeat(40),
+        moveBeforeReset: true,
+    });
+    await assert.rejects(execute, /Automation branch advanced/);
+    assert.deepEqual(calls(writes), [
+        [
+            "updateRefs",
+            {
+                repositoryId: repoId,
+                refUpdates: [
+                    {
+                        name: `refs/heads/${branch}`,
+                        beforeOid: oldHead,
+                        afterOid: baseSha,
+                        force: true,
+                    },
+                ],
+            },
+        ],
+    ]);
+});
+
+test("reports non-race updateRefs failures separately from branch advances", async () => {
+    const staleMergeBase = "f".repeat(40);
+    const { execute, writes } = fixture({
+        head: oldHead,
+        open: [],
+        closed: [mergedPR],
+        mergeBase: staleMergeBase,
+        mergeBaseBlob: "1".repeat(40),
+        failReset: true,
+    });
+    await assert.rejects(
+        execute,
+        /Could not reset the stale automation branch/,
+    );
+    assert.deepEqual(calls(writes), [
+        [
+            "updateRefs",
+            {
+                repositoryId: repoId,
+                refUpdates: [
+                    {
+                        name: `refs/heads/${branch}`,
+                        beforeOid: oldHead,
+                        afterOid: baseSha,
+                        force: true,
+                    },
+                ],
+            },
+        ],
+    ]);
 });
