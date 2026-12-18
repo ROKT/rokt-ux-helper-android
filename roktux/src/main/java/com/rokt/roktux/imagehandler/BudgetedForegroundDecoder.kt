@@ -206,13 +206,10 @@ internal class BudgetedForegroundDecoder(
         val content: String,
         val isComplete: Boolean,
         val doctypeEntities: Map<String, String?> = emptyMap(),
+        val isSvgCandidate: Boolean = content.isNotEmpty(),
     )
 
-    private data class DoctypeSkipResult(
-        val scanned: Long,
-        val hasRiskyInternalSubset: Boolean,
-        val doctypeEntities: Map<String, String?> = emptyMap(),
-    )
+    private data class DoctypeSkipResult(val scanned: Long, val doctypeEntities: Map<String, String?> = emptyMap())
 
     private data class XmlDeclParseResult(val scanned: Long, val isSafe: Boolean)
 
@@ -642,7 +639,9 @@ internal class BudgetedForegroundDecoder(
             val header = readSvgHeader(source)
             if (header.contains("<svg", ignoreCase = true)) return true
             val startsWithTag = header.removePrefix("\uFEFF").trimStart().startsWith("<")
-            return startsWithTag && readRootSvgTag(source).content.isNotEmpty()
+            if (!startsWithTag) return false
+            val rootTag = readRootSvgTag(source)
+            return rootTag.content.isNotEmpty() || rootTag.isSvgCandidate
         }
 
         @OptIn(ExperimentalCoilApi::class)
@@ -769,7 +768,6 @@ internal class BudgetedForegroundDecoder(
             var seenPrologConstruct = false
             var hasUnsafeXmlDecl = false
             var seenDoctype = false
-            var hasRiskyDoctypeSubset = false
             var doctypeEntities: Map<String, String?> = emptyMap()
             while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
                 if (!peek.request(1L)) return RootSvgTag("", isComplete = false)
@@ -825,9 +823,11 @@ internal class BudgetedForegroundDecoder(
                         peek.skip(9L)
                         scanned += 9L
                         val doctypeResult = skipXmlDoctype(peek, scanned)
-                        if (doctypeResult.scanned < 0L) return RootSvgTag("", isComplete = false)
+                        if (doctypeResult.scanned < 0L) {
+                            val hasLateSvgTag = containsSvgTagStart(source.peek(), SVG_ROOT_TAG_MAX_SCAN_BYTES)
+                            return RootSvgTag("", isComplete = false, isSvgCandidate = hasLateSvgTag)
+                        }
                         scanned = doctypeResult.scanned
-                        hasRiskyDoctypeSubset = doctypeResult.hasRiskyInternalSubset
                         doctypeEntities = doctypeResult.doctypeEntities
                     }
 
@@ -838,7 +838,7 @@ internal class BudgetedForegroundDecoder(
                         } else {
                             tag.copy(doctypeEntities = doctypeEntities)
                         }
-                        return if (hasRiskyDoctypeSubset || hasUnsafeXmlDecl) {
+                        return if (hasUnsafeXmlDecl) {
                             withEntities.copy(isComplete = false)
                         } else {
                             withEntities
@@ -1090,70 +1090,175 @@ internal class BudgetedForegroundDecoder(
             return isSafeSvgEncoding(declaredEncoding)
         }
 
-        private fun skipXmlDoctype(peek: BufferedSource, startScanned: Long): DoctypeSkipResult {
+        private fun skipXmlWhitespace(peek: BufferedSource, startScanned: Long): Long {
             var scanned = startScanned
-            var bracketDepth = 0
-            var hasRiskyInternalSubset = false
-            var quote = 0
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (!isXmlWhitespaceByte(b)) return scanned
+                peek.skip(1L)
+                scanned++
+            }
+            return -1L
+        }
+
+        private fun isXmlPubidChar(b: Int): Boolean = when {
+            b == 0x20 || b == 0x0D || b == 0x0A -> true
+            b in 'a'.code..'z'.code || b in 'A'.code..'Z'.code || b in '0'.code..'9'.code -> true
+            else -> b.toChar() in "-'()+,./:=?;!*#@\$_%"
+        }
+
+        private fun skipXmlQuotedLiteral(
+            peek: BufferedSource,
+            startScanned: Long,
+            requirePubidChars: Boolean = false,
+        ): Long {
+            if (startScanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES || !peek.request(1L)) return -1L
+            val quote = peek.buffer[0L].toInt() and 0xFF
+            if (quote != '"'.code && quote != '\''.code) return -1L
+            peek.skip(1L)
+            var scanned = startScanned + 1L
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                if (b == quote) return scanned
+                if (requirePubidChars && !isXmlPubidChar(b)) return -1L
+            }
+            return -1L
+        }
+
+        private fun containsSvgTagStart(peek: BufferedSource, maxScanBytes: Long): Boolean {
+            var scanned = 0L
+            while (scanned + 5L <= maxScanBytes) {
+                val lookahead = minOf(5L, maxScanBytes - scanned)
+                if (!peek.request(lookahead)) return false
+                if (peek.buffer[0L] == '<'.code.toByte() && isSvgTagStart(peek.buffer)) {
+                    return true
+                }
+                peek.skip(1L)
+                scanned++
+            }
+            return false
+        }
+
+        private fun skipXmlDoctype(peek: BufferedSource, startScanned: Long): DoctypeSkipResult {
+            var scanned = skipXmlWhitespace(peek, startScanned)
+            if (scanned <= startScanned) return DoctypeSkipResult(-1L)
+
+            val nameBytes = ByteArrayOutputStream()
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return DoctypeSkipResult(-1L)
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (isXmlWhitespaceByte(b) || b == '>'.code || b == '['.code) break
+                peek.skip(1L)
+                scanned++
+                nameBytes.write(b)
+            }
+            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES) return DoctypeSkipResult(-1L)
+            val rootName = String(nameBytes.toByteArray(), Charsets.UTF_8)
+            if (!isXmlName(rootName)) return DoctypeSkipResult(-1L)
+
+            val afterName = scanned
+            scanned = skipXmlWhitespace(peek, scanned)
+            if (scanned < 0L || !peek.request(1L)) return DoctypeSkipResult(-1L)
+            val sawWsAfterName = scanned > afterName
+
+            var next = peek.buffer[0L].toInt() and 0xFF
+            if (next != '>'.code && next != '['.code) {
+                if (!sawWsAfterName) return DoctypeSkipResult(-1L)
+                val keywordBytes = ByteArrayOutputStream()
+                while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES && keywordBytes.size() < 7) {
+                    if (!peek.request(1L)) return DoctypeSkipResult(-1L)
+                    val b = peek.buffer[0L].toInt() and 0xFF
+                    if (isXmlWhitespaceByte(b)) break
+                    peek.skip(1L)
+                    scanned++
+                    keywordBytes.write(b)
+                }
+                val keyword = String(keywordBytes.toByteArray(), Charsets.UTF_8)
+                val afterKeyword = scanned
+                scanned = skipXmlWhitespace(peek, scanned)
+                if (scanned <= afterKeyword) return DoctypeSkipResult(-1L)
+                when (keyword) {
+                    "SYSTEM" -> {
+                        scanned = skipXmlQuotedLiteral(peek, scanned)
+                        if (scanned < 0L) return DoctypeSkipResult(-1L)
+                    }
+
+                    "PUBLIC" -> {
+                        scanned = skipXmlQuotedLiteral(peek, scanned, requirePubidChars = true)
+                        if (scanned < 0L) return DoctypeSkipResult(-1L)
+                        val afterPubId = scanned
+                        scanned = skipXmlWhitespace(peek, scanned)
+                        if (scanned <= afterPubId) return DoctypeSkipResult(-1L)
+                        scanned = skipXmlQuotedLiteral(peek, scanned)
+                        if (scanned < 0L) return DoctypeSkipResult(-1L)
+                    }
+
+                    else -> return DoctypeSkipResult(-1L)
+                }
+                scanned = skipXmlWhitespace(peek, scanned)
+                if (scanned < 0L || !peek.request(1L)) return DoctypeSkipResult(-1L)
+                next = peek.buffer[0L].toInt() and 0xFF
+            }
+
+            if (next == '>'.code) {
+                peek.skip(1L)
+                return DoctypeSkipResult(scanned = scanned + 1L)
+            }
+            if (next != '['.code) return DoctypeSkipResult(-1L)
+            peek.skip(1L)
+            scanned++
+
             val entities = HashMap<String, String?>()
             while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
-                if (!peek.request(1L)) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
-                if (quote != 0) {
-                    val b = peek.readByte().toInt() and 0xFF
-                    scanned++
-                    if (b == quote) quote = 0
-                    continue
-                }
+                scanned = skipXmlWhitespace(peek, scanned)
+                if (scanned < 0L || !peek.request(1L)) return DoctypeSkipResult(-1L)
                 val b = peek.buffer[0L].toInt() and 0xFF
-                if (bracketDepth > 0 && b == '<'.code) {
-                    val lookahead = minOf(9L, SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned)
-                    peek.request(lookahead)
-                    val available = minOf(peek.buffer.size, lookahead)
-                    if (available >= 4L && isXmlCommentStart(peek.buffer)) {
+                if (b == ']'.code) {
+                    peek.skip(1L)
+                    scanned++
+                    scanned = skipXmlWhitespace(peek, scanned)
+                    if (scanned < 0L || !peek.request(1L)) return DoctypeSkipResult(-1L)
+                    if ((peek.buffer[0L].toInt() and 0xFF) != '>'.code) return DoctypeSkipResult(-1L)
+                    peek.skip(1L)
+                    return DoctypeSkipResult(scanned = scanned + 1L, doctypeEntities = entities)
+                }
+                if (b != '<'.code) return DoctypeSkipResult(-1L)
+
+                val lookahead = minOf(9L, SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned)
+                peek.request(lookahead)
+                val available = minOf(peek.buffer.size, lookahead)
+                when {
+                    available >= 4L && isXmlCommentStart(peek.buffer) -> {
                         peek.skip(4L)
                         scanned += 4L
                         scanned = skipXmlComment(peek, scanned)
-                        if (scanned < 0L) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
-                        continue
+                        if (scanned < 0L) return DoctypeSkipResult(-1L)
                     }
-                    if (available >= 2L && peek.buffer[1L] == '?'.code.toByte()) {
+
+                    available >= 2L && peek.buffer[1L] == '?'.code.toByte() -> {
                         if (available >= 6L && isXmlDeclarationCandidate(peek.buffer)) {
-                            hasRiskyInternalSubset = true
+                            return DoctypeSkipResult(-1L)
                         }
                         peek.skip(2L)
                         scanned += 2L
                         scanned = skipXmlProcessingInstruction(peek, scanned)
-                        if (scanned < 0L) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
-                        continue
+                        if (scanned < 0L) return DoctypeSkipResult(-1L)
                     }
-                    if (available >= 9L && isXmlAttlistStart(peek.buffer)) {
-                        hasRiskyInternalSubset = true
-                    }
-                    if (bracketDepth == 1 && available >= 9L && isXmlEntityStart(peek.buffer)) {
+
+                    available >= 9L && isXmlEntityStart(peek.buffer) -> {
                         peek.skip(8L)
                         scanned += 8L
                         scanned = parseXmlEntityDecl(peek, scanned, entities)
-                        if (scanned < 0L) return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
-                        continue
+                        if (scanned < 0L) return DoctypeSkipResult(-1L)
                     }
-                }
-                peek.skip(1L)
-                scanned++
-                if (b == '>'.code && bracketDepth == 0) {
-                    return DoctypeSkipResult(
-                        scanned = scanned,
-                        hasRiskyInternalSubset = hasRiskyInternalSubset,
-                        doctypeEntities = entities,
-                    )
-                }
-                when {
-                    b == '"'.code || b == '\''.code -> quote = b
-                    b == '['.code -> bracketDepth++
-                    b == ']'.code && bracketDepth > 0 -> bracketDepth--
-                    b == '%'.code && bracketDepth > 0 -> hasRiskyInternalSubset = true
+
+                    else -> return DoctypeSkipResult(-1L)
                 }
             }
-            return DoctypeSkipResult(-1L, hasRiskyInternalSubset)
+            return DoctypeSkipResult(-1L)
         }
 
         private fun parseXmlEntityDecl(
@@ -1161,17 +1266,10 @@ internal class BudgetedForegroundDecoder(
             startScanned: Long,
             entities: MutableMap<String, String?>,
         ): Long {
-            var scanned = startScanned
-            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
-                if (!peek.request(1L)) return -1L
-                val b = peek.buffer[0L].toInt() and 0xFF
-                if (!isXmlWhitespaceByte(b)) break
-                peek.skip(1L)
-                scanned++
-            }
-            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES || !peek.request(1L)) return -1L
+            var scanned = skipXmlWhitespace(peek, startScanned)
+            if (scanned <= startScanned || !peek.request(1L)) return -1L
             val first = peek.buffer[0L].toInt() and 0xFF
-            if (first == '%'.code) return scanned
+            if (first == '%'.code) return -1L
 
             val nameBytes = ByteArrayOutputStream()
             while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
@@ -1184,23 +1282,13 @@ internal class BudgetedForegroundDecoder(
             }
             if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES) return -1L
             val name = String(nameBytes.toByteArray(), Charsets.UTF_8)
-            if (!isXmlName(name)) return scanned
+            if (!isXmlName(name)) return -1L
 
-            var sawWhitespace = false
-            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
-                if (!peek.request(1L)) return -1L
-                val b = peek.buffer[0L].toInt() and 0xFF
-                if (!isXmlWhitespaceByte(b)) break
-                sawWhitespace = true
-                peek.skip(1L)
-                scanned++
-            }
-            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES || !peek.request(1L)) return -1L
+            val afterName = scanned
+            scanned = skipXmlWhitespace(peek, scanned)
+            if (scanned <= afterName || !peek.request(1L)) return -1L
             val quote = peek.buffer[0L].toInt() and 0xFF
-            if (!sawWhitespace || (quote != '"'.code && quote != '\''.code)) {
-                if (name !in entities) entities[name] = null
-                return scanned
-            }
+            if (quote != '"'.code && quote != '\''.code) return -1L
             peek.skip(1L)
             scanned++
 
@@ -1215,6 +1303,7 @@ internal class BudgetedForegroundDecoder(
                     closed = true
                     break
                 }
+                if (b == '%'.code) return -1L
                 if (valueBytes.size() <= SVG_NAMESPACE_URI.length) {
                     valueBytes.write(b)
                 } else {
@@ -1223,22 +1312,13 @@ internal class BudgetedForegroundDecoder(
             }
             if (!closed) return -1L
 
-            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
-                if (!peek.request(1L)) return -1L
-                val b = peek.buffer[0L].toInt() and 0xFF
-                if (!isXmlWhitespaceByte(b)) break
-                peek.skip(1L)
-                scanned++
-            }
-            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES || !peek.request(1L)) return -1L
-            if ((peek.buffer[0L].toInt() and 0xFF) == '>'.code) {
-                peek.skip(1L)
-                scanned++
-                if (name !in entities) {
-                    entities[name] = if (valueTooLong) null else String(valueBytes.toByteArray(), Charsets.UTF_8)
-                }
-            } else if (name !in entities) {
-                entities[name] = null
+            scanned = skipXmlWhitespace(peek, scanned)
+            if (scanned < 0L || !peek.request(1L)) return -1L
+            if ((peek.buffer[0L].toInt() and 0xFF) != '>'.code) return -1L
+            peek.skip(1L)
+            scanned++
+            if (name !in entities) {
+                entities[name] = if (valueTooLong) null else String(valueBytes.toByteArray(), Charsets.UTF_8)
             }
             return scanned
         }
@@ -1287,14 +1367,6 @@ internal class BudgetedForegroundDecoder(
                 if (buffer[i.toLong()] != expected[i].code.toByte()) return false
             }
             return isXmlWhitespaceByte(buffer[9L].toInt() and 0xFF)
-        }
-
-        private fun isXmlAttlistStart(buffer: Buffer): Boolean {
-            val expected = "<!ATTLIST"
-            for (i in expected.indices) {
-                if (buffer[i.toLong()] != expected[i].code.toByte()) return false
-            }
-            return true
         }
 
         private fun isXmlEntityStart(buffer: Buffer): Boolean {
