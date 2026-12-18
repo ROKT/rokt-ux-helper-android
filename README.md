@@ -62,7 +62,7 @@ The [Android integration guide](https://docs.rokt.com/server-to-server/android/)
 - To learn about how to release the UX Helper modules, check out the [releasing guide](RELEASING.md)
 
 > [!NOTE]
-> `CHANGELOG.md` is generated automatically by the "Release – Draft" workflow from conventional commit PR titles. **Do not edit it in feature branches** — manual entries will be overwritten at release time. See [RELEASING.md](RELEASING.md) for details.
+> `CHANGELOG.md` is generated automatically at release time from conventional commit PR titles. **Do not edit it in feature branches** — each release writes its own entries from the PR titles. See [RELEASING.md](RELEASING.md) for details.
 
 ## Jetpack Compose Compatibility
 
