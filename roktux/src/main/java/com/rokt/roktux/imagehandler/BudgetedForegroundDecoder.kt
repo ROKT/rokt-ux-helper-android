@@ -1397,9 +1397,7 @@ internal class BudgetedForegroundDecoder(
             val b2 = buffer[2L].toInt() and 0xFF
             val b3 = buffer[3L].toInt() and 0xFF
             val b4 = buffer[4L].toInt() and 0xFF
-            if (b1 != 's'.code && b1 != 'S'.code) return false
-            if (b2 != 'v'.code && b2 != 'V'.code) return false
-            if (b3 != 'g'.code && b3 != 'G'.code) return false
+            if (b1 != 's'.code || b2 != 'v'.code || b3 != 'g'.code) return false
             val c4 = b4.toChar()
             return c4 == '>' || c4 == '/' || c4 == ' ' || c4 == '\t' || c4 == '\n' || c4 == '\r'
         }

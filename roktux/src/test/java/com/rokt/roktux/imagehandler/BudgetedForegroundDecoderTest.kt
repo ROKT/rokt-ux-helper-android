@@ -1465,6 +1465,92 @@ class BudgetedForegroundDecoderTest {
         }
     }
 
+    @Test
+    fun failsClosedOnCaseVariantSvgRootTagDecoys() = runTest {
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val fitOptions = Options(context = context, size = Size.ORIGINAL, scale = Scale.FIT, extras = max2400)
+        val fillOptions = Options(context = context, size = Size(1000, 1000), scale = Scale.FILL, extras = max2400)
+        val realLargeSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="4000"></svg>"""
+
+        val caseVariantDecoys = listOf(
+            """<SVG width="10" height="10"/>$realLargeSvg""".toByteArray(),
+            """<Svg width="10" height="10"/>$realLargeSvg""".toByteArray(),
+            """<sVg width="10" height="10"/>$realLargeSvg""".toByteArray(),
+            """<svG width="10" height="10"/>$realLargeSvg""".toByteArray(),
+            """<?xml version="1.0"?><SVG viewBox="0 0 10 10"/>$realLargeSvg""".toByteArray(),
+        )
+        for (decoySvg in caseVariantDecoys) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(decoySvg, "image/svg+xml"), fitOptions),
+            )
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(decoySvg, "image/svg+xml"), fillOptions),
+            )
+            assertTrue(
+                BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(decoySvg, "image/svg+xml"), fillOptions),
+            )
+        }
+
+        val uppercaseDecoy = caseVariantDecoys.first()
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(uppercaseDecoy, ""), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(uppercaseDecoy, ""), fillOptions),
+        )
+        assertTrue(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(uppercaseDecoy, ""), fillOptions))
+
+        var seenScale: Scale? = null
+        val factory = BudgetedForegroundDecoderFactory(
+            budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+            delegateFactory = Decoder.Factory { _, opts, _ ->
+                seenScale = opts.scale
+                Decoder {
+                    DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                }
+            },
+        )
+        val downgradedDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(uppercaseDecoy, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        assertNotNull(downgradedDecoder.decode())
+        assertEquals(Scale.FIT, seenScale)
+
+        var delegateCalls = 0
+        val directFillDecoder = BudgetedForegroundDecoder(
+            result = sourceResult(uppercaseDecoy, "image/svg+xml"),
+            options = fillOptions,
+            delegate = Decoder {
+                delegateCalls++
+                DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+            },
+            budget = DecodedImageBudget(maximumBytes = 32L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+        )
+        try {
+            directFillDecoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (_: DecodedImageBudgetExceededException) {
+            assertEquals(0, delegateCalls)
+        }
+
+        val lowercaseSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>""".toByteArray()
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(10L * 10L * 4L, maxEdgePx = 10),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(lowercaseSvg, "image/svg+xml"), fitOptions),
+        )
+        assertFalse(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(lowercaseSvg, "image/svg+xml"), fillOptions))
+    }
+
     private fun encodeJpegWithComment(width: Int, height: Int, comment: String): ByteArray {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val jpegOut = ByteArrayOutputStream()
