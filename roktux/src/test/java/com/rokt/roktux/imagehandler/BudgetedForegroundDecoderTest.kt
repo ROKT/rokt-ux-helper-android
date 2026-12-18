@@ -1,6 +1,7 @@
 package com.rokt.roktux.imagehandler
 
 import android.graphics.Bitmap
+import android.util.Base64
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import coil3.Extras
 import coil3.ImageLoader
@@ -10,7 +11,10 @@ import coil3.decode.DecodeResult
 import coil3.decode.Decoder
 import coil3.decode.ImageSource
 import coil3.fetch.SourceFetchResult
+import coil3.request.ErrorResult
+import coil3.request.ImageRequest
 import coil3.request.Options
+import coil3.request.SuccessResult
 import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Scale
@@ -30,6 +34,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.zip.CRC32
+import java.util.zip.GZIPOutputStream
 
 @RunWith(AndroidJUnit4::class)
 class BudgetedForegroundDecoderTest {
@@ -1092,12 +1099,16 @@ class BudgetedForegroundDecoderTest {
         val owner = ForegroundImageLeaseOwner()
         val bitmap = Bitmap.createBitmap(300, 200, Bitmap.Config.ARGB_8888)
         var seenScale: Scale? = null
+        var delegateCalls = 0
         val factory = BudgetedForegroundDecoderFactory(
             budget = budget,
             leaseOwner = owner,
             delegateFactory = { _, delegateOptions, _ ->
                 seenScale = delegateOptions.scale
-                Decoder { DecodeResult(bitmap.asImage(), isSampled = false) }
+                Decoder {
+                    delegateCalls++
+                    DecodeResult(bitmap.asImage(), isSampled = false)
+                }
             },
         )
         val decoder = checkNotNull(
@@ -1107,7 +1118,12 @@ class BudgetedForegroundDecoderTest {
                 imageLoader = ImageLoader(context),
             ),
         )
-        assertNotNull(decoder.decode())
+        try {
+            decoder.decode()
+            fail("Expected IOException for SVG with DOCTYPE/ENTITY declaration")
+        } catch (_: IOException) {
+            assertEquals(0, delegateCalls)
+        }
         assertEquals(Scale.FILL, seenScale)
 
         for (conservativeSvg in listOf(
@@ -1700,6 +1716,260 @@ class BudgetedForegroundDecoderTest {
         riff.write("WEBP".toByteArray(Charsets.US_ASCII))
         riff.write(chunkBytes)
         return riff.toByteArray()
+    }
+
+    @Test
+    fun rejectsNestedEntitySvgBeforeDelegateDecodeRuns() = runTest {
+        val billionLaughsSvg = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE svg [
+              <!ENTITY lol "lol">
+              <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+              <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+            ]>
+            <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text>&lol3;</text></svg>
+        """.trimIndent().toByteArray()
+
+        for (mimeType in listOf("image/svg+xml", "application/octet-stream")) {
+            val budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+            val owner = ForegroundImageLeaseOwner()
+            var delegateCalls = 0
+            val decoder = BudgetedForegroundDecoder(
+                result = sourceResult(billionLaughsSvg, mimeType = mimeType),
+                options = Options(context = context, size = Size(100, 100)),
+                delegate = Decoder {
+                    delegateCalls++
+                    DecodeResult(Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                },
+                budget = budget,
+                leaseOwner = owner,
+            )
+
+            try {
+                decoder.decode()
+                fail("Expected IOException for nested entity SVG with mimeType=$mimeType")
+            } catch (_: IOException) {
+                assertEquals(0, delegateCalls)
+            }
+            assertFalse(owner.hasLease())
+            assertNotNull(budget.tryReserve(16L * 1024L * 1024L))
+        }
+    }
+
+    @Test
+    fun rejectsDoctypeAndEntitySvgsInSafeSvgDecoderFactoryAndAllowsPlainSvg() = runTest {
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val realSvgFactory = SvgDecoder.Factory()
+        var delegateCalls = 0
+        val factory = SafeSvgDecoderFactory(
+            delegate = Decoder.Factory { result, opts, loader ->
+                val realDecoder = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                Decoder {
+                    delegateCalls++
+                    realDecoder.decode()
+                }
+            },
+        )
+
+        val nestedEntityXml =
+            """<!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><text>&b;</text></svg>"""
+        val standaloneEntityXml =
+            """<!ENTITY a "x"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"></svg>"""
+        val simpleDoctypeXml =
+            """<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"></svg>"""
+        val utf16LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + nestedEntityXml.toByteArray(Charsets.UTF_16LE)
+        val utf16BeBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + nestedEntityXml.toByteArray(Charsets.UTF_16BE)
+        val gzippedEntitySvg = ByteArrayOutputStream().use { out ->
+            GZIPOutputStream(out).use { gzip -> gzip.write(nestedEntityXml.toByteArray(Charsets.UTF_8)) }
+            out.toByteArray()
+        }
+        val overlongCommentEntitySvg =
+            ("<!-- " + "a".repeat(270_000) + " -->" + nestedEntityXml).toByteArray(Charsets.UTF_8)
+
+        for (payload in listOf(
+            nestedEntityXml.toByteArray(Charsets.UTF_8),
+            standaloneEntityXml.toByteArray(Charsets.UTF_8),
+            utf16LeBom,
+            utf16BeBom,
+            gzippedEntitySvg,
+        )) {
+            val decoder = checkNotNull(
+                factory.create(
+                    result = sourceResult(payload, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                decoder.decode()
+                fail("Expected IOException for disallowed SVG payload")
+            } catch (_: IOException) {
+                assertEquals(0, delegateCalls)
+            }
+        }
+
+        val longEntityDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(overlongCommentEntitySvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            longEntityDecoder.decode()
+            fail("Expected IOException for overlong comment followed by DOCTYPE/ENTITY")
+        } catch (_: IOException) {
+            // Expected: rejected mid-stream by SvgPrologGuardSource before DOCTYPE reaches AndroidSVG.
+        }
+        val callsAfterLongEntity = delegateCalls
+
+        val simpleDoctypeDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(simpleDoctypeXml.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(simpleDoctypeDecoder.decode())
+        assertEquals(callsAfterLongEntity + 1, delegateCalls)
+
+        val cleanSvg =
+            """<?xml version="1.0" encoding="utf-8"?><!-- safe --><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#000000"/></svg>"""
+                .toByteArray(Charsets.UTF_8)
+        val cleanDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(cleanSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(cleanDecoder.decode())
+        assertEquals(callsAfterLongEntity + 2, delegateCalls)
+
+        val overlongCleanCommentSvg =
+            ("<!-- " + "a".repeat(270_000) + " --><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><rect width=\"24\" height=\"24\"/></svg>")
+                .toByteArray(Charsets.UTF_8)
+        val longCleanDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(overlongCleanCommentSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(longCleanDecoder.decode())
+        assertEquals(callsAfterLongEntity + 3, delegateCalls)
+    }
+
+    @Test
+    fun rejectsOversizedGzipHeaderAndSplitBomEntitySvg() = runTest {
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val factory = SafeSvgDecoderFactory()
+
+        val oversizedFnameGzip = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x08, 0, 0, 0, 0, 0, 0xFF.toByte()))
+            write(ByteArray(300_000) { 'a'.code.toByte() })
+            write(0)
+        }.toByteArray()
+        val oversizedDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(oversizedFnameGzip, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            oversizedDecoder.decode()
+            fail("Expected IOException for oversized gzip FNAME header")
+        } catch (_: IOException) {
+            // Expected: bounded incremental gzip header parser rejects >256 KiB header.
+        }
+
+        val entityBytes =
+            """<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>"""
+                .toByteArray(Charsets.UTF_8)
+        val bomAndEntity = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + entityBytes
+        val crc = CRC32().apply { update(bomAndEntity) }.value
+        val restLen = bomAndEntity.size - 1
+        val splitBomGzip = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF.toByte()))
+            repeat(101) { write(byteArrayOf(0x00, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte())) }
+            write(byteArrayOf(0x00, 0x01, 0x00, 0xFE.toByte(), 0xFF.toByte(), 0xEF.toByte()))
+            write(
+                byteArrayOf(
+                    0x01,
+                    (restLen and 0xFF).toByte(),
+                    ((restLen ushr 8) and 0xFF).toByte(),
+                    ((restLen.inv()) and 0xFF).toByte(),
+                    (((restLen.inv()) ushr 8) and 0xFF).toByte(),
+                ),
+            )
+            write(bomAndEntity, 1, restLen)
+            write(
+                byteArrayOf(
+                    (crc and 0xFFL).toByte(),
+                    ((crc ushr 8) and 0xFFL).toByte(),
+                    ((crc ushr 16) and 0xFFL).toByte(),
+                    ((crc ushr 24) and 0xFFL).toByte(),
+                    (bomAndEntity.size and 0xFF).toByte(),
+                    ((bomAndEntity.size ushr 8) and 0xFF).toByte(),
+                    ((bomAndEntity.size ushr 16) and 0xFF).toByte(),
+                    ((bomAndEntity.size ushr 24) and 0xFF).toByte(),
+                ),
+            )
+        }.toByteArray()
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(splitBomGzip)),
+        )
+    }
+
+    @Test
+    fun rejectsNestedEntitySvgThroughLayoutImageLoaderEvenWithPreRegisteredSvgDecoder() = runTest {
+        val realSvgFactory = SvgDecoder.Factory()
+        var hostSvgDecodeCalls = 0
+        val hostLoader = ImageLoader.Builder(context)
+            .components {
+                add(
+                    Decoder.Factory { result, opts, loader ->
+                        val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                        Decoder {
+                            hostSvgDecodeCalls++
+                            real.decode()
+                        }
+                    },
+                )
+            }
+            .build()
+        val layoutLoader = ImageLoaderStrategy(hostLoader).getImageLoader(context).forLayoutImages(context)
+
+        val entitySvg =
+            """<!DOCTYPE svg [<!ENTITY a "x"><!ENTITY b "&a;&a;&a;&a;">]><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><text>&b;</text></svg>"""
+        val entityDataUri = "data:image/svg+xml;base64," +
+            Base64.encodeToString(entitySvg.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val entityResult = layoutLoader.execute(
+            ImageRequest.Builder(context)
+                .data(entityDataUri)
+                .size(24, 24)
+                .build(),
+        )
+        assertTrue(entityResult is ErrorResult)
+        assertTrue((entityResult as ErrorResult).throwable is IOException)
+        assertEquals(0, hostSvgDecodeCalls)
+
+        val cleanSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>"""
+        val cleanDataUri = "data:image/svg+xml;base64," +
+            Base64.encodeToString(cleanSvg.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val cleanResult = layoutLoader.execute(
+            ImageRequest.Builder(context)
+                .data(cleanDataUri)
+                .size(24, 24)
+                .build(),
+        )
+        assertTrue(cleanResult is SuccessResult)
+        assertEquals(1, hostSvgDecodeCalls)
     }
 
     private fun sourceResult(bytes: ByteArray, mimeType: String): SourceFetchResult = SourceFetchResult(

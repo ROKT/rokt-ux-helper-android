@@ -9,6 +9,7 @@ import coil3.annotation.ExperimentalCoilApi
 import coil3.decode.DecodeResult
 import coil3.decode.DecodeUtils
 import coil3.decode.Decoder
+import coil3.decode.ImageSource
 import coil3.fetch.SourceFetchResult
 import coil3.request.Options
 import coil3.request.bitmapConfig
@@ -20,10 +21,19 @@ import coil3.util.component1
 import coil3.util.component2
 import okio.Buffer
 import okio.BufferedSource
+import okio.ForwardingSource
+import okio.Source
+import okio.buffer
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.Charset
 import java.util.Locale
+import java.util.zip.DataFormatException
+import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
+import java.util.zip.ZipException
 import kotlin.math.ceil
 
 /** Thrown when a foreground image exceeds the experience decoded-byte allowance. */
@@ -103,15 +113,17 @@ internal class BudgetedForegroundDecoderFactory(
         } else {
             options
         }
-        val delegate = delegateFactory?.create(result, effectiveOptions, imageLoader)
-            ?: imageLoader.components.newDecoder(result, effectiveOptions, imageLoader)?.first
+        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
+        val delegate = delegateFactory?.create(guarded.fetchResult, effectiveOptions, imageLoader)
+            ?: imageLoader.components.newDecoder(guarded.fetchResult, effectiveOptions, imageLoader)?.first
             ?: return null
         return BudgetedForegroundDecoder(
-            result = result,
+            result = guarded.fetchResult,
             options = effectiveOptions,
             delegate = delegate,
             budget = budget,
             leaseOwner = leaseOwner,
+            svgPrologGuard = guarded.guard,
         )
     }
 }
@@ -123,8 +135,16 @@ internal class BudgetedForegroundDecoder(
     private val budget: DecodedImageBudget,
     private val leaseOwner: ForegroundImageLeaseOwner,
     private val preflightEstimator: (SourceFetchResult, Options) -> PreflightEstimate = ::estimatePeakBytes,
+    private val svgPrologGuard: SvgPrologGuard? = null,
 ) : Decoder {
     override suspend fun decode(): DecodeResult? {
+        val source = result.source.source()
+        if (isSvgSource(result.mimeType, source)) {
+            if (inspectSvgPrologPrefix(result.mimeType, source) == SvgPrologVerdict.DISALLOWED) {
+                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            }
+        }
+
         val preflight = preflightEstimator(result, options)
         if (preflight is PreflightEstimate.Unbounded) {
             throw DecodedImageBudgetExceededException(
@@ -153,7 +173,14 @@ internal class BudgetedForegroundDecoder(
             delegate.decode()
         } catch (t: Throwable) {
             lease?.close()
+            if (svgPrologGuard?.rejected == true && t !is IOException) {
+                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported", t)
+            }
             throw t
+        }
+        if (svgPrologGuard?.rejected == true) {
+            lease?.close()
+            throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
         }
         if (decoded == null) {
             lease?.close()
@@ -201,6 +228,18 @@ internal class BudgetedForegroundDecoder(
         /** Recognized SVG whose dimensions cannot be bounded safely before decoding. */
         data object Unbounded : PreflightEstimate
     }
+
+    internal enum class SvgPrologVerdict {
+        CLEAN,
+        DISALLOWED,
+        INCOMPLETE,
+    }
+
+    internal interface SvgPrologGuard {
+        val rejected: Boolean
+    }
+
+    internal data class GuardedSvgResult(val fetchResult: SourceFetchResult, val guard: SvgPrologGuard? = null)
 
     private data class RootSvgTag(
         val content: String,
@@ -277,6 +316,7 @@ internal class BudgetedForegroundDecoder(
         private const val EXIF_TYPE_SHORT = 3
         private const val SVG_HEADER_PEEK_BYTES = 8192L
         private const val SVG_ROOT_TAG_MAX_SCAN_BYTES = 262_144L
+        private const val SVG_DOCTYPE_KEYWORD = "DOCTYPE"
         private const val SVG_BYTES_PER_PIXEL = 4L
         private const val SVG_DEFAULT_SIZE_PX = 512L
         private const val SVG_CONSERVATIVE_FALLBACK_PX = 4096L
@@ -289,6 +329,760 @@ internal class BudgetedForegroundDecoder(
             RegexOption.IGNORE_CASE,
         )
         private val SVG_PERCENT_VALUE_REGEX = Regex("^($SVG_NUMBER_PATTERN)%$")
+
+        internal fun isSvgSource(mimeType: String?, source: BufferedSource): Boolean {
+            if (hasRasterBounds(source)) return false
+            if (isSvgMimeType(mimeType)) return true
+            if (isSvg(mimeType, source)) return true
+            val peek = source.peek()
+            val normalized = normalizeSvgPrefixForSniff(mimeType, peek) ?: return false
+            return normalized !== peek && isSvg(null, normalized)
+        }
+
+        internal fun wrapWithStreamingSvgPrologGuard(result: SourceFetchResult): GuardedSvgResult {
+            val source = result.source.source()
+            if (!isSvgSource(result.mimeType, source)) return GuardedSvgResult(result)
+            val verdict = inspectSvgPrologPrefix(result.mimeType, source)
+            if (verdict != SvgPrologVerdict.INCOMPLETE) return GuardedSvgResult(result)
+            val guardSource = SvgPrologGuardSource(source, result.mimeType)
+            val guarded = guardSource.buffer()
+            return GuardedSvgResult(
+                fetchResult = SourceFetchResult(
+                    source = ImageSource(source = guarded, fileSystem = result.source.fileSystem),
+                    mimeType = result.mimeType,
+                    dataSource = result.dataSource,
+                ),
+                guard = guardSource,
+            )
+        }
+
+        internal fun inspectSvgPrologPrefix(mimeType: String?, source: BufferedSource): SvgPrologVerdict {
+            val peek = source.peek()
+            if (isGzipPrefix(peek)) {
+                return inspectGzipSvgPrologPrefix(mimeType, peek)
+            }
+            if (hasUtf32Bom(peek)) return SvgPrologVerdict.DISALLOWED
+            val utf16Charset = detectUtf16Charset(peek, mimeType)
+            return if (utf16Charset != null) {
+                inspectUtf16SvgPrologPrefix(peek, utf16Charset)
+            } else {
+                inspectUtf8SvgPrologPrefix(peek)
+            }
+        }
+
+        private fun normalizeSvgPrefixForSniff(mimeType: String?, peek: BufferedSource): BufferedSource? {
+            val decompressed = if (isGzipPrefix(peek)) {
+                readSmallGzipPrefixForSniff(peek) ?: return null
+            } else {
+                peek
+            }
+            if (hasUtf32Bom(decompressed)) return null
+            val utf16Charset = detectUtf16Charset(decompressed, mimeType) ?: return decompressed
+            val bytes = readPrefixBytes(decompressed, SVG_HEADER_PEEK_BYTES.toInt())
+            val offset = utf16BomLength(bytes)
+            return Buffer().writeUtf8(String(bytes, offset, bytes.size - offset, utf16Charset))
+        }
+
+        private fun readSmallGzipPrefixForSniff(peek: BufferedSource): Buffer? = try {
+            val out = Buffer()
+            val boundedInput = BoundedInputStream(peek.inputStream(), SVG_HEADER_PEEK_BYTES)
+            GZIPInputStream(boundedInput).use { gzip ->
+                val chunk = ByteArray(2048)
+                var remaining = SVG_HEADER_PEEK_BYTES.toInt()
+                while (remaining > 0) {
+                    val read = gzip.read(chunk, 0, minOf(chunk.size, remaining))
+                    if (read <= 0) break
+                    out.write(chunk, 0, read)
+                    remaining -= read
+                }
+            }
+            out
+        } catch (_: ZipException) {
+            null
+        } catch (_: EOFException) {
+            null
+        }
+
+        private fun inspectGzipSvgPrologPrefix(mimeType: String?, peek: BufferedSource): SvgPrologVerdict = try {
+            val boundedInput = BoundedInputStream(peek.inputStream(), SVG_ROOT_TAG_MAX_SCAN_BYTES)
+            GZIPInputStream(boundedInput).use { gzip ->
+                val scanner = SvgPrologScanner()
+                val chunk = ByteArray(4096)
+                var totalOut = 0L
+                val initBuf = ByteArray(4)
+                var initLen = 0
+                var headerChecked = false
+                var utf16Charset: Charset? = null
+                var utf16PendingByte = -1
+
+                fun checkHeaderAndFeedInit(): SvgPrologVerdict {
+                    headerChecked = true
+                    val probe = Buffer().write(initBuf, 0, initLen)
+                    if (hasUtf32Bom(probe)) return SvgPrologVerdict.DISALLOWED
+                    utf16Charset = detectUtf16Charset(probe, mimeType)
+                    val start = if (utf16Charset != null) {
+                        utf16BomLength(initBuf, initLen)
+                    } else if (hasUtf8BomBytes(initBuf, initLen)) {
+                        3
+                    } else {
+                        0
+                    }
+                    val charset = utf16Charset
+                    return if (charset != null) {
+                        val (v, pending) = feedUtf16Bytes(scanner, initBuf, start, initLen, charset, utf16PendingByte)
+                        utf16PendingByte = pending
+                        v
+                    } else {
+                        feedUtf8Bytes(scanner, initBuf, start, initLen)
+                    }
+                }
+
+                while (totalOut < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                    val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - totalOut).toInt()
+                    val read = gzip.read(chunk, 0, toRead)
+                    if (read <= 0) {
+                        if (!headerChecked && initLen > 0) {
+                            val initVerdict = checkHeaderAndFeedInit()
+                            if (initVerdict != SvgPrologVerdict.INCOMPLETE) return initVerdict
+                        }
+                        return scanner.finishOnEof()
+                    }
+                    totalOut += read.toLong()
+                    val feedStart: Int
+                    if (!headerChecked) {
+                        val take = minOf(read, initBuf.size - initLen)
+                        System.arraycopy(chunk, 0, initBuf, initLen, take)
+                        initLen += take
+                        if (initLen < initBuf.size) continue
+                        val initVerdict = checkHeaderAndFeedInit()
+                        if (initVerdict != SvgPrologVerdict.INCOMPLETE) return initVerdict
+                        feedStart = take
+                    } else {
+                        feedStart = 0
+                    }
+                    if (feedStart >= read) continue
+                    val charset = utf16Charset
+                    val verdict = if (charset != null) {
+                        val (v, pending) = feedUtf16Bytes(scanner, chunk, feedStart, read, charset, utf16PendingByte)
+                        utf16PendingByte = pending
+                        v
+                    } else {
+                        feedUtf8Bytes(scanner, chunk, feedStart, read)
+                    }
+                    if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+                }
+                SvgPrologVerdict.INCOMPLETE
+            }
+        } catch (_: ZipException) {
+            SvgPrologVerdict.DISALLOWED
+        } catch (_: EOFException) {
+            SvgPrologVerdict.INCOMPLETE
+        }
+
+        private fun inspectUtf16SvgPrologPrefix(peek: BufferedSource, charset: Charset): SvgPrologVerdict {
+            val scanner = SvgPrologScanner()
+            val input = peek.inputStream()
+            val chunk = ByteArray(4096)
+            var total = 0L
+            var firstChunk = true
+            var pendingByte = -1
+            while (total < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - total).toInt()
+                val read = input.read(chunk, 0, toRead)
+                if (read <= 0) return scanner.finishOnEof()
+                total += read.toLong()
+                val start = if (firstChunk) {
+                    firstChunk = false
+                    utf16BomLength(chunk, read)
+                } else {
+                    0
+                }
+                val (verdict, pending) = feedUtf16Bytes(scanner, chunk, start, read, charset, pendingByte)
+                pendingByte = pending
+                if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+            }
+            return SvgPrologVerdict.INCOMPLETE
+        }
+
+        private fun inspectUtf8SvgPrologPrefix(peek: BufferedSource): SvgPrologVerdict {
+            val scanner = SvgPrologScanner()
+            var scanned = 0L
+            if (hasUtf8Bom(peek)) {
+                peek.skip(3L)
+                scanned += 3L
+            }
+            val chunk = ByteArray(4096)
+            val input = peek.inputStream()
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned).toInt()
+                val read = input.read(chunk, 0, toRead)
+                if (read <= 0) return scanner.finishOnEof()
+                scanned += read.toLong()
+                val verdict = feedUtf8Bytes(scanner, chunk, 0, read)
+                if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+            }
+            return SvgPrologVerdict.INCOMPLETE
+        }
+
+        private fun feedUtf8Bytes(scanner: SvgPrologScanner, bytes: ByteArray, start: Int, end: Int): SvgPrologVerdict {
+            for (i in start until end) {
+                val verdict = scanner.feed((bytes[i].toInt() and 0xFF).toChar())
+                if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+            }
+            return SvgPrologVerdict.INCOMPLETE
+        }
+
+        private fun feedUtf16Bytes(
+            scanner: SvgPrologScanner,
+            bytes: ByteArray,
+            start: Int,
+            end: Int,
+            charset: Charset,
+            initialPending: Int,
+        ): Pair<SvgPrologVerdict, Int> {
+            val littleEndian = charset == Charsets.UTF_16LE
+            var pending = initialPending
+            for (i in start until end) {
+                val b = bytes[i].toInt() and 0xFF
+                if (pending < 0) {
+                    pending = b
+                } else {
+                    val codeUnit = if (littleEndian) (pending or (b shl 8)) else ((pending shl 8) or b)
+                    pending = -1
+                    val verdict = scanner.feed(codeUnit.toChar())
+                    if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict to -1
+                }
+            }
+            return SvgPrologVerdict.INCOMPLETE to pending
+        }
+
+        private fun readPrefixBytes(peek: BufferedSource, maxBytes: Int): ByteArray {
+            val raw = ByteArrayOutputStream()
+            val input = peek.inputStream()
+            val chunk = ByteArray(2048)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val read = input.read(chunk, 0, minOf(chunk.size, remaining))
+                if (read <= 0) break
+                raw.write(chunk, 0, read)
+                remaining -= read
+            }
+            return raw.toByteArray()
+        }
+
+        private fun utf16BomLength(bytes: ByteArray, length: Int = bytes.size): Int {
+            if (length < 2) return 0
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            return if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF)) 2 else 0
+        }
+
+        private fun hasUtf8BomBytes(bytes: ByteArray, length: Int = bytes.size): Boolean = length >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xEF &&
+            (bytes[1].toInt() and 0xFF) == 0xBB &&
+            (bytes[2].toInt() and 0xFF) == 0xBF
+
+        private fun isGzipPrefix(peek: BufferedSource): Boolean {
+            if (!peek.request(2L)) return false
+            return (peek.buffer[0L].toInt() and 0xFF) == 0x1F &&
+                (peek.buffer[1L].toInt() and 0xFF) == 0x8B
+        }
+
+        private class BoundedInputStream(private val input: InputStream, private var remaining: Long) : InputStream() {
+            override fun read(): Int {
+                if (remaining <= 0L) return -1
+                val b = input.read()
+                if (b >= 0) remaining--
+                return b
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len <= 0) return 0
+                if (remaining <= 0L) return -1
+                val toRead = minOf(len.toLong(), remaining).toInt()
+                val read = input.read(b, off, toRead)
+                if (read > 0) remaining -= read.toLong()
+                return read
+            }
+        }
+
+        private class SvgPrologScanner {
+            private enum class State {
+                START,
+                AFTER_LT,
+                AFTER_LT_BANG,
+                AFTER_LT_BANG_DASH,
+                IN_COMMENT,
+                IN_PI,
+                IN_DOCTYPE_KEYWORD,
+                IN_DOCTYPE,
+                IN_DOCTYPE_QUOTE,
+            }
+
+            private var state = State.START
+            private var commentDashes = 0
+            private var prevQuestion = false
+            private var sawAnyChar = false
+            private var sawDoctype = false
+            private var doctypeKeywordIndex = 0
+            private var doctypeQuoteChar = '\u0000'
+
+            fun feed(ch: Char): SvgPrologVerdict {
+                if (!sawAnyChar) {
+                    sawAnyChar = true
+                    if (ch == '\uFEFF') return SvgPrologVerdict.INCOMPLETE
+                }
+                when (state) {
+                    State.START -> when {
+                        ch == '\u0000' -> return SvgPrologVerdict.DISALLOWED
+                        isXmlWhitespaceChar(ch) -> return SvgPrologVerdict.INCOMPLETE
+                        ch == '<' -> state = State.AFTER_LT
+                        else -> return SvgPrologVerdict.CLEAN
+                    }
+
+                    State.AFTER_LT -> when (ch) {
+                        '?' -> {
+                            prevQuestion = false
+                            state = State.IN_PI
+                        }
+
+                        '!' -> state = State.AFTER_LT_BANG
+
+                        '\u0000' -> return SvgPrologVerdict.DISALLOWED
+
+                        else -> return SvgPrologVerdict.CLEAN
+                    }
+
+                    State.AFTER_LT_BANG -> when (ch) {
+                        '-' -> state = State.AFTER_LT_BANG_DASH
+
+                        'D' -> {
+                            if (sawDoctype) return SvgPrologVerdict.DISALLOWED
+                            doctypeKeywordIndex = 1
+                            state = State.IN_DOCTYPE_KEYWORD
+                        }
+
+                        else -> return SvgPrologVerdict.DISALLOWED
+                    }
+
+                    State.AFTER_LT_BANG_DASH -> if (ch == '-') {
+                        commentDashes = 0
+                        state = State.IN_COMMENT
+                    } else {
+                        return SvgPrologVerdict.DISALLOWED
+                    }
+
+                    State.IN_COMMENT -> when {
+                        ch == '-' -> commentDashes++
+
+                        ch == '>' && commentDashes >= 2 -> {
+                            commentDashes = 0
+                            state = State.START
+                        }
+
+                        else -> commentDashes = 0
+                    }
+
+                    State.IN_PI -> if (prevQuestion && ch == '>') {
+                        prevQuestion = false
+                        state = State.START
+                    } else {
+                        prevQuestion = ch == '?'
+                    }
+
+                    State.IN_DOCTYPE_KEYWORD -> if (doctypeKeywordIndex < SVG_DOCTYPE_KEYWORD.length) {
+                        if (ch == SVG_DOCTYPE_KEYWORD[doctypeKeywordIndex]) {
+                            doctypeKeywordIndex++
+                        } else {
+                            return SvgPrologVerdict.DISALLOWED
+                        }
+                    } else if (isXmlWhitespaceChar(ch)) {
+                        sawDoctype = true
+                        state = State.IN_DOCTYPE
+                    } else {
+                        return SvgPrologVerdict.DISALLOWED
+                    }
+
+                    State.IN_DOCTYPE -> when (ch) {
+                        '[', '<', '\u0000' -> return SvgPrologVerdict.DISALLOWED
+
+                        '"', '\'' -> {
+                            doctypeQuoteChar = ch
+                            state = State.IN_DOCTYPE_QUOTE
+                        }
+
+                        '>' -> state = State.START
+                    }
+
+                    State.IN_DOCTYPE_QUOTE -> when (ch) {
+                        '\u0000' -> return SvgPrologVerdict.DISALLOWED
+                        doctypeQuoteChar -> state = State.IN_DOCTYPE
+                    }
+                }
+                return SvgPrologVerdict.INCOMPLETE
+            }
+
+            fun finishOnEof(): SvgPrologVerdict = if (state == State.START) {
+                SvgPrologVerdict.CLEAN
+            } else {
+                SvgPrologVerdict.DISALLOWED
+            }
+        }
+
+        private class SvgPrologGuardSource(delegate: Source, private val mimeType: String?) :
+            ForwardingSource(delegate),
+            SvgPrologGuard {
+            private enum class GzipHeaderState {
+                FIXED,
+                EXTRA_LEN,
+                EXTRA_DATA,
+                FNAME,
+                FCOMMENT,
+                FHCRC,
+                DONE,
+            }
+
+            @Volatile
+            override var rejected: Boolean = false
+                private set
+
+            private val scanner = SvgPrologScanner()
+            private var prologDone = false
+            private var initialized = false
+            private val rawInitBuf = ByteArray(4)
+            private var rawInitLen = 0
+            private var isGzip = false
+            private var gzipHeaderState = GzipHeaderState.FIXED
+            private var gzipHeaderBytesRead = 0L
+            private var gzipHeaderStepBytes = 0
+            private var gzipFlags = 0
+            private var gzipExtraLen = 0
+            private var gzipPayloadHeaderChecked = false
+            private val gzipPayloadInitBuf = ByteArray(4)
+            private var gzipPayloadInitLen = 0
+            private var gzipInflater: Inflater? = null
+            private val inflateOut = ByteArray(4096)
+            private var utf16Charset: Charset? = null
+            private var utf16PendingByte = -1
+
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (rejected) throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+                val read = super.read(sink, byteCount)
+                if (prologDone) return read
+                if (read == -1L) {
+                    if (!initialized && rawInitLen > 0) {
+                        flushRawInit()
+                    }
+                    if (!prologDone && isGzip && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
+                        flushGzipPayloadInit()
+                    }
+                    closeInflater()
+                    if (!prologDone && scanner.finishOnEof() == SvgPrologVerdict.DISALLOWED) {
+                        reject()
+                    }
+                    prologDone = true
+                    return -1L
+                }
+                val chunk = ByteArray(read.toInt())
+                val copy = Buffer()
+                sink.copyTo(copy, sink.size - read, read)
+                copy.readFully(chunk)
+                processChunk(chunk)
+                return read
+            }
+
+            override fun close() {
+                closeInflater()
+                super.close()
+            }
+
+            private fun reject(): Nothing {
+                rejected = true
+                closeInflater()
+                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            }
+
+            private fun closeInflater() {
+                gzipInflater?.end()
+                gzipInflater = null
+            }
+
+            private fun processChunk(chunk: ByteArray) {
+                var offset = 0
+                if (!initialized) {
+                    val take = minOf(chunk.size, rawInitBuf.size - rawInitLen)
+                    System.arraycopy(chunk, 0, rawInitBuf, rawInitLen, take)
+                    rawInitLen += take
+                    if (rawInitLen < rawInitBuf.size) return
+                    flushRawInit()
+                    offset = take
+                    if (prologDone || offset >= chunk.size) return
+                }
+                if (isGzip) {
+                    feedGzipChunk(chunk, offset, chunk.size)
+                } else {
+                    feedPlain(chunk, offset, chunk.size)
+                }
+            }
+
+            private fun flushRawInit() {
+                initialized = true
+                if (rawInitLen >= 2 &&
+                    (rawInitBuf[0].toInt() and 0xFF) == 0x1F &&
+                    (rawInitBuf[1].toInt() and 0xFF) == 0x8B
+                ) {
+                    isGzip = true
+                    gzipInflater = Inflater(true)
+                    feedGzipChunk(rawInitBuf, 0, rawInitLen)
+                } else {
+                    val probe = Buffer().write(rawInitBuf, 0, rawInitLen)
+                    if (hasUtf32Bom(probe)) reject()
+                    utf16Charset = detectUtf16Charset(probe, mimeType)
+                    val start = if (utf16Charset != null) {
+                        utf16BomLength(rawInitBuf, rawInitLen)
+                    } else if (hasUtf8BomBytes(rawInitBuf, rawInitLen)) {
+                        3
+                    } else {
+                        0
+                    }
+                    feedPlain(rawInitBuf, start, rawInitLen)
+                }
+            }
+
+            private fun flushGzipPayloadInit() {
+                gzipPayloadHeaderChecked = true
+                val probe = Buffer().write(gzipPayloadInitBuf, 0, gzipPayloadInitLen)
+                if (hasUtf32Bom(probe)) reject()
+                utf16Charset = detectUtf16Charset(probe, mimeType)
+                val start = if (utf16Charset != null) {
+                    utf16BomLength(gzipPayloadInitBuf, gzipPayloadInitLen)
+                } else if (hasUtf8BomBytes(gzipPayloadInitBuf, gzipPayloadInitLen)) {
+                    3
+                } else {
+                    0
+                }
+                feedPlain(gzipPayloadInitBuf, start, gzipPayloadInitLen)
+            }
+
+            private fun feedPlain(bytes: ByteArray, start: Int, end: Int) {
+                val charset = utf16Charset
+                val verdict = if (charset != null) {
+                    val (v, pending) = feedUtf16Bytes(scanner, bytes, start, end, charset, utf16PendingByte)
+                    utf16PendingByte = pending
+                    v
+                } else {
+                    feedUtf8Bytes(scanner, bytes, start, end)
+                }
+                if (verdict == SvgPrologVerdict.DISALLOWED) reject()
+                if (verdict == SvgPrologVerdict.CLEAN) {
+                    closeInflater()
+                    prologDone = true
+                }
+            }
+
+            private fun feedGzipChunk(chunk: ByteArray, startOffset: Int, endOffset: Int) {
+                val payloadStart = if (gzipHeaderState != GzipHeaderState.DONE) {
+                    advanceGzipHeader(chunk, startOffset, endOffset)
+                } else {
+                    startOffset
+                }
+                if (gzipHeaderState != GzipHeaderState.DONE || payloadStart >= endOffset) return
+                val inflater = gzipInflater ?: return
+                inflater.setInput(chunk, payloadStart, endOffset - payloadStart)
+                try {
+                    while (!inflater.needsInput() && !inflater.finished() && !prologDone) {
+                        val n = inflater.inflate(inflateOut)
+                        if (n <= 0) break
+                        val feedStart: Int
+                        if (!gzipPayloadHeaderChecked) {
+                            val take = minOf(n, gzipPayloadInitBuf.size - gzipPayloadInitLen)
+                            System.arraycopy(inflateOut, 0, gzipPayloadInitBuf, gzipPayloadInitLen, take)
+                            gzipPayloadInitLen += take
+                            if (gzipPayloadInitLen < gzipPayloadInitBuf.size) continue
+                            flushGzipPayloadInit()
+                            feedStart = take
+                        } else {
+                            feedStart = 0
+                        }
+                        if (!prologDone && feedStart < n) {
+                            feedPlain(inflateOut, feedStart, n)
+                        }
+                    }
+                    if (!prologDone && inflater.finished() && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
+                        flushGzipPayloadInit()
+                    }
+                } catch (_: DataFormatException) {
+                    reject()
+                }
+            }
+
+            private fun advanceGzipHeader(chunk: ByteArray, startOffset: Int, endOffset: Int): Int {
+                var i = startOffset
+                while (i < endOffset && gzipHeaderState != GzipHeaderState.DONE) {
+                    gzipHeaderBytesRead++
+                    if (gzipHeaderBytesRead > SVG_ROOT_TAG_MAX_SCAN_BYTES) reject()
+                    val b = chunk[i].toInt() and 0xFF
+                    i++
+                    when (gzipHeaderState) {
+                        GzipHeaderState.FIXED -> {
+                            if (gzipHeaderStepBytes == 3) gzipFlags = b
+                            gzipHeaderStepBytes++
+                            if (gzipHeaderStepBytes == 10) {
+                                if ((gzipFlags and 0x04) != 0) {
+                                    gzipHeaderState = GzipHeaderState.EXTRA_LEN
+                                    gzipHeaderStepBytes = 0
+                                    gzipExtraLen = 0
+                                } else {
+                                    transitionAfterGzipExtra()
+                                }
+                            }
+                        }
+
+                        GzipHeaderState.EXTRA_LEN -> if (gzipHeaderStepBytes == 0) {
+                            gzipExtraLen = b
+                            gzipHeaderStepBytes = 1
+                        } else {
+                            gzipExtraLen = gzipExtraLen or (b shl 8)
+                            gzipHeaderStepBytes = 0
+                            if (gzipExtraLen > 0) {
+                                gzipHeaderState = GzipHeaderState.EXTRA_DATA
+                            } else {
+                                transitionAfterGzipExtra()
+                            }
+                        }
+
+                        GzipHeaderState.EXTRA_DATA -> {
+                            gzipExtraLen--
+                            if (gzipExtraLen == 0) transitionAfterGzipExtra()
+                        }
+
+                        GzipHeaderState.FNAME -> if (b == 0) transitionAfterGzipFname()
+
+                        GzipHeaderState.FCOMMENT -> if (b == 0) transitionAfterGzipFcomment()
+
+                        GzipHeaderState.FHCRC -> {
+                            gzipHeaderStepBytes++
+                            if (gzipHeaderStepBytes == 2) gzipHeaderState = GzipHeaderState.DONE
+                        }
+
+                        GzipHeaderState.DONE -> Unit
+                    }
+                }
+                return i
+            }
+
+            private fun transitionAfterGzipExtra() {
+                gzipHeaderStepBytes = 0
+                gzipHeaderState = when {
+                    (gzipFlags and 0x08) != 0 -> GzipHeaderState.FNAME
+                    (gzipFlags and 0x10) != 0 -> GzipHeaderState.FCOMMENT
+                    (gzipFlags and 0x02) != 0 -> GzipHeaderState.FHCRC
+                    else -> GzipHeaderState.DONE
+                }
+            }
+
+            private fun transitionAfterGzipFname() {
+                gzipHeaderStepBytes = 0
+                gzipHeaderState = when {
+                    (gzipFlags and 0x10) != 0 -> GzipHeaderState.FCOMMENT
+                    (gzipFlags and 0x02) != 0 -> GzipHeaderState.FHCRC
+                    else -> GzipHeaderState.DONE
+                }
+            }
+
+            private fun transitionAfterGzipFcomment() {
+                gzipHeaderStepBytes = 0
+                gzipHeaderState = if ((gzipFlags and 0x02) != 0) {
+                    GzipHeaderState.FHCRC
+                } else {
+                    GzipHeaderState.DONE
+                }
+            }
+        }
+
+        private fun hasUtf32Bom(peek: BufferedSource): Boolean {
+            if (!peek.request(4L)) return false
+            val b0 = peek.buffer[0L].toInt() and 0xFF
+            val b1 = peek.buffer[1L].toInt() and 0xFF
+            val b2 = peek.buffer[2L].toInt() and 0xFF
+            val b3 = peek.buffer[3L].toInt() and 0xFF
+            return (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) ||
+                (b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00)
+        }
+
+        private fun detectUtf16Charset(peek: BufferedSource, mimeType: String?): Charset? {
+            if (hasUtf8Bom(peek)) return null
+            if (peek.request(2L)) {
+                val b0 = peek.buffer[0L].toInt() and 0xFF
+                val b1 = peek.buffer[1L].toInt() and 0xFF
+                if (b0 == 0xFF && b1 == 0xFE) return Charsets.UTF_16LE
+                if (b0 == 0xFE && b1 == 0xFF) return Charsets.UTF_16BE
+                if (b0 == 0x00 && b1 == '<'.code) return Charsets.UTF_16BE
+                if (b0 == '<'.code && b1 == 0x00) return Charsets.UTF_16LE
+                if (b0 == '<'.code && b1 != 0x00) return null
+            }
+            val charsetParam = extractSvgMimeCharset(mimeType)?.lowercase(Locale.ROOT) ?: return null
+            return when (charsetParam) {
+                "utf-16le", "utf16le" -> Charsets.UTF_16LE
+                "utf-16be", "utf16be" -> Charsets.UTF_16BE
+                "utf-16", "utf16" -> Charsets.UTF_16BE
+                else -> null
+            }
+        }
+
+        private fun extractSvgMimeCharset(mimeType: String?): String? {
+            if (mimeType == null) return null
+            val firstSemicolon = mimeType.indexOf(';')
+            if (firstSemicolon < 0) return null
+            var i = firstSemicolon + 1
+            val len = mimeType.length
+            while (i < len) {
+                while (i < len && (isHttpWhitespace(mimeType[i]) || mimeType[i] == ';')) {
+                    i++
+                }
+                if (i >= len) break
+                val nameStart = i
+                while (i < len && mimeType[i] != '=' && mimeType[i] != ';') {
+                    i++
+                }
+                val key = mimeType.substring(nameStart, i).trim { isHttpWhitespace(it) }
+                if (i >= len || mimeType[i] == ';') {
+                    i++
+                    continue
+                }
+                i++
+                while (i < len && isHttpWhitespace(mimeType[i])) {
+                    i++
+                }
+                val value = if (i < len && mimeType[i] == '"') {
+                    i++
+                    val sb = StringBuilder()
+                    while (i < len) {
+                        val ch = mimeType[i++]
+                        if (ch == '\\' && i < len) {
+                            sb.append(mimeType[i++])
+                        } else if (ch == '"') {
+                            break
+                        } else {
+                            sb.append(ch)
+                        }
+                    }
+                    while (i < len && mimeType[i] != ';') {
+                        i++
+                    }
+                    sb.toString()
+                } else {
+                    val valueStart = i
+                    while (i < len && mimeType[i] != ';') {
+                        i++
+                    }
+                    mimeType.substring(valueStart, i).trim { isHttpWhitespace(it) }
+                }
+                if (key.equals("charset", ignoreCase = true)) return value
+                if (i < len && mimeType[i] == ';') i++
+            }
+            return null
+        }
 
         @OptIn(ExperimentalCoilApi::class)
         internal fun isUnboundedFillSvg(result: SourceFetchResult, options: Options): Boolean {

@@ -3,6 +3,8 @@ package com.rokt.roktux.imagehandler
 import android.content.Context
 import androidx.compose.runtime.Immutable
 import coil3.ImageLoader
+import coil3.decode.Decoder
+import coil3.fetch.SourceFetchResult
 import coil3.intercept.Interceptor
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
@@ -11,9 +13,11 @@ import coil3.request.Disposable
 import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.ImageResult
+import coil3.request.Options
 import coil3.svg.SvgDecoder
 import okhttp3.Call
 import okhttp3.OkHttpClient
+import java.io.IOException
 import okhttp3.Interceptor as OkHttpInterceptor
 
 internal fun ImageLoader.forLayoutImages(context: Context): LayoutImageLoader =
@@ -27,16 +31,86 @@ internal class LayoutImageLoader(private val original: ImageLoader, context: Con
         .components { add(RejectLayoutImage) }
         .build()
 
-    override fun enqueue(request: ImageRequest): Disposable = loaderFor(request).enqueue(request)
+    override fun enqueue(request: ImageRequest): Disposable = if (isAllowed(request)) {
+        original.enqueue(request.withSafeSvgDecoder())
+    } else {
+        rejectionLoader.enqueue(request)
+    }
 
-    override suspend fun execute(request: ImageRequest): ImageResult = loaderFor(request).execute(request)
+    override suspend fun execute(request: ImageRequest): ImageResult = if (isAllowed(request)) {
+        original.execute(request.withSafeSvgDecoder())
+    } else {
+        rejectionLoader.execute(request)
+    }
 
     override fun shutdown() {
         rejectionLoader.shutdown()
     }
 
-    private fun loaderFor(request: ImageRequest): ImageLoader =
-        if ((request.data as? String).isAllowedLayoutImageSource()) original else rejectionLoader
+    private fun isAllowed(request: ImageRequest): Boolean = (request.data as? String).isAllowedLayoutImageSource()
+
+    private fun ImageRequest.withSafeSvgDecoder(): ImageRequest = when (val existing = decoderFactory) {
+        is BudgetedForegroundDecoderFactory, is SafeDelegatingDecoderFactory -> this
+        else -> newBuilder().decoderFactory(SafeDelegatingDecoderFactory(existing)).build()
+    }
+}
+
+private class SafeDelegatingDecoderFactory(private val delegateFactory: Decoder.Factory?) : Decoder.Factory {
+    override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
+        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
+        val delegate = delegateFactory?.create(guarded.fetchResult, options, imageLoader)
+            ?: imageLoader.components.newDecoder(guarded.fetchResult, options, imageLoader)?.first
+            ?: return null
+        return Decoder {
+            val source = guarded.fetchResult.source.source()
+            if (BudgetedForegroundDecoder.isSvgSource(guarded.fetchResult.mimeType, source)) {
+                val verdict = BudgetedForegroundDecoder.inspectSvgPrologPrefix(guarded.fetchResult.mimeType, source)
+                if (verdict == BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED) {
+                    throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+                }
+            }
+            val decoded = try {
+                delegate.decode()
+            } catch (t: Throwable) {
+                if (guarded.guard?.rejected == true && t !is IOException) {
+                    throw IOException("SVG DOCTYPE and ENTITY declarations are not supported", t)
+                }
+                throw t
+            }
+            if (guarded.guard?.rejected == true) {
+                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            }
+            decoded
+        }
+    }
+}
+
+internal class SafeSvgDecoderFactory(private val delegate: Decoder.Factory = SvgDecoder.Factory()) : Decoder.Factory {
+    override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
+        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
+        val delegateDecoder = delegate.create(guarded.fetchResult, options, imageLoader) ?: return null
+        return Decoder {
+            val verdict = BudgetedForegroundDecoder.inspectSvgPrologPrefix(
+                guarded.fetchResult.mimeType,
+                guarded.fetchResult.source.source(),
+            )
+            if (verdict == BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED) {
+                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            }
+            val decoded = try {
+                delegateDecoder.decode()
+            } catch (t: Throwable) {
+                if (guarded.guard?.rejected == true && t !is IOException) {
+                    throw IOException("SVG DOCTYPE and ENTITY declarations are not supported", t)
+                }
+                throw t
+            }
+            if (guarded.guard?.rejected == true) {
+                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            }
+            decoded
+        }
+    }
 }
 
 private object RejectLayoutImage : Interceptor {
@@ -60,7 +134,7 @@ class NetworkStrategy : ImageHandlingStrategy {
         .memoryCache(::boundedSdkMemoryCache)
         .components {
             add(OkHttpNetworkFetcherFactory())
-            add(SvgDecoder.Factory())
+            add(SafeSvgDecoderFactory())
         }.build()
 }
 
@@ -71,7 +145,7 @@ class OkHttpClientStrategy(private val client: Call.Factory) : ImageHandlingStra
         .memoryCache(::boundedSdkMemoryCache)
         .components {
             add(OkHttpNetworkFetcherFactory(client))
-            add(SvgDecoder.Factory())
+            add(SafeSvgDecoderFactory())
         }.build()
 }
 
@@ -82,7 +156,7 @@ class OkHttpInterceptorStrategy(private val interceptor: OkHttpInterceptor) : Im
         .memoryCache(::boundedSdkMemoryCache)
         .components {
             add(OkHttpNetworkFetcherFactory(OkHttpClient.Builder().addInterceptor(interceptor).build()))
-            add(SvgDecoder.Factory())
+            add(SafeSvgDecoderFactory())
         }.build()
 }
 
@@ -91,7 +165,7 @@ class ImageLoaderStrategy(private val imageLoader: ImageLoader) : ImageHandlingS
     override fun getImageLoader(context: Context): ImageLoader = imageLoader.newBuilder()
         .components(
             imageLoader.components.newBuilder()
-                .add(SvgDecoder.Factory())
+                .add(SafeSvgDecoderFactory())
                 .build(),
         ).build()
 }
