@@ -35,6 +35,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.charset.Charset
 import java.util.zip.CRC32
 import java.util.zip.GZIPOutputStream
 
@@ -1565,6 +1566,163 @@ class BudgetedForegroundDecoderTest {
             BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(lowercaseSvg, "image/svg+xml"), fitOptions),
         )
         assertFalse(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(lowercaseSvg, "image/svg+xml"), fillOptions))
+    }
+
+    @Test
+    fun failsClosedOnSiblingSecondRootSvgDecoys() = runTest {
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val fitOptions = Options(context = context, size = Size.ORIGINAL, scale = Scale.FIT, extras = max2400)
+        val fillOptions = Options(context = context, size = Size(1000, 1000), scale = Scale.FILL, extras = max2400)
+        val realLargeSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="4000"></svg>"""
+
+        val siblingRootDecoys = listOf(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>$realLargeSvg""".toByteArray(),
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>$realLargeSvg""".toByteArray(),
+            """<svg width="10" height="10"/><!-- gap --><?pi ok?> $realLargeSvg""".toByteArray(),
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><g><svg width="5" height="5"/></g></svg>$realLargeSvg""".toByteArray(),
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg><other/>$realLargeSvg""".toByteArray(),
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><g></svg>$realLargeSvg</g>""".toByteArray(),
+        )
+        for (decoySvg in siblingRootDecoys) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(decoySvg, "image/svg+xml"), fitOptions),
+            )
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(decoySvg, "image/svg+xml"), fillOptions),
+            )
+            assertTrue(
+                BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(decoySvg, "image/svg+xml"), fillOptions),
+            )
+        }
+
+        val selfClosingSibling = siblingRootDecoys.first()
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(2400L * 2400L * 4L, maxEdgePx = 2400),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(selfClosingSibling, ""), fitOptions),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Unbounded,
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(selfClosingSibling, ""), fillOptions),
+        )
+        assertTrue(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(selfClosingSibling, ""), fillOptions))
+
+        var seenScale: Scale? = null
+        var seenPayload: ByteArray? = null
+        val factory = BudgetedForegroundDecoderFactory(
+            budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+            delegateFactory = Decoder.Factory { fetchResult, opts, _ ->
+                seenScale = opts.scale
+                Decoder {
+                    seenPayload = fetchResult.source.source().readByteArray()
+                    DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                }
+            },
+        )
+        val downgradedDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(selfClosingSibling, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        assertNotNull(downgradedDecoder.decode())
+        assertEquals(Scale.FIT, seenScale)
+        assertEquals(selfClosingSibling.toList(), seenPayload?.toList())
+
+        val largeValidSingleRootSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- ${"a".repeat(265_000)} --></svg>"""
+                .toByteArray()
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(10L * 10L * 4L, maxEdgePx = 10),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(largeValidSingleRootSvg, "image/svg+xml"), fitOptions),
+        )
+        assertFalse(
+            BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(largeValidSingleRootSvg, "image/svg+xml"), fillOptions),
+        )
+        val largeValidDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(largeValidSingleRootSvg, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        assertNotNull(largeValidDecoder.decode())
+
+        val paddedSiblingRootDecoy =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- ${"a".repeat(265_000)} --></svg>$realLargeSvg"""
+                .toByteArray()
+        val paddedSiblingDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(paddedSiblingRootDecoy, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        try {
+            paddedSiblingDecoder.decode()
+            fail("Expected IOException for padded sibling second-root SVG")
+        } catch (e: IOException) {
+            assertFalse(e is DecodedImageBudgetExceededException)
+        }
+
+        val largeTrailingCommentSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/><!-- ${"a".repeat(265_000)} -->"""
+                .toByteArray()
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(10L * 10L * 4L, maxEdgePx = 10),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(largeTrailingCommentSvg, "image/svg+xml"), fitOptions),
+        )
+        val trailingCommentDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(largeTrailingCommentSvg, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        assertNotNull(trailingCommentDecoder.decode())
+
+        var delegateCalls = 0
+        val directFillDecoder = BudgetedForegroundDecoder(
+            result = sourceResult(selfClosingSibling, "image/svg+xml"),
+            options = fillOptions,
+            delegate = Decoder {
+                delegateCalls++
+                DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+            },
+            budget = DecodedImageBudget(maximumBytes = 32L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+        )
+        try {
+            directFillDecoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (_: DecodedImageBudgetExceededException) {
+            assertEquals(0, delegateCalls)
+        }
+
+        val win1252AccentedSvg =
+            """<?xml version="1.0" encoding="windows-1252"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><café></café></svg>"""
+                .toByteArray(Charset.forName("windows-1252"))
+        val deeplyNestedOpen = "<g>".repeat(1100)
+        val deeplyNestedClose = "</g>".repeat(1100)
+        val deeplyNestedSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">$deeplyNestedOpen$deeplyNestedClose</svg>"""
+                .toByteArray()
+        val validSingleRootSvgs = listOf(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><g><svg width="5" height="5"/><rect data-x="/>"/></g><!-- </svg><svg width="999" height="999"/> --><style><![CDATA[/* </svg> */]]></style></svg><!-- trailing --><?pi end?>""".toByteArray(),
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/><!-- trailing -->""".toByteArray(),
+            win1252AccentedSvg,
+            deeplyNestedSvg,
+        )
+        for (validSvg in validSingleRootSvgs) {
+            assertEquals(
+                BudgetedForegroundDecoder.PreflightEstimate.Known(10L * 10L * 4L, maxEdgePx = 10),
+                BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(validSvg, "image/svg+xml"), fitOptions),
+            )
+            assertFalse(BudgetedForegroundDecoder.isUnboundedFillSvg(sourceResult(validSvg, "image/svg+xml"), fillOptions))
+        }
     }
 
     private fun encodeJpegWithComment(width: Int, height: Int, comment: String): ByteArray {

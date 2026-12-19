@@ -21,6 +21,8 @@ import coil3.util.component1
 import coil3.util.component2
 import okio.Buffer
 import okio.BufferedSource
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import okio.ForwardingSource
 import okio.Source
 import okio.buffer
@@ -113,17 +115,19 @@ internal class BudgetedForegroundDecoderFactory(
         } else {
             options
         }
-        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
-        val delegate = delegateFactory?.create(guarded.fetchResult, effectiveOptions, imageLoader)
-            ?: imageLoader.components.newDecoder(guarded.fetchResult, effectiveOptions, imageLoader)?.first
+        val prologGuarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
+        val rootGuarded = BudgetedForegroundDecoder.wrapWithStreamingSingleRootSvgGuard(prologGuarded.fetchResult)
+        val delegate = delegateFactory?.create(rootGuarded.fetchResult, effectiveOptions, imageLoader)
+            ?: imageLoader.components.newDecoder(rootGuarded.fetchResult, effectiveOptions, imageLoader)?.first
             ?: return null
         return BudgetedForegroundDecoder(
-            result = guarded.fetchResult,
+            result = rootGuarded.fetchResult,
             options = effectiveOptions,
             delegate = delegate,
             budget = budget,
             leaseOwner = leaseOwner,
-            svgPrologGuard = guarded.guard,
+            svgPrologGuard = prologGuarded.guard,
+            svgRootGuard = rootGuarded.guard,
         )
     }
 }
@@ -136,6 +140,7 @@ internal class BudgetedForegroundDecoder(
     private val leaseOwner: ForegroundImageLeaseOwner,
     private val preflightEstimator: (SourceFetchResult, Options) -> PreflightEstimate = ::estimatePeakBytes,
     private val svgPrologGuard: SvgPrologGuard? = null,
+    private val svgRootGuard: SvgPrologGuard? = null,
 ) : Decoder {
     override suspend fun decode(): DecodeResult? {
         val source = result.source.source()
@@ -176,11 +181,18 @@ internal class BudgetedForegroundDecoder(
             if (svgPrologGuard?.rejected == true && t !is IOException) {
                 throw IOException("SVG DOCTYPE and ENTITY declarations are not supported", t)
             }
+            if (svgRootGuard?.rejected == true && t !is IOException) {
+                throw IOException("Multiple root SVG elements are not supported", t)
+            }
             throw t
         }
         if (svgPrologGuard?.rejected == true) {
             lease?.close()
             throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+        }
+        if (svgRootGuard?.rejected == true) {
+            lease?.close()
+            throw IOException("Multiple root SVG elements are not supported")
         }
         if (decoded == null) {
             lease?.close()
@@ -241,12 +253,24 @@ internal class BudgetedForegroundDecoder(
 
     internal data class GuardedSvgResult(val fetchResult: SourceFetchResult, val guard: SvgPrologGuard? = null)
 
+    private enum class SingleRootScanResult {
+        SINGLE_ROOT,
+        MULTI_OR_INVALID,
+        INCOMPLETE,
+    }
+
     private data class RootSvgTag(
         val content: String,
         val isComplete: Boolean,
         val doctypeEntities: Map<String, String?> = emptyMap(),
         val isSvgCandidate: Boolean = content.isNotEmpty(),
+        val bodyStartOffset: Long = -1L,
+        val isSelfClosing: Boolean = false,
     )
+
+    private data class SvgStartTagResult(val tag: RootSvgTag, val scanned: Long, val isSelfClosing: Boolean)
+
+    private data class XmlElementStartTagResult(val scanned: Long, val name: ByteString, val isSelfClosing: Boolean)
 
     private data class DoctypeSkipResult(val scanned: Long, val doctypeEntities: Map<String, String?> = emptyMap())
 
@@ -345,6 +369,24 @@ internal class BudgetedForegroundDecoder(
             val verdict = inspectSvgPrologPrefix(result.mimeType, source)
             if (verdict != SvgPrologVerdict.INCOMPLETE) return GuardedSvgResult(result)
             val guardSource = SvgPrologGuardSource(source, result.mimeType)
+            val guarded = guardSource.buffer()
+            return GuardedSvgResult(
+                fetchResult = SourceFetchResult(
+                    source = ImageSource(source = guarded, fileSystem = result.source.fileSystem),
+                    mimeType = result.mimeType,
+                    dataSource = result.dataSource,
+                ),
+                guard = guardSource,
+            )
+        }
+
+        internal fun wrapWithStreamingSingleRootSvgGuard(result: SourceFetchResult): GuardedSvgResult {
+            val source = result.source.source()
+            if (!isSvgSource(result.mimeType, source)) return GuardedSvgResult(result)
+            if (!hasSafeSvgMimeCharset(result.mimeType)) return GuardedSvgResult(result)
+            val rootTag = readRootSvgTag(source)
+            if (rootTag.bodyStartOffset < 0L) return GuardedSvgResult(result)
+            val guardSource = SingleRootSvgGuardSource(source, rootTag.bodyStartOffset, rootTag.isSelfClosing)
             val guarded = guardSource.buffer()
             return GuardedSvgResult(
                 fetchResult = SourceFetchResult(
@@ -1434,7 +1476,7 @@ internal class BudgetedForegroundDecoder(
             if (header.contains("<svg", ignoreCase = true)) return true
             val startsWithTag = header.removePrefix("\uFEFF").trimStart().startsWith("<")
             if (!startsWithTag) return false
-            val rootTag = readRootSvgTag(source)
+            val rootTag = readRootSvgTag(source, verifySingleRoot = false)
             return rootTag.content.isNotEmpty() || rootTag.isSvgCandidate
         }
 
@@ -1549,7 +1591,7 @@ internal class BudgetedForegroundDecoder(
             return peek.buffer.clone().readUtf8(count)
         }
 
-        private fun readRootSvgTag(source: BufferedSource): RootSvgTag {
+        private fun readRootSvgTag(source: BufferedSource, verifySingleRoot: Boolean = true): RootSvgTag {
             val peek = source.peek()
             var scanned = 0L
             if (hasUtf8Bom(peek)) {
@@ -1626,16 +1668,33 @@ internal class BudgetedForegroundDecoder(
                     }
 
                     available >= 5 && isSvgTagStart(peek.buffer) -> {
-                        val tag = readSvgStartTag(peek, scanned)
+                        val startTag = readSvgStartTag(peek, scanned)
                         val withEntities = if (doctypeEntities.isEmpty()) {
-                            tag
+                            startTag.tag
                         } else {
-                            tag.copy(doctypeEntities = doctypeEntities)
+                            startTag.tag.copy(doctypeEntities = doctypeEntities)
                         }
-                        return if (hasUnsafeXmlDecl) {
-                            withEntities.copy(isComplete = false)
-                        } else {
-                            withEntities
+                        if (hasUnsafeXmlDecl || !withEntities.isComplete) {
+                            return withEntities.copy(isComplete = false)
+                        }
+                        if (!verifySingleRoot) {
+                            return withEntities
+                        }
+                        return when (
+                            hasOnlySingleRootSvg(
+                                peek = peek,
+                                startScanned = startTag.scanned,
+                                isSelfClosing = startTag.isSelfClosing,
+                            )
+                        ) {
+                            SingleRootScanResult.SINGLE_ROOT -> withEntities
+
+                            SingleRootScanResult.INCOMPLETE -> withEntities.copy(
+                                bodyStartOffset = startTag.scanned,
+                                isSelfClosing = startTag.isSelfClosing,
+                            )
+
+                            SingleRootScanResult.MULTI_OR_INVALID -> withEntities.copy(isComplete = false)
                         }
                     }
 
@@ -2117,9 +2176,10 @@ internal class BudgetedForegroundDecoder(
             return scanned
         }
 
-        private fun readSvgStartTag(peek: BufferedSource, startScanned: Long): RootSvgTag {
+        private fun readSvgStartTag(peek: BufferedSource, startScanned: Long): SvgStartTagResult {
             var scanned = startScanned
             var quote = 0
+            var prevByte = 0
             val tagBytes = ByteArrayOutputStream()
             val prefix = peek.readByteArray(4L)
             scanned += 4L
@@ -2134,16 +2194,491 @@ internal class BudgetedForegroundDecoder(
                 } else if (b == '"'.code || b == '\''.code) {
                     quote = b
                 } else if (b == '>'.code) {
-                    return RootSvgTag(
-                        content = String(tagBytes.toByteArray(), Charsets.UTF_8),
-                        isComplete = true,
+                    return SvgStartTagResult(
+                        tag = RootSvgTag(
+                            content = String(tagBytes.toByteArray(), Charsets.UTF_8),
+                            isComplete = true,
+                        ),
+                        scanned = scanned,
+                        isSelfClosing = prevByte == '/'.code,
                     )
                 }
+                prevByte = b
             }
-            return RootSvgTag(
-                content = String(tagBytes.toByteArray(), Charsets.UTF_8),
-                isComplete = false,
+            return SvgStartTagResult(
+                tag = RootSvgTag(
+                    content = String(tagBytes.toByteArray(), Charsets.UTF_8),
+                    isComplete = false,
+                ),
+                scanned = scanned,
+                isSelfClosing = false,
             )
+        }
+
+        private fun hasOnlySingleRootSvg(
+            peek: BufferedSource,
+            startScanned: Long,
+            isSelfClosing: Boolean,
+        ): SingleRootScanResult {
+            var scanned = startScanned
+            val openTags = ArrayDeque<ByteString>()
+            if (!isSelfClosing) {
+                openTags.addLast(SVG_ROOT_TAG_NAME)
+            }
+
+            while (true) {
+                if (!peek.request(1L)) {
+                    return if (openTags.isEmpty()) {
+                        SingleRootScanResult.SINGLE_ROOT
+                    } else {
+                        SingleRootScanResult.MULTI_OR_INVALID
+                    }
+                }
+                if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                    return SingleRootScanResult.INCOMPLETE
+                }
+                val first = peek.buffer[0L].toInt() and 0xFF
+                if (openTags.isEmpty()) {
+                    if (isXmlWhitespaceByte(first)) {
+                        peek.skip(1L)
+                        scanned++
+                        continue
+                    }
+                    if (first != '<'.code) return SingleRootScanResult.MULTI_OR_INVALID
+                    val lookahead = minOf(6L, SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned)
+                    peek.request(lookahead)
+                    val available = minOf(peek.buffer.size, lookahead).toInt()
+                    when {
+                        available >= 4 && isXmlCommentStart(peek.buffer) -> {
+                            peek.skip(4L)
+                            scanned += 4L
+                            scanned = skipXmlComment(peek, scanned)
+                            if (scanned < 0L) {
+                                return if (peek.request(1L)) {
+                                    SingleRootScanResult.INCOMPLETE
+                                } else {
+                                    SingleRootScanResult.MULTI_OR_INVALID
+                                }
+                            }
+                        }
+
+                        available >= 2 && peek.buffer[1L] == '?'.code.toByte() -> {
+                            if (available >= 6 && isXmlDeclarationCandidate(peek.buffer)) {
+                                return SingleRootScanResult.MULTI_OR_INVALID
+                            }
+                            peek.skip(2L)
+                            scanned += 2L
+                            scanned = skipXmlProcessingInstruction(peek, scanned)
+                            if (scanned < 0L) {
+                                return if (peek.request(1L)) {
+                                    SingleRootScanResult.INCOMPLETE
+                                } else {
+                                    SingleRootScanResult.MULTI_OR_INVALID
+                                }
+                            }
+                        }
+
+                        available < 4 && scanned + available >= SVG_ROOT_TAG_MAX_SCAN_BYTES -> {
+                            return SingleRootScanResult.INCOMPLETE
+                        }
+
+                        else -> return SingleRootScanResult.MULTI_OR_INVALID
+                    }
+                } else {
+                    if (first != '<'.code) {
+                        peek.skip(1L)
+                        scanned++
+                        continue
+                    }
+                    val lookahead = minOf(9L, SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned)
+                    peek.request(lookahead)
+                    val available = minOf(peek.buffer.size, lookahead).toInt()
+                    when {
+                        available >= 4 && isXmlCommentStart(peek.buffer) -> {
+                            peek.skip(4L)
+                            scanned += 4L
+                            scanned = skipXmlComment(peek, scanned)
+                            if (scanned < 0L) {
+                                return if (peek.request(1L)) {
+                                    SingleRootScanResult.INCOMPLETE
+                                } else {
+                                    SingleRootScanResult.MULTI_OR_INVALID
+                                }
+                            }
+                        }
+
+                        available >= 9 && isXmlCdataStart(peek.buffer) -> {
+                            peek.skip(9L)
+                            scanned += 9L
+                            scanned = skipXmlCdata(peek, scanned)
+                            if (scanned < 0L) {
+                                return if (peek.request(1L)) {
+                                    SingleRootScanResult.INCOMPLETE
+                                } else {
+                                    SingleRootScanResult.MULTI_OR_INVALID
+                                }
+                            }
+                        }
+
+                        available >= 2 && peek.buffer[1L] == '?'.code.toByte() -> {
+                            if (available >= 6 && isXmlDeclarationCandidate(peek.buffer)) {
+                                return SingleRootScanResult.MULTI_OR_INVALID
+                            }
+                            peek.skip(2L)
+                            scanned += 2L
+                            scanned = skipXmlProcessingInstruction(peek, scanned)
+                            if (scanned < 0L) {
+                                return if (peek.request(1L)) {
+                                    SingleRootScanResult.INCOMPLETE
+                                } else {
+                                    SingleRootScanResult.MULTI_OR_INVALID
+                                }
+                            }
+                        }
+
+                        available >= 2 && peek.buffer[1L] == '/'.code.toByte() -> {
+                            peek.skip(2L)
+                            scanned += 2L
+                            val (nextScanned, endName) = readXmlEndTagName(peek, scanned)
+                            if (nextScanned < 0L) {
+                                return if (endName === SCAN_LIMIT_MARKER) {
+                                    SingleRootScanResult.INCOMPLETE
+                                } else {
+                                    SingleRootScanResult.MULTI_OR_INVALID
+                                }
+                            }
+                            scanned = nextScanned
+                            if (openTags.removeLastOrNull() != endName) {
+                                return SingleRootScanResult.MULTI_OR_INVALID
+                            }
+                        }
+
+                        available >= 2 && peek.buffer[1L] == '!'.code.toByte() -> {
+                            return if (available < 9 && scanned + available >= SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                                SingleRootScanResult.INCOMPLETE
+                            } else {
+                                SingleRootScanResult.MULTI_OR_INVALID
+                            }
+                        }
+
+                        else -> {
+                            peek.skip(1L)
+                            scanned++
+                            val (nextScanned, startName, selfClosing) = readXmlElementStartTag(peek, scanned)
+                            if (nextScanned < 0L) {
+                                return if (startName === SCAN_LIMIT_MARKER) {
+                                    SingleRootScanResult.INCOMPLETE
+                                } else {
+                                    SingleRootScanResult.MULTI_OR_INVALID
+                                }
+                            }
+                            scanned = nextScanned
+                            if (!selfClosing) {
+                                openTags.addLast(startName)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private val SVG_ROOT_TAG_NAME = "svg".encodeToByteArray().toByteString()
+        private val SCAN_LIMIT_MARKER = ByteString.of(0)
+
+        private fun isXmlCdataStart(buffer: Buffer): Boolean {
+            val expected = "<![CDATA["
+            for (i in expected.indices) {
+                if (buffer[i.toLong()] != expected[i].code.toByte()) return false
+            }
+            return true
+        }
+
+        private fun skipXmlCdata(peek: BufferedSource, startScanned: Long): Long {
+            var scanned = startScanned
+            var brackets = 0
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                if (b == ']'.code) {
+                    brackets++
+                } else if (b == '>'.code && brackets >= 2) {
+                    return scanned
+                } else {
+                    brackets = 0
+                }
+            }
+            return -1L
+        }
+
+        private fun readXmlEndTagName(peek: BufferedSource, startScanned: Long): Pair<Long, ByteString> {
+            var scanned = startScanned
+            val nameBytes = ByteArrayOutputStream()
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return -1L to ByteString.EMPTY
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (isXmlWhitespaceByte(b) || b == '>'.code) break
+                if (b == '<'.code || b == '/'.code || b == 0) return -1L to ByteString.EMPTY
+                peek.skip(1L)
+                scanned++
+                nameBytes.write(b)
+            }
+            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES) return -1L to SCAN_LIMIT_MARKER
+            if (nameBytes.size() == 0) return -1L to ByteString.EMPTY
+            scanned = skipXmlWhitespace(peek, scanned)
+            if (scanned < 0L) {
+                return -1L to if (peek.request(1L)) SCAN_LIMIT_MARKER else ByteString.EMPTY
+            }
+            if (!peek.request(1L)) return -1L to ByteString.EMPTY
+            if ((peek.buffer[0L].toInt() and 0xFF) != '>'.code) return -1L to ByteString.EMPTY
+            peek.skip(1L)
+            scanned++
+            return scanned to nameBytes.toByteArray().toByteString()
+        }
+
+        private fun readXmlElementStartTag(peek: BufferedSource, startScanned: Long): XmlElementStartTagResult {
+            var scanned = startScanned
+            val nameBytes = ByteArrayOutputStream()
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return XmlElementStartTagResult(-1L, ByteString.EMPTY, false)
+                val b = peek.buffer[0L].toInt() and 0xFF
+                if (isXmlWhitespaceByte(b) || b == '/'.code || b == '>'.code) break
+                if (b == '<'.code || b == '"'.code || b == '\''.code || b == '='.code || b == 0) {
+                    return XmlElementStartTagResult(-1L, ByteString.EMPTY, false)
+                }
+                peek.skip(1L)
+                scanned++
+                nameBytes.write(b)
+            }
+            if (scanned >= SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                return XmlElementStartTagResult(-1L, SCAN_LIMIT_MARKER, false)
+            }
+            if (nameBytes.size() == 0) return XmlElementStartTagResult(-1L, ByteString.EMPTY, false)
+            val name = nameBytes.toByteArray().toByteString()
+
+            var quote = 0
+            var prevByte = 0
+            while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                if (!peek.request(1L)) return XmlElementStartTagResult(-1L, ByteString.EMPTY, false)
+                val b = peek.readByte().toInt() and 0xFF
+                scanned++
+                if (quote != 0) {
+                    if (b == '<'.code) return XmlElementStartTagResult(-1L, ByteString.EMPTY, false)
+                    if (b == quote) quote = 0
+                } else {
+                    if (prevByte == '/'.code && b != '>'.code) {
+                        return XmlElementStartTagResult(-1L, ByteString.EMPTY, false)
+                    }
+                    when (b) {
+                        '<'.code -> return XmlElementStartTagResult(-1L, ByteString.EMPTY, false)
+
+                        '"'.code, '\''.code -> quote = b
+
+                        '>'.code -> return XmlElementStartTagResult(
+                            scanned = scanned,
+                            name = name,
+                            isSelfClosing = prevByte == '/'.code,
+                        )
+                    }
+                }
+                prevByte = b
+            }
+            return XmlElementStartTagResult(-1L, SCAN_LIMIT_MARKER, false)
+        }
+
+        private class SingleRootSvgGuardSource(
+            delegate: Source,
+            private val bodyStartOffset: Long,
+            isSelfClosing: Boolean = false,
+        ) : ForwardingSource(delegate),
+            SvgPrologGuard {
+            private enum class State {
+                IN_TEXT,
+                AFTER_LT,
+                AFTER_LT_BANG,
+                AFTER_LT_BANG_DASH,
+                IN_CDATA_PREFIX,
+                IN_COMMENT,
+                IN_PI,
+                IN_CDATA,
+                IN_START_TAG,
+                IN_END_TAG,
+                EPILOG,
+                EPILOG_AFTER_LT,
+                EPILOG_AFTER_LT_BANG,
+                EPILOG_AFTER_LT_BANG_DASH,
+            }
+
+            @Volatile
+            override var rejected: Boolean = false
+                private set
+
+            private var bytesSeen = 0L
+            private var depth = if (isSelfClosing) 0 else 1
+            private var state = if (isSelfClosing) State.EPILOG else State.IN_TEXT
+            private var dashes = 0
+            private var brackets = 0
+            private var prevQuestion = false
+            private var quote = 0
+            private var prevByte = 0
+            private var cdataIndex = 0
+
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (rejected) throw IOException("Multiple root SVG elements are not supported")
+                val read = super.read(sink, byteCount)
+                if (read == -1L) return -1L
+                val chunkStart = bytesSeen
+                bytesSeen += read
+                if (bytesSeen <= bodyStartOffset) return read
+                val offset = if (chunkStart < bodyStartOffset) (bodyStartOffset - chunkStart).toInt() else 0
+                val len = (read - offset).toInt()
+                val chunk = ByteArray(len)
+                val copy = Buffer()
+                sink.copyTo(copy, sink.size - read + offset, len.toLong())
+                copy.readFully(chunk)
+                for (i in 0 until len) {
+                    feedByte(chunk[i].toInt() and 0xFF)
+                }
+                return read
+            }
+
+            private fun reject(): Nothing {
+                rejected = true
+                throw IOException("Multiple root SVG elements are not supported")
+            }
+
+            private fun feedByte(b: Int) {
+                when (state) {
+                    State.IN_TEXT -> if (b == '<'.code) state = State.AFTER_LT
+
+                    State.EPILOG -> when {
+                        isXmlWhitespaceByte(b) -> Unit
+                        b == '<'.code -> state = State.EPILOG_AFTER_LT
+                        else -> reject()
+                    }
+
+                    State.EPILOG_AFTER_LT -> when (b) {
+                        '!'.code -> state = State.EPILOG_AFTER_LT_BANG
+
+                        '?'.code -> {
+                            prevQuestion = false
+                            state = State.IN_PI
+                        }
+
+                        else -> reject()
+                    }
+
+                    State.EPILOG_AFTER_LT_BANG -> if (b == '-'.code) {
+                        state = State.EPILOG_AFTER_LT_BANG_DASH
+                    } else {
+                        reject()
+                    }
+
+                    State.EPILOG_AFTER_LT_BANG_DASH -> if (b == '-'.code) {
+                        dashes = 0
+                        state = State.IN_COMMENT
+                    } else {
+                        reject()
+                    }
+
+                    State.AFTER_LT -> when (b) {
+                        '!'.code -> state = State.AFTER_LT_BANG
+
+                        '?'.code -> {
+                            prevQuestion = false
+                            state = State.IN_PI
+                        }
+
+                        '/'.code -> state = State.IN_END_TAG
+
+                        '<'.code -> reject()
+
+                        else -> {
+                            quote = 0
+                            prevByte = b
+                            state = State.IN_START_TAG
+                        }
+                    }
+
+                    State.AFTER_LT_BANG -> when (b) {
+                        '-'.code -> state = State.AFTER_LT_BANG_DASH
+
+                        '['.code -> {
+                            cdataIndex = 1
+                            state = State.IN_CDATA_PREFIX
+                        }
+
+                        else -> reject()
+                    }
+
+                    State.AFTER_LT_BANG_DASH -> if (b == '-'.code) {
+                        dashes = 0
+                        state = State.IN_COMMENT
+                    } else {
+                        reject()
+                    }
+
+                    State.IN_CDATA_PREFIX -> if (b == CDATA_PREFIX[cdataIndex].code) {
+                        cdataIndex++
+                        if (cdataIndex == CDATA_PREFIX.length) {
+                            brackets = 0
+                            state = State.IN_CDATA
+                        }
+                    } else {
+                        reject()
+                    }
+
+                    State.IN_COMMENT -> when {
+                        b == '-'.code -> dashes++
+
+                        b == '>'.code && dashes >= 2 -> {
+                            dashes = 0
+                            state = if (depth == 0) State.EPILOG else State.IN_TEXT
+                        }
+
+                        else -> dashes = 0
+                    }
+
+                    State.IN_PI -> if (prevQuestion && b == '>'.code) {
+                        prevQuestion = false
+                        state = if (depth == 0) State.EPILOG else State.IN_TEXT
+                    } else {
+                        prevQuestion = b == '?'.code
+                    }
+
+                    State.IN_CDATA -> when {
+                        b == ']'.code -> brackets++
+
+                        b == '>'.code && brackets >= 2 -> {
+                            brackets = 0
+                            state = State.IN_TEXT
+                        }
+
+                        else -> brackets = 0
+                    }
+
+                    State.IN_START_TAG -> {
+                        if (quote != 0) {
+                            if (b == quote) quote = 0
+                        } else if (b == '"'.code || b == '\''.code) {
+                            quote = b
+                        } else if (b == '>'.code) {
+                            if (prevByte != '/'.code) depth++
+                            state = State.IN_TEXT
+                        }
+                        prevByte = b
+                    }
+
+                    State.IN_END_TAG -> if (b == '>'.code) {
+                        depth--
+                        state = if (depth <= 0) State.EPILOG else State.IN_TEXT
+                    }
+                }
+            }
+
+            companion object {
+                private const val CDATA_PREFIX = "[CDATA["
+            }
         }
 
         private fun isXmlWhitespaceByte(b: Int): Boolean =
