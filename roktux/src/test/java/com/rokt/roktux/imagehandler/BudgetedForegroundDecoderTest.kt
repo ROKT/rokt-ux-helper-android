@@ -1726,6 +1726,86 @@ class BudgetedForegroundDecoderTest {
         }
     }
 
+    @Test
+    fun streamingSingleRootSvgGuardEnforcesSlashStackAndEofBalance() = runTest {
+        val max2400 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build()
+        val fillOptions = Options(context = context, size = Size(1000, 1000), scale = Scale.FILL, extras = max2400)
+        val padding = "a".repeat(280_000)
+        val realLargeSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="4000"></svg>"""
+
+        val rejectedPayloads = listOf(
+            // Whitespace between '/' and '>' in empty element before second root.
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><rect / ></svg>$realLargeSvg""",
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><rect/ ></svg>$realLargeSvg""",
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><rect / x="1"></svg>$realLargeSvg""",
+            // Mismatched end-tag name letting a second root masquerade as a nested element.
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><g></svg>$realLargeSvg</g>""",
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><g></rect></g></svg>""",
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --></></svg>""",
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --></ svg>""",
+            // Unclosed root or truncated epilog construct at EOF.
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><g></g>""",
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --></svg><!-- unterminated""",
+            // Raw '<' in attribute value and late XML declaration.
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><rect data-x="<"/></svg>""",
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --></svg><?xml version="1.0"?>""",
+        )
+
+        for (payload in rejectedPayloads) {
+            var delegateReadStarted = false
+            val factory = BudgetedForegroundDecoderFactory(
+                budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+                leaseOwner = ForegroundImageLeaseOwner(),
+                delegateFactory = Decoder.Factory { fetchResult, _, _ ->
+                    Decoder {
+                        delegateReadStarted = true
+                        fetchResult.source.source().readByteArray()
+                        DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                    }
+                },
+            )
+            val decoder = checkNotNull(
+                factory.create(
+                    result = sourceResult(payload.toByteArray(), "image/svg+xml"),
+                    options = fillOptions,
+                    imageLoader = ImageLoader(context),
+                ),
+            )
+            try {
+                decoder.decode()
+                fail("Expected IOException from streaming guard for payload ending in: ${payload.takeLast(60)}")
+            } catch (e: IOException) {
+                assertFalse(e is DecodedImageBudgetExceededException)
+                assertTrue(delegateReadStarted)
+            }
+        }
+
+        val validLargeSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- $padding --><g><rect data-x="/>"/><svg width="5" height="5"/></g ><?xml-stylesheet type="text/css" href="a.css"?></svg><!-- trailing -->"""
+                .toByteArray()
+        var validDelegateRead = false
+        val validFactory = BudgetedForegroundDecoderFactory(
+            budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+            delegateFactory = Decoder.Factory { fetchResult, _, _ ->
+                Decoder {
+                    validDelegateRead = true
+                    fetchResult.source.source().readByteArray()
+                    DecodeResult(Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                }
+            },
+        )
+        val validDecoder = checkNotNull(
+            validFactory.create(
+                result = sourceResult(validLargeSvg, "image/svg+xml"),
+                options = fillOptions,
+                imageLoader = ImageLoader(context),
+            ),
+        )
+        assertNotNull(validDecoder.decode())
+        assertTrue(validDelegateRead)
+    }
+
     private fun encodeJpegWithComment(width: Int, height: Int, comment: String): ByteArray {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val jpegOut = ByteArrayOutputStream()

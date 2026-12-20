@@ -2690,8 +2690,10 @@ internal class BudgetedForegroundDecoder(
                 IN_COMMENT,
                 IN_PI,
                 IN_CDATA,
+                IN_START_TAG_NAME,
                 IN_START_TAG,
-                IN_END_TAG,
+                IN_END_TAG_NAME,
+                IN_END_TAG_WS,
                 EPILOG,
                 EPILOG_AFTER_LT,
                 EPILOG_AFTER_LT_BANG,
@@ -2702,38 +2704,76 @@ internal class BudgetedForegroundDecoder(
             override var rejected: Boolean = false
                 private set
 
+            private val openTags = ArrayDeque<ByteString>().apply {
+                if (!isSelfClosing) addLast(SVG_ROOT_TAG_NAME)
+            }
+            private var openTagBytes = if (isSelfClosing) 0 else SVG_ROOT_TAG_NAME.size
+            private val tagNameBuf = ByteArrayOutputStream()
+            private var currentStartTagName: ByteString? = null
             private var bytesSeen = 0L
-            private var depth = if (isSelfClosing) 0 else 1
             private var state = if (isSelfClosing) State.EPILOG else State.IN_TEXT
             private var dashes = 0
             private var brackets = 0
             private var prevQuestion = false
+            private var piPrefixLen = -1
             private var quote = 0
             private var prevByte = 0
             private var cdataIndex = 0
 
             override fun read(sink: Buffer, byteCount: Long): Long {
                 if (rejected) throw IOException("Multiple root SVG elements are not supported")
-                val read = super.read(sink, byteCount)
-                if (read == -1L) return -1L
+                val staging = Buffer()
+                val read = super.read(staging, byteCount)
+                if (read == -1L) {
+                    if (bytesSeen < bodyStartOffset || openTags.isNotEmpty() || state != State.EPILOG) {
+                        reject()
+                    }
+                    return -1L
+                }
                 val chunkStart = bytesSeen
                 bytesSeen += read
-                if (bytesSeen <= bodyStartOffset) return read
-                val offset = if (chunkStart < bodyStartOffset) (bodyStartOffset - chunkStart).toInt() else 0
-                val len = (read - offset).toInt()
-                val chunk = ByteArray(len)
-                val copy = Buffer()
-                sink.copyTo(copy, sink.size - read + offset, len.toLong())
-                copy.readFully(chunk)
-                for (i in 0 until len) {
-                    feedByte(chunk[i].toInt() and 0xFF)
+                if (bytesSeen > bodyStartOffset) {
+                    val offset = if (chunkStart < bodyStartOffset) (bodyStartOffset - chunkStart).toInt() else 0
+                    val len = (read - offset).toInt()
+                    val chunk = ByteArray(len)
+                    val copy = Buffer()
+                    staging.copyTo(copy, offset.toLong(), len.toLong())
+                    copy.readFully(chunk)
+                    for (i in 0 until len) {
+                        feedByte(chunk[i].toInt() and 0xFF)
+                    }
                 }
+                sink.write(staging, read)
                 return read
             }
 
             private fun reject(): Nothing {
                 rejected = true
                 throw IOException("Multiple root SVG elements are not supported")
+            }
+
+            private fun pushOpenTag(name: ByteString) {
+                if (openTags.size >= MAX_STREAMING_NESTING_DEPTH ||
+                    openTagBytes + name.size > MAX_STREAMING_OPEN_TAG_BYTES
+                ) {
+                    reject()
+                }
+                openTags.addLast(name)
+                openTagBytes += name.size
+            }
+
+            private fun popAndVerifyEndTag() {
+                val endName = tagNameBuf.toByteArray().toByteString()
+                tagNameBuf.reset()
+                val popped = openTags.removeLastOrNull()
+                if (popped != endName) reject()
+                openTagBytes -= popped.size
+                state = if (openTags.isEmpty()) State.EPILOG else State.IN_TEXT
+            }
+
+            private fun appendTagNameByte(b: Int) {
+                if (tagNameBuf.size() >= MAX_STREAMING_TAG_NAME_BYTES) reject()
+                tagNameBuf.write(b)
             }
 
             private fun feedByte(b: Int) {
@@ -2751,6 +2791,7 @@ internal class BudgetedForegroundDecoder(
 
                         '?'.code -> {
                             prevQuestion = false
+                            piPrefixLen = 0
                             state = State.IN_PI
                         }
 
@@ -2770,22 +2811,32 @@ internal class BudgetedForegroundDecoder(
                         reject()
                     }
 
-                    State.AFTER_LT -> when (b) {
-                        '!'.code -> state = State.AFTER_LT_BANG
+                    State.AFTER_LT -> when {
+                        b == '!'.code -> state = State.AFTER_LT_BANG
 
-                        '?'.code -> {
+                        b == '?'.code -> {
                             prevQuestion = false
+                            piPrefixLen = 0
                             state = State.IN_PI
                         }
 
-                        '/'.code -> state = State.IN_END_TAG
+                        b == '/'.code -> {
+                            tagNameBuf.reset()
+                            state = State.IN_END_TAG_NAME
+                        }
 
-                        '<'.code -> reject()
+                        isXmlWhitespaceByte(b) ||
+                            b == '>'.code ||
+                            b == '<'.code ||
+                            b == '"'.code ||
+                            b == '\''.code ||
+                            b == '='.code ||
+                            b == 0 -> reject()
 
                         else -> {
-                            quote = 0
-                            prevByte = b
-                            state = State.IN_START_TAG
+                            tagNameBuf.reset()
+                            appendTagNameByte(b)
+                            state = State.IN_START_TAG_NAME
                         }
                     }
 
@@ -2822,17 +2873,34 @@ internal class BudgetedForegroundDecoder(
 
                         b == '>'.code && dashes >= 2 -> {
                             dashes = 0
-                            state = if (depth == 0) State.EPILOG else State.IN_TEXT
+                            state = if (openTags.isEmpty()) State.EPILOG else State.IN_TEXT
                         }
 
                         else -> dashes = 0
                     }
 
-                    State.IN_PI -> if (prevQuestion && b == '>'.code) {
-                        prevQuestion = false
-                        state = if (depth == 0) State.EPILOG else State.IN_TEXT
-                    } else {
-                        prevQuestion = b == '?'.code
+                    State.IN_PI -> {
+                        when (piPrefixLen) {
+                            0 -> piPrefixLen = if (b == 'x'.code || b == 'X'.code) 1 else -1
+
+                            1 -> piPrefixLen = if (b == 'm'.code || b == 'M'.code) 2 else -1
+
+                            2 -> piPrefixLen = if (b == 'l'.code || b == 'L'.code) 3 else -1
+
+                            3 -> {
+                                val isXmlDeclDelimiter = b < 0x80 &&
+                                    (isXmlWhitespaceByte(b) || b == '?'.code || !isAttrNameChar(b.toChar()))
+                                if (isXmlDeclDelimiter) reject()
+                                piPrefixLen = -1
+                            }
+                        }
+                        if (prevQuestion && b == '>'.code) {
+                            prevQuestion = false
+                            piPrefixLen = -1
+                            state = if (openTags.isEmpty()) State.EPILOG else State.IN_TEXT
+                        } else {
+                            prevQuestion = b == '?'.code
+                        }
                     }
 
                     State.IN_CDATA -> when {
@@ -2846,27 +2914,84 @@ internal class BudgetedForegroundDecoder(
                         else -> brackets = 0
                     }
 
-                    State.IN_START_TAG -> {
-                        if (quote != 0) {
-                            if (b == quote) quote = 0
-                        } else if (b == '"'.code || b == '\''.code) {
-                            quote = b
-                        } else if (b == '>'.code) {
-                            if (prevByte != '/'.code) depth++
+                    State.IN_START_TAG_NAME -> when {
+                        isXmlWhitespaceByte(b) || b == '/'.code -> {
+                            currentStartTagName = tagNameBuf.toByteArray().toByteString()
+                            tagNameBuf.reset()
+                            quote = 0
+                            prevByte = b
+                            state = State.IN_START_TAG
+                        }
+
+                        b == '>'.code -> {
+                            val name = tagNameBuf.toByteArray().toByteString()
+                            tagNameBuf.reset()
+                            pushOpenTag(name)
                             state = State.IN_TEXT
                         }
-                        prevByte = b
+
+                        b == '<'.code || b == '"'.code || b == '\''.code || b == '='.code || b == 0 -> reject()
+
+                        else -> appendTagNameByte(b)
                     }
 
-                    State.IN_END_TAG -> if (b == '>'.code) {
-                        depth--
-                        state = if (depth <= 0) State.EPILOG else State.IN_TEXT
+                    State.IN_START_TAG -> {
+                        if (quote != 0) {
+                            if (b == '<'.code) reject()
+                            if (b == quote) quote = 0
+                            prevByte = b
+                        } else {
+                            if (prevByte == '/'.code && b != '>'.code) reject()
+                            when (b) {
+                                '<'.code -> reject()
+
+                                '"'.code, '\''.code -> {
+                                    quote = b
+                                    prevByte = b
+                                }
+
+                                '>'.code -> {
+                                    val name = currentStartTagName ?: reject()
+                                    currentStartTagName = null
+                                    if (prevByte != '/'.code) pushOpenTag(name)
+                                    prevByte = 0
+                                    state = State.IN_TEXT
+                                }
+
+                                else -> prevByte = b
+                            }
+                        }
+                    }
+
+                    State.IN_END_TAG_NAME -> when {
+                        isXmlWhitespaceByte(b) -> {
+                            if (tagNameBuf.size() == 0) reject()
+                            state = State.IN_END_TAG_WS
+                        }
+
+                        b == '>'.code -> {
+                            if (tagNameBuf.size() == 0) reject()
+                            popAndVerifyEndTag()
+                        }
+
+                        b == '<'.code || b == '/'.code || b == 0 -> reject()
+
+                        else -> appendTagNameByte(b)
+                    }
+
+                    State.IN_END_TAG_WS -> when {
+                        isXmlWhitespaceByte(b) -> Unit
+                        b == '>'.code -> popAndVerifyEndTag()
+                        else -> reject()
                     }
                 }
             }
 
             companion object {
                 private const val CDATA_PREFIX = "[CDATA["
+                private const val MAX_STREAMING_NESTING_DEPTH = 8192
+                private const val MAX_STREAMING_TAG_NAME_BYTES = 4096
+                private const val MAX_STREAMING_OPEN_TAG_BYTES = 256 * 1024
             }
         }
 
