@@ -27,15 +27,13 @@ import okio.ForwardingSource
 import okio.Source
 import okio.buffer
 import java.io.ByteArrayOutputStream
-import java.io.EOFException
+import java.io.Closeable
 import java.io.IOException
-import java.io.InputStream
 import java.nio.charset.Charset
 import java.util.Locale
+import java.util.zip.CRC32
 import java.util.zip.DataFormatException
-import java.util.zip.GZIPInputStream
 import java.util.zip.Inflater
-import java.util.zip.ZipException
 import kotlin.math.ceil
 
 /** Thrown when a foreground image exceeds the experience decoded-byte allowance. */
@@ -425,100 +423,146 @@ internal class BudgetedForegroundDecoder(
             return Buffer().writeUtf8(String(bytes, offset, bytes.size - offset, utf16Charset))
         }
 
-        private fun readSmallGzipPrefixForSniff(peek: BufferedSource): Buffer? = try {
+        private fun readSmallGzipPrefixForSniff(peek: BufferedSource): Buffer? {
             val out = Buffer()
-            val boundedInput = BoundedInputStream(peek.inputStream(), SVG_HEADER_PEEK_BYTES)
-            GZIPInputStream(boundedInput).use { gzip ->
-                val chunk = ByteArray(2048)
-                var remaining = SVG_HEADER_PEEK_BYTES.toInt()
-                while (remaining > 0) {
-                    val read = gzip.read(chunk, 0, minOf(chunk.size, remaining))
-                    if (read <= 0) break
-                    out.write(chunk, 0, read)
-                    remaining -= read
+            var remaining = SVG_HEADER_PEEK_BYTES.toInt()
+            var totalCompressed = 0L
+            val input = peek.inputStream()
+            val chunk = ByteArray(2048)
+            IncrementalGzipDecoder(maxHeaderBytes = SVG_HEADER_PEEK_BYTES).use { decoder ->
+                while (remaining > 0 && totalCompressed < SVG_HEADER_PEEK_BYTES) {
+                    val toRead = minOf(chunk.size.toLong(), SVG_HEADER_PEEK_BYTES - totalCompressed).toInt()
+                    val read = input.read(chunk, 0, toRead)
+                    if (read <= 0) {
+                        return if (decoder.isAtCleanMemberBoundary() || out.size > 0L) out else null
+                    }
+                    totalCompressed += read.toLong()
+                    val status = decoder.feed(chunk, 0, read) { inflated, length ->
+                        val toWrite = minOf(length, remaining)
+                        out.write(inflated, 0, toWrite)
+                        remaining -= toWrite
+                        remaining > 0
+                    }
+                    when (status) {
+                        IncrementalGzipDecoder.FeedStatus.CONTINUE -> Unit
+
+                        IncrementalGzipDecoder.FeedStatus.STOPPED,
+                        IncrementalGzipDecoder.FeedStatus.ENDED,
+                        -> return out
+
+                        IncrementalGzipDecoder.FeedStatus.INVALID -> return if (out.size > 0L) out else null
+                    }
                 }
             }
-            out
-        } catch (_: ZipException) {
-            null
-        } catch (_: EOFException) {
-            null
+            return out
         }
 
-        private fun inspectGzipSvgPrologPrefix(mimeType: String?, peek: BufferedSource): SvgPrologVerdict = try {
-            val boundedInput = BoundedInputStream(peek.inputStream(), SVG_ROOT_TAG_MAX_SCAN_BYTES)
-            GZIPInputStream(boundedInput).use { gzip ->
-                val scanner = SvgPrologScanner()
-                val chunk = ByteArray(4096)
-                var totalOut = 0L
-                val initBuf = ByteArray(4)
-                var initLen = 0
-                var headerChecked = false
-                var utf16Charset: Charset? = null
-                var utf16PendingByte = -1
+        private fun inspectGzipSvgPrologPrefix(mimeType: String?, peek: BufferedSource): SvgPrologVerdict {
+            val scanner = SvgPrologScanner()
+            val input = peek.inputStream()
+            val chunk = ByteArray(4096)
+            var totalCompressed = 0L
+            var totalOut = 0L
+            val initBuf = ByteArray(4)
+            var initLen = 0
+            var headerChecked = false
+            var utf16Charset: Charset? = null
+            var utf16PendingByte = -1
+            var decidedVerdict = SvgPrologVerdict.INCOMPLETE
 
-                fun checkHeaderAndFeedInit(): SvgPrologVerdict {
-                    headerChecked = true
-                    val probe = Buffer().write(initBuf, 0, initLen)
-                    if (hasUtf32Bom(probe)) return SvgPrologVerdict.DISALLOWED
-                    utf16Charset = detectUtf16Charset(probe, mimeType)
-                    val start = if (utf16Charset != null) {
-                        utf16BomLength(initBuf, initLen)
-                    } else if (hasUtf8BomBytes(initBuf, initLen)) {
-                        3
-                    } else {
-                        0
-                    }
-                    val charset = utf16Charset
-                    return if (charset != null) {
-                        val (v, pending) = feedUtf16Bytes(scanner, initBuf, start, initLen, charset, utf16PendingByte)
-                        utf16PendingByte = pending
-                        v
-                    } else {
-                        feedUtf8Bytes(scanner, initBuf, start, initLen)
-                    }
+            fun checkHeaderAndFeedInit(): SvgPrologVerdict {
+                headerChecked = true
+                val probe = Buffer().write(initBuf, 0, initLen)
+                if (hasUtf32Bom(probe)) return SvgPrologVerdict.DISALLOWED
+                utf16Charset = detectUtf16Charset(probe, mimeType)
+                val start = if (utf16Charset != null) {
+                    utf16BomLength(initBuf, initLen)
+                } else if (hasUtf8BomBytes(initBuf, initLen)) {
+                    3
+                } else {
+                    0
                 }
-
-                while (totalOut < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
-                    val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - totalOut).toInt()
-                    val read = gzip.read(chunk, 0, toRead)
-                    if (read <= 0) {
-                        if (!headerChecked && initLen > 0) {
-                            val initVerdict = checkHeaderAndFeedInit()
-                            if (initVerdict != SvgPrologVerdict.INCOMPLETE) return initVerdict
-                        }
-                        return scanner.finishOnEof()
-                    }
-                    totalOut += read.toLong()
-                    val feedStart: Int
-                    if (!headerChecked) {
-                        val take = minOf(read, initBuf.size - initLen)
-                        System.arraycopy(chunk, 0, initBuf, initLen, take)
-                        initLen += take
-                        if (initLen < initBuf.size) continue
-                        val initVerdict = checkHeaderAndFeedInit()
-                        if (initVerdict != SvgPrologVerdict.INCOMPLETE) return initVerdict
-                        feedStart = take
-                    } else {
-                        feedStart = 0
-                    }
-                    if (feedStart >= read) continue
-                    val charset = utf16Charset
-                    val verdict = if (charset != null) {
-                        val (v, pending) = feedUtf16Bytes(scanner, chunk, feedStart, read, charset, utf16PendingByte)
-                        utf16PendingByte = pending
-                        v
-                    } else {
-                        feedUtf8Bytes(scanner, chunk, feedStart, read)
-                    }
-                    if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+                val charset = utf16Charset
+                return if (charset != null) {
+                    val (v, pending) = feedUtf16Bytes(scanner, initBuf, start, initLen, charset, utf16PendingByte)
+                    utf16PendingByte = pending
+                    v
+                } else {
+                    feedUtf8Bytes(scanner, initBuf, start, initLen)
                 }
-                SvgPrologVerdict.INCOMPLETE
             }
-        } catch (_: ZipException) {
-            SvgPrologVerdict.DISALLOWED
-        } catch (_: EOFException) {
-            SvgPrologVerdict.INCOMPLETE
+
+            fun finishCleanGzipEof(): SvgPrologVerdict {
+                if (!headerChecked && initLen > 0) {
+                    val initVerdict = checkHeaderAndFeedInit()
+                    if (initVerdict != SvgPrologVerdict.INCOMPLETE) return initVerdict
+                }
+                return scanner.finishOnEof()
+            }
+
+            IncrementalGzipDecoder(maxHeaderBytes = SVG_ROOT_TAG_MAX_SCAN_BYTES).use { decoder ->
+                while (totalCompressed < SVG_ROOT_TAG_MAX_SCAN_BYTES && totalOut < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
+                    val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - totalCompressed).toInt()
+                    val read = input.read(chunk, 0, toRead)
+                    if (read <= 0) {
+                        return if (decoder.isAtCleanMemberBoundary()) {
+                            finishCleanGzipEof()
+                        } else {
+                            SvgPrologVerdict.INCOMPLETE
+                        }
+                    }
+                    totalCompressed += read.toLong()
+                    val status = decoder.feed(chunk, 0, read) { inflated, length ->
+                        val usable = minOf(length.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - totalOut).toInt()
+                        if (usable <= 0) return@feed false
+                        totalOut += usable.toLong()
+                        val feedStart: Int
+                        if (!headerChecked) {
+                            val take = minOf(usable, initBuf.size - initLen)
+                            System.arraycopy(inflated, 0, initBuf, initLen, take)
+                            initLen += take
+                            if (initLen < initBuf.size) return@feed totalOut < SVG_ROOT_TAG_MAX_SCAN_BYTES
+                            val initVerdict = checkHeaderAndFeedInit()
+                            if (initVerdict != SvgPrologVerdict.INCOMPLETE) {
+                                decidedVerdict = initVerdict
+                                return@feed false
+                            }
+                            feedStart = take
+                        } else {
+                            feedStart = 0
+                        }
+                        if (feedStart < usable) {
+                            val charset = utf16Charset
+                            val verdict = if (charset != null) {
+                                val (v, pending) = feedUtf16Bytes(
+                                    scanner,
+                                    inflated,
+                                    feedStart,
+                                    usable,
+                                    charset,
+                                    utf16PendingByte,
+                                )
+                                utf16PendingByte = pending
+                                v
+                            } else {
+                                feedUtf8Bytes(scanner, inflated, feedStart, usable)
+                            }
+                            if (verdict != SvgPrologVerdict.INCOMPLETE) {
+                                decidedVerdict = verdict
+                                return@feed false
+                            }
+                        }
+                        totalOut < SVG_ROOT_TAG_MAX_SCAN_BYTES
+                    }
+                    when (status) {
+                        IncrementalGzipDecoder.FeedStatus.CONTINUE -> Unit
+                        IncrementalGzipDecoder.FeedStatus.STOPPED -> return decidedVerdict
+                        IncrementalGzipDecoder.FeedStatus.INVALID -> return SvgPrologVerdict.DISALLOWED
+                        IncrementalGzipDecoder.FeedStatus.ENDED -> return finishCleanGzipEof()
+                    }
+                }
+            }
+            return SvgPrologVerdict.INCOMPLETE
         }
 
         private fun inspectUtf16SvgPrologPrefix(peek: BufferedSource, charset: Charset): SvgPrologVerdict {
@@ -630,21 +674,260 @@ internal class BudgetedForegroundDecoder(
                 (peek.buffer[1L].toInt() and 0xFF) == 0x8B
         }
 
-        private class BoundedInputStream(private val input: InputStream, private var remaining: Long) : InputStream() {
-            override fun read(): Int {
-                if (remaining <= 0L) return -1
-                val b = input.read()
-                if (b >= 0) remaining--
-                return b
+        private class IncrementalGzipDecoder(private val maxHeaderBytes: Long) : Closeable {
+            enum class FeedStatus {
+                CONTINUE,
+                STOPPED,
+                ENDED,
+                INVALID,
             }
 
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                if (len <= 0) return 0
-                if (remaining <= 0L) return -1
-                val toRead = minOf(len.toLong(), remaining).toInt()
-                val read = input.read(b, off, toRead)
-                if (read > 0) remaining -= read.toLong()
-                return read
+            private enum class State {
+                HEADER_FIXED,
+                HEADER_EXTRA_LEN,
+                HEADER_EXTRA_DATA,
+                HEADER_FNAME,
+                HEADER_FCOMMENT,
+                HEADER_FHCRC,
+                PAYLOAD,
+                TRAILER,
+                NEXT_MEMBER_MAGIC,
+                ENDED,
+            }
+
+            private val inflater = Inflater(true)
+            private val inflateOut = ByteArray(4096)
+            private val headerCrc = CRC32()
+            private val payloadCrc = CRC32()
+            private val trailerBuf = ByteArray(8)
+            private var closed = false
+            private var state = State.HEADER_FIXED
+            private var headerBytesRead = 0L
+            private var payloadSize = 0L
+            private var stepBytes = 0
+            private var flags = 0
+            private var extraLen = 0
+            private var expectedHeaderCrc = 0
+
+            fun isAtCleanMemberBoundary(): Boolean = state == State.ENDED || state == State.NEXT_MEMBER_MAGIC
+
+            fun feed(chunk: ByteArray, offset: Int, length: Int, onOutput: (ByteArray, Int) -> Boolean): FeedStatus {
+                var pos = offset
+                val endOffset = offset + length
+                while (pos < endOffset) {
+                    when (state) {
+                        State.HEADER_FIXED,
+                        State.HEADER_EXTRA_LEN,
+                        State.HEADER_EXTRA_DATA,
+                        State.HEADER_FNAME,
+                        State.HEADER_FCOMMENT,
+                        State.HEADER_FHCRC,
+                        -> {
+                            val nextPos = advanceHeader(chunk, pos, endOffset)
+                            if (nextPos < 0) return FeedStatus.INVALID
+                            pos = nextPos
+                        }
+
+                        State.PAYLOAD -> {
+                            inflater.setInput(chunk, pos, endOffset - pos)
+                            while (true) {
+                                val n = try {
+                                    inflater.inflate(inflateOut)
+                                } catch (_: DataFormatException) {
+                                    return FeedStatus.INVALID
+                                }
+                                if (n <= 0) {
+                                    if (inflater.needsDictionary()) return FeedStatus.INVALID
+                                    break
+                                }
+                                payloadCrc.update(inflateOut, 0, n)
+                                payloadSize += n.toLong()
+                                if (!onOutput(inflateOut, n)) {
+                                    return FeedStatus.STOPPED
+                                }
+                            }
+                            pos = endOffset - inflater.remaining
+                            if (inflater.finished()) {
+                                inflater.reset()
+                                state = State.TRAILER
+                                stepBytes = 0
+                            } else {
+                                break
+                            }
+                        }
+
+                        State.TRAILER -> {
+                            val take = minOf(8 - stepBytes, endOffset - pos)
+                            System.arraycopy(chunk, pos, trailerBuf, stepBytes, take)
+                            stepBytes += take
+                            pos += take
+                            if (stepBytes == 8) {
+                                val expectedCrc = readUInt32LittleEndian(trailerBuf, 0)
+                                val expectedSize = readUInt32LittleEndian(trailerBuf, 4)
+                                val actualCrc = payloadCrc.value and 0xFFFFFFFFL
+                                val actualSize = payloadSize and 0xFFFFFFFFL
+                                if (expectedCrc != actualCrc || expectedSize != actualSize) {
+                                    return FeedStatus.INVALID
+                                }
+                                stepBytes = 0
+                                state = State.NEXT_MEMBER_MAGIC
+                            }
+                        }
+
+                        State.NEXT_MEMBER_MAGIC -> {
+                            val b = chunk[pos].toInt() and 0xFF
+                            pos++
+                            if (stepBytes == 0) {
+                                if (b == 0x1F) {
+                                    stepBytes = 1
+                                } else {
+                                    state = State.ENDED
+                                    return FeedStatus.ENDED
+                                }
+                            } else if (b == 0x8B) {
+                                headerBytesRead = 2L
+                                if (headerBytesRead > maxHeaderBytes) return FeedStatus.INVALID
+                                headerCrc.reset()
+                                headerCrc.update(0x1F)
+                                headerCrc.update(0x8B)
+                                payloadCrc.reset()
+                                payloadSize = 0L
+                                state = State.HEADER_FIXED
+                                stepBytes = 2
+                                flags = 0
+                                extraLen = 0
+                                expectedHeaderCrc = 0
+                            } else {
+                                state = State.ENDED
+                                return FeedStatus.ENDED
+                            }
+                        }
+
+                        State.ENDED -> return FeedStatus.ENDED
+                    }
+                }
+                return FeedStatus.CONTINUE
+            }
+
+            override fun close() {
+                if (!closed) {
+                    closed = true
+                    inflater.end()
+                }
+            }
+
+            private fun advanceHeader(chunk: ByteArray, startOffset: Int, endOffset: Int): Int {
+                var i = startOffset
+                while (i < endOffset && state != State.PAYLOAD) {
+                    headerBytesRead++
+                    if (headerBytesRead > maxHeaderBytes) return -1
+                    val b = chunk[i].toInt() and 0xFF
+                    i++
+                    when (state) {
+                        State.HEADER_FIXED -> {
+                            headerCrc.update(b)
+                            when (stepBytes) {
+                                0 -> if (b != 0x1F) return -1
+
+                                1 -> if (b != 0x8B) return -1
+
+                                2 -> if (b != 0x08) return -1
+
+                                3 -> {
+                                    if ((b and 0xE0) != 0) return -1
+                                    flags = b
+                                }
+                            }
+                            stepBytes++
+                            if (stepBytes == 10) {
+                                if ((flags and 0x04) != 0) {
+                                    state = State.HEADER_EXTRA_LEN
+                                    stepBytes = 0
+                                    extraLen = 0
+                                } else {
+                                    transitionAfterExtra()
+                                }
+                            }
+                        }
+
+                        State.HEADER_EXTRA_LEN -> {
+                            headerCrc.update(b)
+                            if (stepBytes == 0) {
+                                extraLen = b
+                                stepBytes = 1
+                            } else {
+                                extraLen = extraLen or (b shl 8)
+                                stepBytes = 0
+                                if (extraLen > 0) {
+                                    state = State.HEADER_EXTRA_DATA
+                                } else {
+                                    transitionAfterExtra()
+                                }
+                            }
+                        }
+
+                        State.HEADER_EXTRA_DATA -> {
+                            headerCrc.update(b)
+                            extraLen--
+                            if (extraLen == 0) transitionAfterExtra()
+                        }
+
+                        State.HEADER_FNAME -> {
+                            headerCrc.update(b)
+                            if (b == 0) transitionAfterFname()
+                        }
+
+                        State.HEADER_FCOMMENT -> {
+                            headerCrc.update(b)
+                            if (b == 0) transitionAfterFcomment()
+                        }
+
+                        State.HEADER_FHCRC -> if (stepBytes == 0) {
+                            expectedHeaderCrc = b
+                            stepBytes = 1
+                        } else {
+                            expectedHeaderCrc = expectedHeaderCrc or (b shl 8)
+                            stepBytes = 0
+                            if ((headerCrc.value.toInt() and 0xFFFF) != expectedHeaderCrc) return -1
+                            state = State.PAYLOAD
+                        }
+
+                        State.PAYLOAD,
+                        State.TRAILER,
+                        State.NEXT_MEMBER_MAGIC,
+                        State.ENDED,
+                        -> Unit
+                    }
+                }
+                return i
+            }
+
+            private fun transitionAfterExtra() {
+                stepBytes = 0
+                state = when {
+                    (flags and 0x08) != 0 -> State.HEADER_FNAME
+                    (flags and 0x10) != 0 -> State.HEADER_FCOMMENT
+                    (flags and 0x02) != 0 -> State.HEADER_FHCRC
+                    else -> State.PAYLOAD
+                }
+            }
+
+            private fun transitionAfterFname() {
+                stepBytes = 0
+                state = when {
+                    (flags and 0x10) != 0 -> State.HEADER_FCOMMENT
+                    (flags and 0x02) != 0 -> State.HEADER_FHCRC
+                    else -> State.PAYLOAD
+                }
+            }
+
+            private fun transitionAfterFcomment() {
+                stepBytes = 0
+                state = if ((flags and 0x02) != 0) {
+                    State.HEADER_FHCRC
+                } else {
+                    State.PAYLOAD
+                }
             }
         }
 
@@ -774,16 +1057,6 @@ internal class BudgetedForegroundDecoder(
         private class SvgPrologGuardSource(delegate: Source, private val mimeType: String?) :
             ForwardingSource(delegate),
             SvgPrologGuard {
-            private enum class GzipHeaderState {
-                FIXED,
-                EXTRA_LEN,
-                EXTRA_DATA,
-                FNAME,
-                FCOMMENT,
-                FHCRC,
-                DONE,
-            }
-
             @Volatile
             override var rejected: Boolean = false
                 private set
@@ -794,16 +1067,10 @@ internal class BudgetedForegroundDecoder(
             private val rawInitBuf = ByteArray(4)
             private var rawInitLen = 0
             private var isGzip = false
-            private var gzipHeaderState = GzipHeaderState.FIXED
-            private var gzipHeaderBytesRead = 0L
-            private var gzipHeaderStepBytes = 0
-            private var gzipFlags = 0
-            private var gzipExtraLen = 0
             private var gzipPayloadHeaderChecked = false
             private val gzipPayloadInitBuf = ByteArray(4)
             private var gzipPayloadInitLen = 0
-            private var gzipInflater: Inflater? = null
-            private val inflateOut = ByteArray(4096)
+            private var gzipDecoder: IncrementalGzipDecoder? = null
             private var utf16Charset: Charset? = null
             private var utf16PendingByte = -1
 
@@ -818,7 +1085,7 @@ internal class BudgetedForegroundDecoder(
                     if (!prologDone && isGzip && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
                         flushGzipPayloadInit()
                     }
-                    closeInflater()
+                    closeDecoder()
                     if (!prologDone && scanner.finishOnEof() == SvgPrologVerdict.DISALLOWED) {
                         reject()
                     }
@@ -834,19 +1101,30 @@ internal class BudgetedForegroundDecoder(
             }
 
             override fun close() {
-                closeInflater()
+                closeDecoder()
                 super.close()
             }
 
             private fun reject(): Nothing {
                 rejected = true
-                closeInflater()
+                closeDecoder()
                 throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
             }
 
-            private fun closeInflater() {
-                gzipInflater?.end()
-                gzipInflater = null
+            private fun closeDecoder() {
+                gzipDecoder?.close()
+                gzipDecoder = null
+            }
+
+            private fun finishGzipStream() {
+                if (!prologDone && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
+                    flushGzipPayloadInit()
+                }
+                closeDecoder()
+                if (!prologDone && scanner.finishOnEof() == SvgPrologVerdict.DISALLOWED) {
+                    reject()
+                }
+                prologDone = true
             }
 
             private fun processChunk(chunk: ByteArray) {
@@ -874,7 +1152,7 @@ internal class BudgetedForegroundDecoder(
                     (rawInitBuf[1].toInt() and 0xFF) == 0x8B
                 ) {
                     isGzip = true
-                    gzipInflater = Inflater(true)
+                    gzipDecoder = IncrementalGzipDecoder(maxHeaderBytes = SVG_ROOT_TAG_MAX_SCAN_BYTES)
                     feedGzipChunk(rawInitBuf, 0, rawInitLen)
                 } else {
                     val probe = Buffer().write(rawInitBuf, 0, rawInitLen)
@@ -917,127 +1195,38 @@ internal class BudgetedForegroundDecoder(
                 }
                 if (verdict == SvgPrologVerdict.DISALLOWED) reject()
                 if (verdict == SvgPrologVerdict.CLEAN) {
-                    closeInflater()
+                    closeDecoder()
                     prologDone = true
                 }
             }
 
             private fun feedGzipChunk(chunk: ByteArray, startOffset: Int, endOffset: Int) {
-                val payloadStart = if (gzipHeaderState != GzipHeaderState.DONE) {
-                    advanceGzipHeader(chunk, startOffset, endOffset)
-                } else {
-                    startOffset
-                }
-                if (gzipHeaderState != GzipHeaderState.DONE || payloadStart >= endOffset) return
-                val inflater = gzipInflater ?: return
-                inflater.setInput(chunk, payloadStart, endOffset - payloadStart)
-                try {
-                    while (!inflater.needsInput() && !inflater.finished() && !prologDone) {
-                        val n = inflater.inflate(inflateOut)
-                        if (n <= 0) break
-                        val feedStart: Int
-                        if (!gzipPayloadHeaderChecked) {
-                            val take = minOf(n, gzipPayloadInitBuf.size - gzipPayloadInitLen)
-                            System.arraycopy(inflateOut, 0, gzipPayloadInitBuf, gzipPayloadInitLen, take)
-                            gzipPayloadInitLen += take
-                            if (gzipPayloadInitLen < gzipPayloadInitBuf.size) continue
-                            flushGzipPayloadInit()
-                            feedStart = take
-                        } else {
-                            feedStart = 0
-                        }
-                        if (!prologDone && feedStart < n) {
-                            feedPlain(inflateOut, feedStart, n)
-                        }
-                    }
-                    if (!prologDone && inflater.finished() && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
+                val decoder = gzipDecoder ?: return
+                val status = decoder.feed(chunk, startOffset, endOffset - startOffset) { inflated, length ->
+                    val feedStart: Int
+                    if (!gzipPayloadHeaderChecked) {
+                        val take = minOf(length, gzipPayloadInitBuf.size - gzipPayloadInitLen)
+                        System.arraycopy(inflated, 0, gzipPayloadInitBuf, gzipPayloadInitLen, take)
+                        gzipPayloadInitLen += take
+                        if (gzipPayloadInitLen < gzipPayloadInitBuf.size) return@feed true
                         flushGzipPayloadInit()
+                        feedStart = take
+                    } else {
+                        feedStart = 0
                     }
-                } catch (_: DataFormatException) {
-                    reject()
-                }
-            }
-
-            private fun advanceGzipHeader(chunk: ByteArray, startOffset: Int, endOffset: Int): Int {
-                var i = startOffset
-                while (i < endOffset && gzipHeaderState != GzipHeaderState.DONE) {
-                    gzipHeaderBytesRead++
-                    if (gzipHeaderBytesRead > SVG_ROOT_TAG_MAX_SCAN_BYTES) reject()
-                    val b = chunk[i].toInt() and 0xFF
-                    i++
-                    when (gzipHeaderState) {
-                        GzipHeaderState.FIXED -> {
-                            if (gzipHeaderStepBytes == 3) gzipFlags = b
-                            gzipHeaderStepBytes++
-                            if (gzipHeaderStepBytes == 10) {
-                                if ((gzipFlags and 0x04) != 0) {
-                                    gzipHeaderState = GzipHeaderState.EXTRA_LEN
-                                    gzipHeaderStepBytes = 0
-                                    gzipExtraLen = 0
-                                } else {
-                                    transitionAfterGzipExtra()
-                                }
-                            }
-                        }
-
-                        GzipHeaderState.EXTRA_LEN -> if (gzipHeaderStepBytes == 0) {
-                            gzipExtraLen = b
-                            gzipHeaderStepBytes = 1
-                        } else {
-                            gzipExtraLen = gzipExtraLen or (b shl 8)
-                            gzipHeaderStepBytes = 0
-                            if (gzipExtraLen > 0) {
-                                gzipHeaderState = GzipHeaderState.EXTRA_DATA
-                            } else {
-                                transitionAfterGzipExtra()
-                            }
-                        }
-
-                        GzipHeaderState.EXTRA_DATA -> {
-                            gzipExtraLen--
-                            if (gzipExtraLen == 0) transitionAfterGzipExtra()
-                        }
-
-                        GzipHeaderState.FNAME -> if (b == 0) transitionAfterGzipFname()
-
-                        GzipHeaderState.FCOMMENT -> if (b == 0) transitionAfterGzipFcomment()
-
-                        GzipHeaderState.FHCRC -> {
-                            gzipHeaderStepBytes++
-                            if (gzipHeaderStepBytes == 2) gzipHeaderState = GzipHeaderState.DONE
-                        }
-
-                        GzipHeaderState.DONE -> Unit
+                    if (!prologDone && feedStart < length) {
+                        feedPlain(inflated, feedStart, length)
                     }
+                    !prologDone
                 }
-                return i
-            }
+                when (status) {
+                    IncrementalGzipDecoder.FeedStatus.CONTINUE,
+                    IncrementalGzipDecoder.FeedStatus.STOPPED,
+                    -> Unit
 
-            private fun transitionAfterGzipExtra() {
-                gzipHeaderStepBytes = 0
-                gzipHeaderState = when {
-                    (gzipFlags and 0x08) != 0 -> GzipHeaderState.FNAME
-                    (gzipFlags and 0x10) != 0 -> GzipHeaderState.FCOMMENT
-                    (gzipFlags and 0x02) != 0 -> GzipHeaderState.FHCRC
-                    else -> GzipHeaderState.DONE
-                }
-            }
+                    IncrementalGzipDecoder.FeedStatus.INVALID -> reject()
 
-            private fun transitionAfterGzipFname() {
-                gzipHeaderStepBytes = 0
-                gzipHeaderState = when {
-                    (gzipFlags and 0x10) != 0 -> GzipHeaderState.FCOMMENT
-                    (gzipFlags and 0x02) != 0 -> GzipHeaderState.FHCRC
-                    else -> GzipHeaderState.DONE
-                }
-            }
-
-            private fun transitionAfterGzipFcomment() {
-                gzipHeaderStepBytes = 0
-                gzipHeaderState = if ((gzipFlags and 0x02) != 0) {
-                    GzipHeaderState.FHCRC
-                } else {
-                    GzipHeaderState.DONE
+                    IncrementalGzipDecoder.FeedStatus.ENDED -> finishGzipStream()
                 }
             }
         }

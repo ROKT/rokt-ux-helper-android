@@ -38,6 +38,7 @@ import java.io.IOException
 import java.nio.charset.Charset
 import java.util.zip.CRC32
 import java.util.zip.GZIPOutputStream
+import java.util.zip.Inflater
 
 @RunWith(AndroidJUnit4::class)
 class BudgetedForegroundDecoderTest {
@@ -2128,6 +2129,175 @@ class BudgetedForegroundDecoderTest {
         )
         assertTrue(cleanResult is SuccessResult)
         assertEquals(1, hostSvgDecodeCalls)
+    }
+
+    @Test
+    fun rejectsConcatenatedGzipDoctypeEntitySvgsAndAllowsValidGzipSvgs() = runTest {
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val realSvgFactory = SvgDecoder.Factory()
+        var delegateCalls = 0
+        val factory = SafeSvgDecoderFactory(
+            delegate = Decoder.Factory { result, opts, loader ->
+                val realDecoder = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                Decoder {
+                    delegateCalls++
+                    realDecoder.decode()
+                }
+            },
+        )
+
+        fun gzipBytes(bytes: ByteArray): ByteArray = ByteArrayOutputStream().use { out ->
+            GZIPOutputStream(out).use { gzip -> gzip.write(bytes) }
+            out.toByteArray()
+        }
+
+        val entitySvg =
+            """<!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;">]><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><text>&b;</text></svg>"""
+        val cleanSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#000000"/></svg>"""
+
+        // 1. Preflight path: member 1 ends cleanly (including near GZIPInputStream's 512-byte buffer
+        //    boundary via FNAME header) and member 2 carries DOCTYPE/ENTITY. Also verify non-SVG MIME sniffing.
+        val commentMember = gzipBytes("<!-- safe -->".toByteArray(Charsets.UTF_8))
+        val fnamePaddedMember = ByteArrayOutputStream().apply {
+            val base = gzipBytes(" ".toByteArray(Charsets.UTF_8))
+            write(base, 0, 3)
+            write(base[3].toInt() or 0x08) // FNAME flag
+            write(base, 4, 6)
+            write(ByteArray(480) { 'a'.code.toByte() })
+            write(0)
+            write(base, 10, base.size - 10)
+        }.toByteArray()
+        val entityMember = gzipBytes(entitySvg.toByteArray(Charsets.UTF_8))
+        for (payload in listOf(commentMember + entityMember, fnamePaddedMember + entityMember)) {
+            val decoder = checkNotNull(
+                factory.create(
+                    result = sourceResult(payload, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                decoder.decode()
+                fail("Expected IOException for concatenated gzip entity SVG with mimeType=image/svg+xml")
+            } catch (e: IOException) {
+                assertEquals("SVG DOCTYPE and ENTITY declarations are not supported", e.message)
+                assertEquals(0, delegateCalls)
+            }
+
+            assertTrue(BudgetedForegroundDecoder.isSvgSource("application/octet-stream", Buffer().write(payload)))
+            var octetStreamDelegateCalls = 0
+            val budgetedDecoder = BudgetedForegroundDecoder(
+                result = sourceResult(payload, "application/octet-stream"),
+                options = options,
+                delegate = Decoder {
+                    octetStreamDelegateCalls++
+                    DecodeResult(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                },
+                budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+                leaseOwner = ForegroundImageLeaseOwner(),
+            )
+            try {
+                budgetedDecoder.decode()
+                fail("Expected IOException for concatenated gzip entity SVG with mimeType=application/octet-stream")
+            } catch (e: IOException) {
+                assertEquals("SVG DOCTYPE and ENTITY declarations are not supported", e.message)
+                assertEquals(0, octetStreamDelegateCalls)
+            }
+        }
+
+        // 2. Streaming guard path: member 1 exceeds the 256 KiB preflight scan cap so
+        //    SvgPrologGuardSource must advance into member 2 and reject DOCTYPE/ENTITY.
+        val overlongCommentMember = gzipBytes(("<!-- " + "a".repeat(270_000) + " -->").toByteArray(Charsets.UTF_8))
+        val streamingConcatEntitySvg = overlongCommentMember + entityMember
+        val streamingDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(streamingConcatEntitySvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            streamingDecoder.decode()
+            fail("Expected IOException for streaming concatenated gzip entity SVG")
+        } catch (e: IOException) {
+            assertEquals("SVG DOCTYPE and ENTITY declarations are not supported", e.message)
+        }
+        val callsAfterStreamingReject = delegateCalls
+
+        // 2b. Valid streaming concatenated two-member gzipped SVG (> 256 KiB member 1 + clean member 2) still decodes.
+        val streamingConcatCleanSvg = overlongCommentMember + gzipBytes(cleanSvg.toByteArray(Charsets.UTF_8))
+        val streamingCleanDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(streamingConcatCleanSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(streamingCleanDecoder.decode())
+        assertEquals(callsAfterStreamingReject + 1, delegateCalls)
+
+        // 3. UTF-8 BOM split across member 1 and member 2 before DOCTYPE/ENTITY.
+        val splitBomConcatEntitySvg =
+            gzipBytes(byteArrayOf(0xEF.toByte(), 0xBB.toByte())) +
+                gzipBytes(byteArrayOf(0xBF.toByte()) + entitySvg.toByteArray(Charsets.UTF_8))
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(splitBomConcatEntitySvg)),
+        )
+
+        // 4. Valid single-member and valid concatenated two-member gzipped SVGs still decode.
+        val singleMemberCleanSvg = gzipBytes(cleanSvg.toByteArray(Charsets.UTF_8))
+        val singleCleanDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(singleMemberCleanSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(singleCleanDecoder.decode())
+        assertEquals(callsAfterStreamingReject + 2, delegateCalls)
+
+        val twoMemberCleanSvg =
+            gzipBytes("""<?xml version="1.0" encoding="utf-8"?>""".toByteArray(Charsets.UTF_8)) +
+                gzipBytes(cleanSvg.toByteArray(Charsets.UTF_8))
+        val twoMemberCleanDecoder = checkNotNull(
+            factory.create(
+                result = sourceResult(twoMemberCleanSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(twoMemberCleanDecoder.decode())
+        assertEquals(callsAfterStreamingReject + 3, delegateCalls)
+
+        // 5. Truncated gzip whose final back-reference match fills the 4096-byte inflate buffer and
+        //    exhausts input (needsInput() == true) while DOCTYPE/ENTITY remains buffered in zlib.
+        val truncatedMarker = """<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg"/>"""
+        val truncatedPrefix = "<!-- " + " ".repeat(10) + truncatedMarker
+        val truncatedPlain =
+            truncatedPrefix + "x".repeat(4086 - truncatedPrefix.length) + " -->" + " ".repeat(10) + truncatedMarker
+        val fullGzip = gzipBytes(truncatedPlain.toByteArray(Charsets.UTF_8))
+        val truncatedGzip = (8..12).firstNotNullOf { cut ->
+            val candidate = fullGzip.copyOf(fullGzip.size - cut)
+            val probe = Inflater(true)
+            try {
+                probe.setInput(candidate, 10, candidate.size - 10)
+                val first = probe.inflate(ByteArray(4096))
+                val drainedAfterNeedsInput = first == 4096 &&
+                    probe.needsInput() &&
+                    !probe.finished() &&
+                    probe.inflate(ByteArray(4096)) > 0
+                if (drainedAfterNeedsInput) candidate else null
+            } finally {
+                probe.end()
+            }
+        }
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(truncatedGzip)),
+        )
     }
 
     private fun sourceResult(bytes: ByteArray, mimeType: String): SourceFetchResult = SourceFetchResult(
