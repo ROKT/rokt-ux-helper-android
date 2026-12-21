@@ -1,5 +1,6 @@
 package com.rokt.roktux.imagehandler
 
+import android.content.Context
 import android.graphics.Color
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -11,6 +12,7 @@ import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.test.FakeImageLoaderEngine
+import com.rokt.roktux.RoktUx
 import com.rokt.roktux.viewmodel.component.DIComponentViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -18,6 +20,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -110,6 +113,7 @@ class LayoutImageSourceTest {
             startTimeStamp = 0L,
             uxEvent = {},
             platformEvent = {},
+            integrationConfig = RoktUx.getIntegrationConfig(context),
             viewStateChange = {},
             createImageLoader = { original.forLayoutImages(context).also(createdLoaders::add) },
             currentOffer = 0,
@@ -154,6 +158,84 @@ class LayoutImageSourceTest {
             val afterClearQueued = original.enqueue(supported).job.await()
             assertTrue("Original enqueue should remain usable after clear", afterClearQueued is SuccessResult)
             assertSame(image, (afterClearQueued as SuccessResult).image)
+        } finally {
+            viewModelStore.clear()
+            backingLoader.shutdown()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `clearing ViewModelStore shuts down original loader when strategy owns it`() = runTest {
+        val context = RuntimeEnvironment.getApplication()
+        val image = ColorImage(Color.RED)
+        val engine = FakeImageLoaderEngine.Builder().default(image).build()
+        val backingLoader = ImageLoader.Builder(context)
+            .components { add(engine) }
+            .build()
+        var originalShutdownCalled = false
+        val original = object : ImageLoader by backingLoader {
+            override fun shutdown() {
+                originalShutdownCalled = true
+                backingLoader.shutdown()
+            }
+        }
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val createdLoaders = mutableListOf<LayoutImageLoader>()
+        val factory = DIComponentViewModel.DIComponentViewModelFactory(
+            experienceResponse = null,
+            parsedExperienceResponse = null,
+            location = "test-location",
+            startTimeStamp = 0L,
+            uxEvent = {},
+            platformEvent = {},
+            integrationConfig = RoktUx.getIntegrationConfig(context),
+            viewStateChange = {},
+            createImageLoader = {
+                original.forLayoutImages(context, ownsOriginal = true).also(createdLoaders::add)
+            },
+            currentOffer = 0,
+            customStates = emptyMap(),
+            offerCustomStates = emptyMap(),
+            domainStates = emptyMap(),
+            handleUrlByApp = false,
+            edgeToEdgeDisplay = false,
+            completedDevicePayCartItemIds = emptySet(),
+            mainDispatcher = testDispatcher,
+            ioDispatcher = testDispatcher,
+        )
+        val viewModelStore = ViewModelStore()
+        val supported = ImageRequest.Builder(context).data("data:image/png;base64,AA==").build()
+        val unsupported = ImageRequest.Builder(context).data("file:///etc/hosts").build()
+
+        Dispatchers.setMain(testDispatcher)
+        try {
+            ViewModelProvider(viewModelStore, factory)[DIComponentViewModel::class.java]
+            assertEquals(1, createdLoaders.size)
+            val loader = createdLoaders.single()
+
+            viewModelStore.clear()
+
+            assertTrue("Clearing ViewModelStore must shut down an SDK-owned original loader", originalShutdownCalled)
+            assertTrue(
+                "Clearing ViewModelStore should shut down the rejection loader",
+                loader.enqueue(unsupported).job.isCancelled,
+            )
+            assertTrue(
+                "Clearing ViewModelStore should shut down the owned original loader",
+                backingLoader.enqueue(supported).job.isCancelled,
+            )
+
+            assertTrue(NetworkStrategy().ownsCreatedImageLoader())
+            assertTrue(OkHttpClientStrategy(OkHttpClient()).ownsCreatedImageLoader())
+            assertTrue(OkHttpInterceptorStrategy { chain -> chain.proceed(chain.request()) }.ownsCreatedImageLoader())
+            assertFalse(ImageLoaderStrategy(backingLoader).ownsCreatedImageLoader())
+            assertFalse(
+                object : ImageHandlingStrategy {
+                    override fun getImageLoader(context: Context): ImageLoader = backingLoader
+                }.ownsCreatedImageLoader(),
+            )
         } finally {
             viewModelStore.clear()
             backingLoader.shutdown()

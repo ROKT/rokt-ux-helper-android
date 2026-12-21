@@ -32,10 +32,18 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import okhttp3.Interceptor as OkHttpInterceptor
 
-internal fun ImageLoader.forLayoutImages(context: Context): LayoutImageLoader =
-    LayoutImageLoader(this, context.applicationContext)
+internal fun ImageLoader.forLayoutImages(context: Context, ownsOriginal: Boolean = false): LayoutImageLoader =
+    LayoutImageLoader(this, context.applicationContext, ownsOriginal)
 
-internal class LayoutImageLoader(private val original: ImageLoader, context: Context) : ImageLoader by original {
+// ImageLoaderStrategy wraps a caller-supplied loader; shutting it down would clear its shared memory cache.
+internal fun ImageHandlingStrategy.ownsCreatedImageLoader(): Boolean =
+    this is NetworkStrategy || this is OkHttpClientStrategy || this is OkHttpInterceptorStrategy
+
+internal class LayoutImageLoader(
+    private val original: ImageLoader,
+    context: Context,
+    private val ownsOriginal: Boolean = false,
+) : ImageLoader by original {
     // Coil's built component list ends with its engine. A fresh registry keeps rejection ahead of fetching.
     private val rejectionLoader = ImageLoader.Builder(context)
         .memoryCache(null)
@@ -57,6 +65,9 @@ internal class LayoutImageLoader(private val original: ImageLoader, context: Con
 
     override fun shutdown() {
         rejectionLoader.shutdown()
+        if (ownsOriginal) {
+            original.shutdown()
+        }
     }
 
     private fun isAllowed(request: ImageRequest): Boolean = (request.data as? String).isAllowedLayoutImageSource()
@@ -160,8 +171,19 @@ private class GainmapBoundedMemoryCache(private val delegate: MemoryCache) : Mem
     }
 }
 
+/**
+ * Provides the Coil [ImageLoader] used to load images for a Rokt layout.
+ *
+ * Implementations receive the application [Context] rather than an Activity context so the
+ * surviving layout ViewModel does not retain a rotated-out Activity.
+ */
 @Immutable
 interface ImageHandlingStrategy {
+    /**
+     * Returns the [ImageLoader] for layout images.
+     *
+     * @param context The application [Context].
+     */
     fun getImageLoader(context: Context): ImageLoader
 }
 

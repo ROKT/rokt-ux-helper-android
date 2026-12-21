@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +17,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -40,11 +42,13 @@ import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.event.RoktPlatformEventsWrapper
 import com.rokt.roktux.event.RoktUxEvent
 import com.rokt.roktux.imagehandler.forLayoutImages
+import com.rokt.roktux.imagehandler.ownsCreatedImageLoader
 import com.rokt.roktux.logging.RoktUXLogger
 import com.rokt.roktux.utils.AnimationState
 import com.rokt.roktux.utils.InternalActivityResultContract
 import com.rokt.roktux.utils.calculateBreakpoint
 import com.rokt.roktux.utils.findActivity
+import com.rokt.roktux.utils.findActivityOrNull
 import com.rokt.roktux.utils.getScreenHeightInPixels
 import com.rokt.roktux.utils.isSystemInDarkMode
 import com.rokt.roktux.utils.layoutExitAnimationModifier
@@ -71,7 +75,9 @@ import kotlinx.coroutines.flow.onEach
  * @param roktUxConfig The configuration for the Rokt UX.
  * @param startTimeStamp Optional - The start timestamp of the layout request.
  * @param onUxEvent Callback for UX events.
- * @param onPlatformEvent Callback for platform events.
+ * @param onPlatformEvent Callback for platform events. Released on configuration change so Activity-capturing
+ *   callbacks do not leak; buffered batches replay on rebind, and final flushes on teardown after rotation without
+ *   rebind are delivered when the callback remains strongly reachable outside the Activity.
  */
 @Composable
 fun RoktLayout(
@@ -110,7 +116,9 @@ fun RoktLayout(
  * @param roktUxConfig The configuration for the Rokt UX.
  * @param startTimeStamp Optional - The start timestamp of the layout request.
  * @param onUxEvent Callback for UX events.
- * @param onPlatformEvent Callback for platform events.
+ * @param onPlatformEvent Callback for platform events. Released on configuration change so Activity-capturing
+ *   callbacks do not leak; buffered batches replay on rebind, and final flushes on teardown after rotation without
+ *   rebind are delivered when the callback remains strongly reachable outside the Activity.
  */
 @Composable
 fun RoktLayout(
@@ -193,6 +201,15 @@ internal fun RoktLayout(
     }
     if (LocalViewModelStoreOwner.current != null && roktUxConfig.viewStateConfig?.viewState?.pluginDismissed != true) {
         WithComposableScopedViewModelStoreOwner(key = experienceHash) {
+            val appContext = context.applicationContext
+            val configuration = LocalConfiguration.current
+            val integrationConfig = remember(context, configuration) {
+                RoktUx.getIntegrationConfig(context)
+            }
+            val onViewStateChange = roktUxConfig.viewStateConfig?.viewStateChange
+            val currentViewStateChange: (RoktViewState) -> Unit = { state ->
+                onViewStateChange?.invoke(state)
+            }
             val viewModel = viewModel<DIComponentViewModel>(
                 factory = DIComponentViewModel.DIComponentViewModelFactory(
                     experienceResponse = experienceResponse,
@@ -200,21 +217,15 @@ internal fun RoktLayout(
                     location = location,
                     uxEvent = onUxEvent,
                     startTimeStamp = startTimeStamp,
-                    platformEvent = { events ->
-                        onPlatformEvent(
-                            RoktPlatformEventsWrapper(
-                                integration = RoktUx.getIntegrationConfig(
-                                    context,
-                                ),
-                                events = events,
-                            ),
-                        )
-                    },
-                    viewStateChange = { state ->
-                        roktUxConfig.viewStateConfig?.viewStateChange?.invoke(state)
-                    },
+                    platformEvent = onPlatformEvent,
+                    integrationConfig = integrationConfig,
+                    viewStateChange = currentViewStateChange,
                     createImageLoader = {
-                        roktUxConfig.imageHandlingStrategy.getImageLoader(context).forLayoutImages(context)
+                        val strategy = roktUxConfig.imageHandlingStrategy
+                        strategy.getImageLoader(appContext).forLayoutImages(
+                            context = appContext,
+                            ownsOriginal = strategy.ownsCreatedImageLoader(),
+                        )
                     },
                     currentOffer = currentOffer,
                     customStates = customState,
@@ -227,6 +238,25 @@ internal fun RoktLayout(
                     ioDispatcher = ioDispatcher,
                 ),
             )
+            val callbackOwnerToken = remember(viewModel, context) { Any() }
+            val hostActivity = remember(context) { context.findActivityOrNull() }
+            SideEffect {
+                viewModel.updateCallbacks(
+                    ownerToken = callbackOwnerToken,
+                    activity = hostActivity,
+                    onUxEvent = onUxEvent,
+                    onPlatformEvent = onPlatformEvent,
+                    integrationConfig = integrationConfig,
+                    onViewStateChange = currentViewStateChange,
+                )
+            }
+            DisposableEffect(viewModel, context) {
+                onDispose {
+                    if (hostActivity?.isChangingConfigurations == true) {
+                        viewModel.clearCallbacksForOwner(callbackOwnerToken)
+                    }
+                }
+            }
 
             DIComponentInjector(
                 viewModel = viewModel,

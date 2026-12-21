@@ -198,7 +198,7 @@ internal fun getBreakpointIndex(width: Int, breakpoints: ImmutableMap<String, In
 internal fun Context.findActivity(): Activity =
     checkNotNull(findActivityOrNull()) { "Should be called in the context of an Activity" }
 
-private fun Context.findActivityOrNull(): Activity? {
+internal fun Context.findActivityOrNull(): Activity? {
     var context: Context? = this
     while (context is ContextWrapper) {
         if (context is Activity) return context
