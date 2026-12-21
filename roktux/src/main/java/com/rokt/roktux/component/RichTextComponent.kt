@@ -56,6 +56,57 @@ import kotlin.math.ln
 
 internal const val MAX_CACHED_RICH_TEXT_ENTRIES = 32
 internal const val MAX_CACHED_RICH_TEXT_LENGTH = 4096
+internal const val MAX_RICH_TEXT_HTML_LENGTH = 16_384
+internal const val MAX_RICH_TEXT_TAG_DEPTH = 32
+internal const val MAX_RICH_TEXT_TAGS = 256
+internal const val MAX_RICH_TEXT_LINK_TAGS = 32
+internal const val MAX_RICH_TEXT_SPANS = 256
+
+private val VOID_HTML_TAGS = setOf(
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+)
+
+private val ANDROID_HTML_BREAK_TAGS = setOf(
+    "blockquote",
+    "div",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "li",
+    "p",
+    "ul",
+)
+
+private val BLOCK_SEPARATOR_HTML_TAGS = ANDROID_HTML_BREAK_TAGS + setOf(
+    "dd",
+    "dl",
+    "dt",
+    "ol",
+    "pre",
+    "table",
+    "tbody",
+    "tfoot",
+    "thead",
+    "tr",
+)
+
+private val BLOCK_CLOSING_P_TAGS = BLOCK_SEPARATOR_HTML_TAGS + setOf("hr", "td", "th")
 
 internal val LocalRichTextParseCache = staticCompositionLocalOf<RichTextParseCache?> { null }
 
@@ -64,7 +115,7 @@ internal class RichTextParseCache {
     private val entries = LruCache<String, ParsedRichText>(MAX_CACHED_RICH_TEXT_ENTRIES)
 
     fun getOrParse(html: String, parseHtml: (String) -> Spanned): ParsedRichText {
-        // The cache limit is below MAX_RENDERED_TEXT_LENGTH; longer text up to the cap parses uncached.
+        // The cache limit is below MAX_RICH_TEXT_HTML_LENGTH; longer text up to the cap parses uncached.
         if (html.length > MAX_CACHED_RICH_TEXT_LENGTH) return ParsedRichText(parseHtml(html))
         return entries[html] ?: ParsedRichText(parseHtml(html)).also { entries.put(html, it) }
     }
@@ -225,12 +276,333 @@ private fun currentCapitalizationLocale(): Locale {
 private fun processLocale(): Locale = Locale.getDefault()
 
 internal fun parseRichTextHtml(html: String): Spanned {
-    val boundedHtml = boundRenderedRichText(html)
-    plainRichText(boundedHtml)?.let { return it }
-    simpleEmphasisRichText(boundedHtml)?.let { return it }
-    simpleLinkRichText(boundedHtml)?.let { return it }
-    return HtmlCompat.fromHtml(boundedHtml, HtmlCompat.FROM_HTML_MODE_COMPACT)
+    val bounded = boundRichTextHtml(html)
+    plainRichText(bounded)?.let { return it }
+    simpleEmphasisRichText(bounded)?.let { return it }
+    simpleLinkRichText(bounded)?.let { return it }
+    return HtmlCompat.fromHtml(bounded, HtmlCompat.FROM_HTML_MODE_COMPACT)
 }
+
+internal fun boundRichTextHtml(html: String): String {
+    var limit = minOf(html.length, MAX_RICH_TEXT_HTML_LENGTH)
+    if (limit < html.length) {
+        if (limit > 0 && html[limit - 1].isHighSurrogate()) {
+            limit--
+        }
+        limit = trimTrailingIncompleteEntity(html, limit)
+    }
+    val input = if (limit < html.length) html.substring(0, limit) else html
+    val firstTag = input.indexOf('<')
+    if (firstTag < 0) return input
+
+    val openTags = ArrayList<String>(MAX_RICH_TEXT_TAG_DEPTH)
+    val droppedOpenTags = HashMap<String, Int>()
+    var emittedTags = 0
+    var emittedLinkTags = 0
+    var buffer: StringBuilder? = null
+    var copyStart = 0
+    var index = firstTag
+    var hasVisibleTextSinceBlockBreak = hasVisibleHtmlText(input, 0, firstTag)
+    var pendingBlockSeparator = false
+    var pendingLexicalBoundary = false
+    var trailingEntityPrefix = false
+
+    fun updateTrailingEntityPrefix(start: Int, end: Int) {
+        for (pos in start until end) {
+            val char = input[pos]
+            if (char == '&') {
+                trailingEntityPrefix = true
+            } else if (!char.isAsciiLetterOrDigit() && char != '#') {
+                trailingEntityPrefix = false
+            }
+        }
+    }
+
+    fun flushKeptRange(end: Int, hasVisibleText: Boolean) {
+        val out = buffer ?: return
+        if (copyStart >= end) return
+        if (pendingBlockSeparator && hasVisibleText) {
+            out.append("<br>")
+            pendingBlockSeparator = false
+            pendingLexicalBoundary = false
+            trailingEntityPrefix = false
+        } else if (pendingLexicalBoundary && canContinueHtmlToken(out, trailingEntityPrefix, input[copyStart])) {
+            out.append("<!---->")
+            pendingLexicalBoundary = false
+            trailingEntityPrefix = false
+        }
+        out.append(input, copyStart, end)
+        updateTrailingEntityPrefix(copyStart, end)
+        copyStart = end
+        pendingLexicalBoundary = false
+    }
+
+    fun dropRange(dropStart: Int, dropEnd: Int, isBlockSeparator: Boolean = false) {
+        if (buffer == null) {
+            buffer = StringBuilder(input.length)
+        }
+        flushKeptRange(dropStart, hasVisibleTextSinceBlockBreak)
+        copyStart = dropEnd
+        if (isBlockSeparator && hasVisibleTextSinceBlockBreak) {
+            pendingBlockSeparator = true
+            hasVisibleTextSinceBlockBreak = false
+        }
+        if (!pendingBlockSeparator) {
+            pendingLexicalBoundary = true
+        }
+    }
+
+    while (index < input.length) {
+        val tagStart = input.indexOf('<', startIndex = index)
+        if (tagStart < 0) break
+        if (hasVisibleHtmlText(input, index, tagStart)) {
+            hasVisibleTextSinceBlockBreak = true
+            if (buffer != null) {
+                flushKeptRange(tagStart, hasVisibleText = true)
+            }
+        }
+        val nextIndex = tagStart + 1
+        if (nextIndex >= input.length) {
+            dropRange(tagStart, input.length)
+            break
+        }
+        val nextChar = input[nextIndex]
+        if (nextChar == '!') {
+            if (input.startsWith("<!--", tagStart)) {
+                val commentEnd = input.indexOf("-->", startIndex = tagStart + 4)
+                if (commentEnd < 0) {
+                    dropRange(tagStart, input.length)
+                    break
+                }
+                index = commentEnd + 3
+            } else {
+                val declEnd = input.indexOf('>', startIndex = tagStart + 2)
+                if (declEnd < 0) {
+                    dropRange(tagStart, input.length)
+                    break
+                }
+                dropRange(tagStart, declEnd + 1)
+                index = declEnd + 1
+            }
+            continue
+        }
+        if (nextChar == '?') {
+            val piEnd = input.indexOf('>', startIndex = tagStart + 2)
+            if (piEnd < 0) {
+                dropRange(tagStart, input.length)
+                break
+            }
+            dropRange(tagStart, piEnd + 1)
+            index = piEnd + 1
+            continue
+        }
+        val isClosing = nextChar == '/'
+        var nameStart = if (isClosing) nextIndex + 1 else nextIndex
+        if (isClosing) {
+            while (nameStart < input.length && input[nameStart].isWhitespace()) nameStart++
+        }
+        if (nameStart >= input.length || !input[nameStart].isAsciiLetter()) {
+            index = nextIndex
+            continue
+        }
+        var nameEnd = nameStart + 1
+        while (nameEnd < input.length && input[nameEnd].isAsciiTagNameChar()) nameEnd++
+        val scanned = scanHtmlTag(input, nameEnd)
+        if (scanned == null) {
+            dropRange(tagStart, input.length)
+            break
+        }
+        val tagEnd = scanned.tagEnd
+        val tagName = input.substring(nameStart, nameEnd).lowercase(Locale.ROOT)
+        val isBlockTag = tagName in BLOCK_SEPARATOR_HTML_TAGS
+        val emitsAndroidBreak = tagName in ANDROID_HTML_BREAK_TAGS
+        if (isClosing) {
+            val droppedCount = droppedOpenTags[tagName] ?: 0
+            if (droppedCount > 0) {
+                if (droppedCount == 1) {
+                    droppedOpenTags.remove(tagName)
+                } else {
+                    droppedOpenTags[tagName] = droppedCount - 1
+                }
+                dropRange(tagStart, tagEnd + 1, isBlockSeparator = isBlockTag)
+            } else {
+                val matchIndex = openTags.lastIndexOf(tagName)
+                if (matchIndex >= 0) {
+                    openTags.subList(matchIndex, openTags.size).clear()
+                    if (emitsAndroidBreak) {
+                        pendingBlockSeparator = false
+                        hasVisibleTextSinceBlockBreak = false
+                    }
+                }
+            }
+        } else if (tagName in VOID_HTML_TAGS) {
+            if (tagName == "hr" && openTags.lastOrNull() == "p") {
+                openTags.removeAt(openTags.lastIndex)
+            }
+            if (tagName == "br") {
+                pendingBlockSeparator = false
+                hasVisibleTextSinceBlockBreak = false
+            }
+        } else if (scanned.isSelfClosing) {
+            val isLink = tagName == "a" && scanned.hasHref
+            val withinBudget = if (isLink) {
+                emittedLinkTags < MAX_RICH_TEXT_LINK_TAGS
+            } else {
+                emittedTags < MAX_RICH_TEXT_TAGS
+            }
+            if (withinBudget) {
+                if (isLink) emittedLinkTags++ else emittedTags++
+                if (emitsAndroidBreak) {
+                    pendingBlockSeparator = false
+                    hasVisibleTextSinceBlockBreak = false
+                }
+            } else {
+                dropRange(tagStart, tagEnd + 1, isBlockSeparator = isBlockTag)
+            }
+        } else {
+            val implicitCloseCount = countImplicitHtmlSiblingsToClose(openTags, tagName)
+            val projectedDepth = openTags.size - implicitCloseCount
+            val isLink = tagName == "a" && scanned.hasHref
+            val withinBudget = if (isLink) {
+                emittedLinkTags < MAX_RICH_TEXT_LINK_TAGS
+            } else {
+                emittedTags < MAX_RICH_TEXT_TAGS
+            }
+            if (projectedDepth < MAX_RICH_TEXT_TAG_DEPTH && withinBudget) {
+                if (implicitCloseCount > 0) {
+                    openTags.subList(projectedDepth, openTags.size).clear()
+                }
+                openTags.add(tagName)
+                if (isLink) emittedLinkTags++ else emittedTags++
+                if (emitsAndroidBreak) {
+                    pendingBlockSeparator = false
+                    hasVisibleTextSinceBlockBreak = false
+                }
+            } else {
+                droppedOpenTags[tagName] = (droppedOpenTags[tagName] ?: 0) + 1
+                dropRange(tagStart, tagEnd + 1, isBlockSeparator = isBlockTag)
+            }
+        }
+        index = tagEnd + 1
+    }
+
+    val out = buffer ?: return input
+    if (hasVisibleHtmlText(input, index, input.length)) {
+        hasVisibleTextSinceBlockBreak = true
+    }
+    flushKeptRange(input.length, hasVisibleTextSinceBlockBreak)
+    return out.toString()
+}
+
+private fun Char.isAsciiHtmlWhitespace(): Boolean =
+    this == ' ' || this == '\t' || this == '\n' || this == '\r' || this == '\u000C'
+
+private fun hasVisibleHtmlText(text: String, start: Int, end: Int): Boolean {
+    for (index in start until end) {
+        if (!text[index].isAsciiHtmlWhitespace()) return true
+    }
+    return false
+}
+
+private fun canContinueHtmlToken(prefix: StringBuilder, trailingEntityPrefix: Boolean, nextChar: Char): Boolean {
+    if (prefix.isEmpty()) return false
+    if (trailingEntityPrefix && (nextChar.isAsciiLetterOrDigit() || nextChar == '#' || nextChar == ';')) {
+        return true
+    }
+    if (prefix[prefix.lastIndex] == '<') {
+        return nextChar.isAsciiLetter() || nextChar == '/' || nextChar == '!' || nextChar == '?'
+    }
+    if (nextChar.isAsciiLetter() || nextChar.isWhitespace()) {
+        var index = prefix.lastIndex
+        while (index >= 0 && prefix[index].isWhitespace()) index--
+        if (index >= 1 && prefix[index] == '/' && prefix[index - 1] == '<') return true
+    }
+    return false
+}
+
+private fun countImplicitHtmlSiblingsToClose(openTags: List<String>, tagName: String): Int {
+    val isTableSection = tagName == "thead" || tagName == "tbody" || tagName == "tfoot"
+    val isTableCell = tagName == "td" || tagName == "th"
+    var count = 0
+    for (index in openTags.lastIndex downTo 0) {
+        val top = openTags[index]
+        val isTopTableCell = top == "td" || top == "th"
+        val isTopTableSection = top == "thead" || top == "tbody" || top == "tfoot"
+        val shouldPop = when {
+            top == "p" && tagName in BLOCK_CLOSING_P_TAGS -> true
+            top == "li" && tagName == "li" -> true
+            (top == "dt" || top == "dd") && (tagName == "dt" || tagName == "dd") -> true
+            isTopTableCell && (isTableCell || tagName == "tr" || isTableSection) -> true
+            top == "tr" && (tagName == "tr" || isTableSection) -> true
+            isTopTableSection && isTableSection -> true
+            else -> false
+        }
+        if (!shouldPop) break
+        count++
+    }
+    return count
+}
+
+private data class ScannedHtmlTag(val tagEnd: Int, val isSelfClosing: Boolean, val hasHref: Boolean)
+
+private fun scanHtmlTag(html: String, startIndex: Int): ScannedHtmlTag? {
+    var index = startIndex
+    var hasHref = false
+    while (index < html.length) {
+        while (index < html.length && html[index].isWhitespace()) index++
+        if (index >= html.length) return null
+        val char = html[index]
+        if (char == '>') {
+            return ScannedHtmlTag(tagEnd = index, isSelfClosing = false, hasHref = hasHref)
+        }
+        if (char == '/') {
+            index++
+            if (index < html.length && html[index] == '>') {
+                return ScannedHtmlTag(tagEnd = index, isSelfClosing = true, hasHref = hasHref)
+            }
+            continue
+        }
+        val attrStart = index
+        while (index < html.length && html[index].isHtmlAttributeNameChar()) index++
+        val attrEnd = index
+        while (index < html.length && html[index].isWhitespace()) index++
+        if (index < html.length && html[index] == '=') {
+            if (attrEnd - attrStart == 4 && html.regionMatches(attrStart, "href", 0, 4, ignoreCase = true)) {
+                hasHref = true
+            }
+            index++
+            while (index < html.length && html[index].isWhitespace()) index++
+            if (index >= html.length) return null
+            val valueStart = html[index]
+            if (valueStart == '"' || valueStart == '\'') {
+                index++
+                val closeQuote = html.indexOf(valueStart, startIndex = index)
+                if (closeQuote < 0) return null
+                index = closeQuote + 1
+            } else {
+                while (index < html.length && !html[index].isWhitespace() && html[index] != '>') index++
+            }
+        } else if (index == attrStart) {
+            index++
+        }
+    }
+    return null
+}
+
+private fun trimTrailingIncompleteEntity(html: String, limit: Int): Int {
+    val searchStart = (limit - MAX_HTML_ENTITY_LOOKBACK).coerceAtLeast(0)
+    for (index in (limit - 1) downTo searchStart) {
+        val char = html[index]
+        if (char == ';') return limit
+        if (char == '&') {
+            return if (index + 1 < limit) index else limit
+        }
+        if (!char.isAsciiLetterOrDigit() && char != '#') return limit
+    }
+    return limit
+}
+
+private const val MAX_HTML_ENTITY_LOOKBACK = 12
 
 internal fun plainRichText(html: String): Spanned? {
     if (!html.isLiteralRichText()) return null
@@ -300,7 +672,14 @@ internal fun simpleLinkRichText(html: String): Spanned? {
     }
 }
 
-private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
+
+private fun Char.isAsciiLetterOrDigit(): Boolean = isAsciiLetter() || this in '0'..'9'
+
+private fun Char.isAsciiTagNameChar(): Boolean = isAsciiLetterOrDigit() || this == '-' || this == ':'
+
+private fun Char.isHtmlAttributeNameChar(): Boolean =
+    !isWhitespace() && this != '=' && this != '/' && this != '>' && this != '"' && this != '\''
 
 private fun String.hasLiteralRichTextPrefix(tagStart: Int): Boolean {
     if (tagStart == 0) return true
@@ -330,13 +709,10 @@ internal fun String.isLiteralRichText(start: Int = 0, end: Int = length): Boolea
 
 internal class ParsedRichText(spanned: Spanned) {
     private val sourceText = spanned.toString()
-    private val spans = spanned.getSpans<Any>(0, spanned.length).mapNotNull { span ->
-        if (span is BulletSpan) {
-            null
-        } else {
-            HtmlSpan(span, spanned.getSpanStart(span), spanned.getSpanEnd(span))
-        }
-    }
+    private val spans = selectBoundedSpans(spanned, sourceText.length)
+
+    internal val spanCount: Int
+        get() = spans.size
 
     val hasRelativeSizes = spans.any { it.value is RelativeSizeSpan }
     val hasLinks = spans.any { it.value is URLSpan }
@@ -353,30 +729,60 @@ internal class ParsedRichText(spanned: Spanned) {
             return applySpanCasing(transformedText, cased)
         }
 
-        var spanText: StringBuilder? = null
-        var unchangedRange: HtmlSpan? = null
-        for (span in spans) {
-            val (_, start, end) = span
-            val unchanged = unchangedRange
-            // An identical range needs no second transform until the text changes.
-            if (unchanged != null && unchanged.start == start && unchanged.end == end) continue
+        val ranges = coalesceSpanRanges(
+            textLength = transformedText.length,
+            splitAtSpanStarts = linkTextTransform == TextUiTransform.Capitalize,
+        )
+        if (ranges.isEmpty()) return transformedText
 
-            val original = spanText?.substring(start, end) ?: transformedText.substring(start, end)
+        var buffer: StringBuilder? = null
+        var cursor = 0
+        for (range in ranges) {
+            val start = range.first
+            val end = range.last + 1
+            val original = transformedText.substring(start, end)
             val replacement = getTransformText(original, linkTextTransform, locale)
-            if (replacement == original) {
-                unchangedRange = span
-                continue
-            }
+            if (replacement == original) continue
 
-            unchangedRange = null
-            val buffer = spanText ?: StringBuilder(transformedText).also { spanText = it }
-            if (replacement.length == end - start) {
-                replacement.forEachIndexed { index, char -> buffer[start + index] = char }
+            val out = buffer ?: StringBuilder(transformedText.length).also { buffer = it }
+            out.append(transformedText, cursor, start)
+            out.append(replacement)
+            cursor = end
+        }
+        val out = buffer ?: return transformedText
+        out.append(transformedText, cursor, transformedText.length)
+        return out.toString()
+    }
+
+    private fun coalesceSpanRanges(textLength: Int, splitAtSpanStarts: Boolean): List<IntRange> {
+        val sorted = spans
+            .mapNotNull { span ->
+                val start = span.start.coerceIn(0, textLength)
+                val end = span.end.coerceIn(0, textLength)
+                if (start < end) start to end else null
+            }
+            .sortedWith(compareBy<Pair<Int, Int>>({ it.first }, { it.second }))
+        if (sorted.isEmpty()) return emptyList()
+
+        val ranges = ArrayList<IntRange>(sorted.size)
+        var currentStart = sorted[0].first
+        var currentEnd = sorted[0].second
+        for (index in 1 until sorted.size) {
+            val (start, end) = sorted[index]
+            if (start < currentEnd) {
+                if (splitAtSpanStarts && start > currentStart) {
+                    ranges.add(currentStart until start)
+                    currentStart = start
+                }
+                if (end > currentEnd) currentEnd = end
             } else {
-                buffer.replace(start, end, replacement)
+                ranges.add(currentStart until currentEnd)
+                currentStart = start
+                currentEnd = end
             }
         }
-        return spanText?.toString() ?: transformedText
+        ranges.add(currentStart until currentEnd)
+        return ranges
     }
 
     internal fun caseWithStableOffsets(text: String, transform: TextUiTransform): String? {
@@ -405,14 +811,17 @@ internal class ParsedRichText(spanned: Spanned) {
         var coveredEnd = 0
         // Visit each covered character once, even when multiple spans overlap.
         for (span in spans.sortedBy { it.start }) {
-            for (index in maxOf(span.start, coveredEnd) until span.end) {
+            val start = span.start.coerceIn(0, text.length)
+            val end = span.end.coerceIn(0, text.length)
+            if (start >= end) continue
+            for (index in maxOf(start, coveredEnd) until end) {
                 val replacement = cased[index]
                 if (replacement != text[index]) {
                     val buffer = spanText ?: StringBuilder(text).also { spanText = it }
                     buffer[index] = replacement
                 }
             }
-            coveredEnd = maxOf(coveredEnd, span.end)
+            coveredEnd = maxOf(coveredEnd, end)
         }
         return spanText?.toString() ?: text
     }
@@ -434,14 +843,16 @@ internal class ParsedRichText(spanned: Spanned) {
 
         var coveredEnd = 0
         for (span in spans.sortedBy { it.start }) {
-            if (span.start == span.end) continue
+            val start = span.start.coerceIn(0, text.length)
+            val end = span.end.coerceIn(0, text.length)
+            if (start >= end) continue
             // Each span starts a word even if its start is inside another span's word.
-            if (!capitalizeAt(span.start)) return null
+            if (!capitalizeAt(start)) return null
             // Every other word start depends only on the preceding space, so visit covered text once.
-            for (index in maxOf(span.start + 1, coveredEnd) until span.end) {
+            for (index in maxOf(start + 1, coveredEnd) until end) {
                 if (text[index - 1] == ' ' && !capitalizeAt(index)) return null
             }
-            coveredEnd = maxOf(coveredEnd, span.end)
+            coveredEnd = maxOf(coveredEnd, end)
         }
         return spanText?.toString() ?: text
     }
@@ -453,7 +864,10 @@ internal class ParsedRichText(spanned: Spanned) {
         onClick: (url: String) -> Unit,
     ): AnnotatedString = buildAnnotatedString {
         val baseFontSizeSp = boundTextFontSize(fontSize.takeIf { it.isSp }?.value)
-        spans.forEach { (span, start, end) ->
+        spans.forEach { (span, rawStart, rawEnd) ->
+            val start = rawStart.coerceIn(0, text.length)
+            val end = rawEnd.coerceIn(0, text.length)
+            if (start >= end) return@forEach
             val style = when (span) {
                 is RelativeSizeSpan -> baseFontSizeSp?.let { size ->
                     SpanStyle(fontSize = boundTextFontSize(size * span.sizeChange)?.sp ?: TextUnit.Unspecified)
@@ -494,14 +908,16 @@ internal class ParsedRichText(spanned: Spanned) {
                 addStyle(style, start, end)
             }
         }
-        if (baseFontSizeSp == null && hasRelativeSizes) addDefaultRelativeFontSizes()
+        if (baseFontSizeSp == null && hasRelativeSizes) addDefaultRelativeFontSizes(text.length)
         append(text)
     }
 
-    private fun AnnotatedString.Builder.addDefaultRelativeFontSizes() {
+    private fun AnnotatedString.Builder.addDefaultRelativeFontSizes(textLength: Int) {
         val events = mutableListOf<RelativeSizeEvent>()
-        for ((span, start, end) in spans) {
+        for ((span, rawStart, rawEnd) in spans) {
             if (span !is RelativeSizeSpan) continue
+            val start = rawStart.coerceIn(0, textLength)
+            val end = rawEnd.coerceIn(0, textLength)
             val scale = span.sizeChange
             if (start >= end || !scale.isFinite() || scale <= 0f) continue
             val logScale = ln(scale.toDouble())
@@ -526,6 +942,42 @@ internal class ParsedRichText(spanned: Spanned) {
     }
 
     private data class HtmlSpan(val value: Any, val start: Int, val end: Int)
+
+    private companion object {
+        fun selectBoundedSpans(spanned: Spanned, textLength: Int): List<HtmlSpan> {
+            val rawSpans = spanned.getSpans<Any>(0, spanned.length)
+            var urlCount = 0
+            for (span in rawSpans) {
+                if (span !is URLSpan) continue
+                val start = spanned.getSpanStart(span)
+                val end = spanned.getSpanEnd(span)
+                if (start in 0..end && end <= textLength) {
+                    urlCount++
+                    if (urlCount == MAX_RICH_TEXT_SPANS) break
+                }
+            }
+            var remainingDecorative = MAX_RICH_TEXT_SPANS - urlCount
+            var remainingLinks = urlCount
+            return buildList(minOf(rawSpans.size, MAX_RICH_TEXT_SPANS)) {
+                for (span in rawSpans) {
+                    if (span is BulletSpan) continue
+                    val start = spanned.getSpanStart(span)
+                    val end = spanned.getSpanEnd(span)
+                    if (start < 0 || end < start || end > textLength) continue
+                    if (span is URLSpan) {
+                        if (remainingLinks > 0) {
+                            add(HtmlSpan(span, start, end))
+                            remainingLinks--
+                        }
+                    } else if (remainingDecorative > 0) {
+                        add(HtmlSpan(span, start, end))
+                        remainingDecorative--
+                    }
+                    if (size == MAX_RICH_TEXT_SPANS) break
+                }
+            }
+        }
+    }
 }
 
 private fun UnderlineSpan.spanStyle(): SpanStyle = SpanStyle(textDecoration = TextDecoration.Underline)

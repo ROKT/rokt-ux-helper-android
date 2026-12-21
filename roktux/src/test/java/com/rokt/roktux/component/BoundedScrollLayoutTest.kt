@@ -1393,7 +1393,7 @@ class BoundedScrollLayoutTest {
         )
         val mixedLine = supOpen + "a" + supClose + subOpen + "b" + subClose
         val nestedBothOnOneLine = JSONObject.quote(
-            (mixedLine + "<br>").repeat(300) + mixedLine,
+            mixedLine + "<br>" + "a<br>".repeat(300) + "a",
         )
 
         fun richTextScrollColumn(quotedHtml: String): LayoutSchemaUiModel = parseDcuiNode(

@@ -1,6 +1,8 @@
 package com.rokt.roktux.component
 
 import android.content.res.Configuration
+import android.graphics.Typeface
+import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.StyleSpan
 import android.text.style.URLSpan
@@ -1167,6 +1169,213 @@ class RichTextContentTest {
             Locale.setDefault(Locale.Category.DISPLAY, originalDisplayLocale)
             Locale.setDefault(Locale.Category.FORMAT, originalFormatLocale)
         }
+    }
+
+    @Test
+    fun `oversized rich text HTML is bounded without splitting surrogate pairs or trailing tags`() {
+        val longHtml = "<b>${"a".repeat(MAX_RICH_TEXT_HTML_LENGTH + 5_000)}</b>"
+        val bounded = boundRichTextHtml(longHtml)
+        assertEquals(MAX_RICH_TEXT_HTML_LENGTH, bounded.length)
+        val parsed = parseRichTextHtml(longHtml)
+        assertEquals(MAX_RICH_TEXT_HTML_LENGTH - 3, parsed.length)
+
+        val emojiPrefix = "x".repeat(MAX_RICH_TEXT_HTML_LENGTH - 1)
+        val splitSurrogate = "$emojiPrefix\uD83D\uDE00tail"
+        val boundedSurrogate = boundRichTextHtml(splitSurrogate)
+        assertEquals(MAX_RICH_TEXT_HTML_LENGTH - 1, boundedSurrogate.length)
+        assertFalse(boundedSurrogate.last().isHighSurrogate())
+
+        val trailingIncompleteTag = "${"a".repeat(MAX_RICH_TEXT_HTML_LENGTH - 5)}<a href='https://example.com'>link</a>"
+        val boundedTag = boundRichTextHtml(trailingIncompleteTag)
+        assertEquals("a".repeat(MAX_RICH_TEXT_HTML_LENGTH - 5), boundedTag)
+
+        val splitEntity = "${"a".repeat(MAX_RICH_TEXT_HTML_LENGTH - 3)}&amp;tail"
+        val boundedEntity = boundRichTextHtml(splitEntity)
+        assertEquals("a".repeat(MAX_RICH_TEXT_HTML_LENGTH - 3), boundedEntity)
+    }
+
+    @Test
+    fun `deeply nested inline tags and mismatched closing tags are bounded to max depth`() {
+        val depth = MAX_RICH_TEXT_TAG_DEPTH + 120
+        val nested = "<b>".repeat(depth) + "Terms" + "</b>".repeat(depth)
+        val bounded = boundRichTextHtml(nested)
+        val expected = "<b>".repeat(MAX_RICH_TEXT_TAG_DEPTH) + "Terms" + "</b>".repeat(MAX_RICH_TEXT_TAG_DEPTH)
+        assertEquals(expected, bounded)
+
+        val mismatched = "<b><i>".repeat(MAX_RICH_TEXT_TAG_DEPTH) +
+            "</bogus>".repeat(MAX_RICH_TEXT_TAG_DEPTH) +
+            "<b><i>".repeat(40) +
+            "Payload" +
+            "</i></b>".repeat(MAX_RICH_TEXT_TAG_DEPTH + 40)
+        val boundedMismatched = boundRichTextHtml(mismatched)
+        val expectedMismatched = "<b><i>".repeat(MAX_RICH_TEXT_TAG_DEPTH / 2) +
+            "</bogus>".repeat(MAX_RICH_TEXT_TAG_DEPTH) +
+            "Payload" +
+            "</i></b>".repeat(MAX_RICH_TEXT_TAG_DEPTH / 2)
+        assertEquals(expectedMismatched, boundedMismatched)
+
+        val unquotedApostrophe = "<b title=x'y>hello</b>"
+        assertEquals(unquotedApostrophe, boundRichTextHtml(unquotedApostrophe))
+        val unquotedBypass = "<b title=x'y>" + "<b>".repeat(MAX_RICH_TEXT_TAG_DEPTH + 40) + "hi'>"
+        assertEquals(MAX_RICH_TEXT_TAG_DEPTH, boundRichTextHtml(unquotedBypass).split("<b").size - 1)
+
+        val unquotedSlashHref = "See <a href=https://example.com/>Terms</a> for details"
+        assertEquals(unquotedSlashHref, boundRichTextHtml(unquotedSlashHref))
+        val parsedUnquotedLink = ParsedRichText(parseRichTextHtml(unquotedSlashHref))
+        val unquotedAnnotated = parsedUnquotedLink.toAnnotatedString(
+            parsedUnquotedLink.transformText(TextUiTransform.None, TextUiTransform.None, Locale.ROOT),
+            16.sp,
+            SpanStyle(),
+        ) {}
+        val linkRange = unquotedAnnotated.getLinkAnnotations(0, unquotedAnnotated.length).single()
+        assertEquals("Terms", unquotedAnnotated.text.substring(linkRange.start, linkRange.end))
+
+        val misnested = "<b><i>one</b>two</i> three"
+        assertEquals(misnested, boundRichTextHtml(misnested))
+
+        val droppedSiblingAtMaxDepth = "<b></b>".repeat(MAX_RICH_TEXT_TAGS - MAX_RICH_TEXT_TAG_DEPTH) +
+            "<div>".repeat(MAX_RICH_TEXT_TAG_DEPTH - 1) +
+            "<p><p><a href='https://example.com/terms'>Terms</a></p></p>" +
+            "</div>".repeat(MAX_RICH_TEXT_TAG_DEPTH - 1)
+        val boundedDroppedSibling = boundRichTextHtml(droppedSiblingAtMaxDepth)
+        assertFalse(boundedDroppedSibling.contains("<a "))
+        assertFalse(boundedDroppedSibling.contains("</a>"))
+        assertTrue(boundedDroppedSibling.contains("Terms"))
+        assertFalse(ParsedRichText(parseRichTextHtml(droppedSiblingAtMaxDepth)).hasLinks)
+
+        val siblingListAtMaxDepth = "<div>".repeat(MAX_RICH_TEXT_TAG_DEPTH - 2) +
+            "<ul><li>First<li>Second<b>TooDeep</b></ul>" +
+            "</div>".repeat(MAX_RICH_TEXT_TAG_DEPTH - 2)
+        val expectedSiblingList = "<div>".repeat(MAX_RICH_TEXT_TAG_DEPTH - 2) +
+            "<ul><li>First<li>SecondTooDeep</ul>" +
+            "</div>".repeat(MAX_RICH_TEXT_TAG_DEPTH - 2)
+        assertEquals(expectedSiblingList, boundRichTextHtml(siblingListAtMaxDepth))
+
+        val oversizedNested = "<b><i>".repeat(800) + "a".repeat(MAX_CACHED_RICH_TEXT_LENGTH) + "</i></b>".repeat(800)
+        assertTrue(oversizedNested.length > MAX_CACHED_RICH_TEXT_LENGTH)
+        val parsed = ParsedRichText(parseRichTextHtml(oversizedNested))
+        assertTrue(parsed.spanCount <= MAX_RICH_TEXT_SPANS)
+        assertTrue(parsed.transformText(TextUiTransform.None, TextUiTransform.None, Locale.ROOT).isNotEmpty())
+    }
+
+    @Test
+    fun `flat excess tags and retained spans are capped while preserving text and links`() {
+        val manyTags = "<b>a</b>".repeat(MAX_RICH_TEXT_TAGS + 100)
+        val bounded = boundRichTextHtml(manyTags)
+        assertEquals(MAX_RICH_TEXT_TAGS, bounded.split("<b>").size - 1)
+        assertEquals(MAX_RICH_TEXT_TAGS, bounded.split("</b>").size - 1)
+        val parsedFromHtml = ParsedRichText(parseRichTextHtml(manyTags))
+        assertEquals("a".repeat(MAX_RICH_TEXT_TAGS + 100), parsedFromHtml.transformText(TextUiTransform.None, TextUiTransform.None, Locale.ROOT))
+        assertTrue(parsedFromHtml.spanCount <= MAX_RICH_TEXT_SPANS)
+
+        val siblingParagraphs = "<p>Item".repeat(MAX_RICH_TEXT_TAG_DEPTH + 10) +
+            "<p><a href='https://example.com/terms'>Terms</a>"
+        assertTrue(ParsedRichText(parseRichTextHtml(siblingParagraphs)).hasLinks)
+
+        val listParagraphs = "<ul>" + "<li><p>Item".repeat(MAX_RICH_TEXT_TAG_DEPTH + 10) +
+            "<li><a href='https://example.com/terms'>Terms</a></ul>"
+        assertTrue(ParsedRichText(parseRichTextHtml(listParagraphs)).hasLinks)
+
+        val divParagraphs = "<div><p>Item</div>".repeat(MAX_RICH_TEXT_TAG_DEPTH + 10) +
+            "<div><a href='https://example.com/terms'>Terms</a></div>"
+        assertTrue(ParsedRichText(parseRichTextHtml(divParagraphs)).hasLinks)
+
+        val definitionList = "<dl>" + "<dt>Term<dd><p>Definition".repeat(MAX_RICH_TEXT_TAG_DEPTH + 10) +
+            "<dt>More<dd><a href='https://example.com/terms'>Terms</a></dl>"
+        assertTrue(ParsedRichText(parseRichTextHtml(definitionList)).hasLinks)
+
+        val boldThenLink = "<b>x</b>".repeat(MAX_RICH_TEXT_TAGS + 10) +
+            "<a name='bookmark'>b</a>".repeat(MAX_RICH_TEXT_LINK_TAGS + 5) +
+            "<a href='https://example.com/terms'>Terms</a>"
+        assertTrue(ParsedRichText(parseRichTextHtml(boldThenLink)).hasLinks)
+
+        val paragraphsBeyondBudget = "<b></b>".repeat(MAX_RICH_TEXT_TAGS) + "<p>First</p><p>Second<br>Third</p>"
+        val parsedParagraphs = ParsedRichText(parseRichTextHtml(paragraphsBeyondBudget))
+        assertEquals(
+            "First\nSecond\nThird",
+            parsedParagraphs.transformText(TextUiTransform.None, TextUiTransform.None, Locale.ROOT),
+        )
+
+        val paragraphsAcrossHrBeyondBudget = "<b></b>".repeat(MAX_RICH_TEXT_TAGS) + "<p>A</p><hr><p>B</p>"
+        val parsedParagraphsAcrossHr = ParsedRichText(parseRichTextHtml(paragraphsAcrossHrBeyondBudget))
+        assertEquals(
+            "A\nB",
+            parsedParagraphsAcrossHr.transformText(TextUiTransform.None, TextUiTransform.None, Locale.ROOT),
+        )
+
+        val paragraphsAcrossNonBreakTagAtDepth = "<b>".repeat(MAX_RICH_TEXT_TAG_DEPTH) +
+            "<p>A</p></b><table><b><p>B</p></b></table>" +
+            "</b>".repeat(MAX_RICH_TEXT_TAG_DEPTH - 1)
+        val parsedParagraphsAcrossTable = ParsedRichText(parseRichTextHtml(paragraphsAcrossNonBreakTagAtDepth))
+        assertEquals(
+            "A\nB",
+            parsedParagraphsAcrossTable.transformText(TextUiTransform.None, TextUiTransform.None, Locale.ROOT),
+        )
+
+        val linkedParagraphsBeyondBudget = "<b></b>".repeat(MAX_RICH_TEXT_TAGS) +
+            "<p>First</p><p><a href='https://example.com/terms'>Second</a></p>"
+        val parsedLinkedParagraphs = ParsedRichText(parseRichTextHtml(linkedParagraphsBeyondBudget))
+        assertEquals(
+            "First\nSecond",
+            parsedLinkedParagraphs.transformText(TextUiTransform.None, TextUiTransform.None, Locale.ROOT),
+        )
+        assertTrue(parsedLinkedParagraphs.hasLinks)
+
+        val splitEntityBeyondBudget = "<b></b>".repeat(MAX_RICH_TEXT_TAGS) + "&am<b></b>p;"
+        val unboundedEntityText = HtmlCompat.fromHtml(
+            splitEntityBeyondBudget,
+            HtmlCompat.FROM_HTML_MODE_COMPACT,
+        ).toString()
+        val boundedEntityText = parseRichTextHtml(splitEntityBeyondBudget).toString()
+        assertEquals("&amp;", unboundedEntityText)
+        assertEquals(unboundedEntityText, boundedEntityText)
+
+        val splitTagOpenerBeyondBudget = "<b></b>".repeat(MAX_RICH_TEXT_TAGS) + "a<<b></b>b>c"
+        val unboundedTagOpenerText = HtmlCompat.fromHtml(
+            splitTagOpenerBeyondBudget,
+            HtmlCompat.FROM_HTML_MODE_COMPACT,
+        ).toString()
+        val boundedTagOpenerText = parseRichTextHtml(splitTagOpenerBeyondBudget).toString()
+        assertEquals(unboundedTagOpenerText, boundedTagOpenerText)
+
+        val text = "x".repeat(MAX_RICH_TEXT_SPANS + 200) + "Terms"
+        val spanned = SpannableString(text)
+        for (i in 0 until MAX_RICH_TEXT_SPANS + 200) {
+            spanned.setSpan(StyleSpan(Typeface.BOLD), i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        spanned.setSpan(
+            URLSpan("https://example.com/terms"),
+            text.length - 5,
+            text.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        val parsed = ParsedRichText(spanned)
+        assertEquals(MAX_RICH_TEXT_SPANS, parsed.spanCount)
+        assertTrue(parsed.hasLinks)
+        val annotated = parsed.toAnnotatedString(text, 16.sp, SpanStyle()) {}
+        assertEquals("https://example.com/terms", annotated.onlyLink().url)
+    }
+
+    @Test
+    fun `overlapping span fallback transforms coalesce ranges for expanding uppercase and capitalize`() {
+        val expandingText = "straße ".repeat(500).trimEnd()
+        val spanned = SpannableString(expandingText)
+        for (i in 0 until MAX_RICH_TEXT_SPANS) {
+            spanned.setSpan(StyleSpan(Typeface.BOLD), i, expandingText.length - i, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val parsed = ParsedRichText(spanned)
+        val upper = parsed.transformText(TextUiTransform.None, TextUiTransform.Uppercase, Locale.ROOT)
+        assertEquals(expandingText.uppercase(Locale.ROOT), upper)
+
+        val content = parsed.toAnnotatedString(upper, 16.sp, null) {}
+        assertEquals(upper, content.text)
+        assertEquals(MAX_RICH_TEXT_SPANS, content.spanStyles.size)
+
+        val nestedExpanding = ParsedRichText(
+            parseRichTextHtml("see <a href='https://example.com/terms'>inter<b>ﬀoo</b></a> today"),
+        )
+        val capitalized = nestedExpanding.transformText(TextUiTransform.None, TextUiTransform.Capitalize, Locale.ENGLISH)
+        assertEquals("see InterFfoo today", capitalized)
     }
 
     @Test
