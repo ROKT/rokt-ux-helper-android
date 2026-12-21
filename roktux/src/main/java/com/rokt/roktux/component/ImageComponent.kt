@@ -180,17 +180,17 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
                 return
             }
         }
-        var deferredWait by remember(url, isDarkModeEnabled) { mutableStateOf<DeferredBudgetWait?>(null) }
-        var retryAttempt by remember(url, isDarkModeEnabled) { mutableIntStateOf(0) }
-        var maxEdgeOverridePx by remember(url, isDarkModeEnabled) { mutableStateOf<Int?>(null) }
-        var downsampleAttempt by remember(url, isDarkModeEnabled) { mutableIntStateOf(0) }
+        var deferredWait by remember(url) { mutableStateOf<DeferredBudgetWait?>(null) }
+        var retryAttempt by remember(url) { mutableIntStateOf(0) }
+        var maxEdgeOverridePx by remember(url) { mutableStateOf<Int?>(null) }
+        var downsampleAttempt by remember(url) { mutableIntStateOf(0) }
         val decodedImageBudget = probeBudget?.decodedImageBudget ?: layoutComponent[DecodedImageBudget::class.java]
         val onImageLoadSettled = LocalImageLoadSettled.current
-        val leaseOwner = remember(url, isDarkModeEnabled) { ForegroundImageLeaseOwner() }
+        val leaseOwner = remember(url) { ForegroundImageLeaseOwner() }
         DisposableEffect(leaseOwner) {
             onDispose { leaseOwner.dispose() }
         }
-        LaunchedEffect(decodedImageBudget, url, isDarkModeEnabled, deferredWait) {
+        LaunchedEffect(decodedImageBudget, url, deferredWait) {
             val deferred = deferredWait ?: return@LaunchedEffect
             combine(
                 decodedImageBudget.releaseGeneration,

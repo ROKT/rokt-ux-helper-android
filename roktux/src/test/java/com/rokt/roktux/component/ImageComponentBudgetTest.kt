@@ -5,6 +5,9 @@ import android.graphics.Color
 import android.graphics.Gainmap
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.test.assertIsDisplayed
@@ -767,6 +770,238 @@ class ImageComponentBudgetTest {
     }
 
     @Test
+    fun keepsLeaseChargedAcrossThemeFlipWhenResolvedUrlIsUnchanged() {
+        val budget = DecodedImageBudget(maximumBytes = 20_000L)
+        val imageUrl = "https://example.com/shared-theme-photo.png"
+        val settled = CopyOnWriteArrayList<String>()
+        val attempts = AtomicInteger(0)
+        val loader = ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components {
+                add(
+                    Interceptor { chain ->
+                        attempts.incrementAndGet()
+                        SuccessResult(
+                            image = ColorImage(Color.RED, width = 50, height = 50, size = 10_000L),
+                            request = chain.request,
+                        )
+                    },
+                )
+            }
+            .build()
+        val layout = createLayoutComponent(loader, budget)
+        val component = ImageComponent(ModifierFactory())
+        var isDarkModeEnabled by mutableStateOf(false)
+        var showImage by mutableStateOf(true)
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layout,
+                LocalImageLoadSettled provides { settled.add(it) },
+            ) {
+                if (showImage) {
+                    component.Render(
+                        model = imageModel(
+                            url = imageUrl,
+                            alt = "Shared theme photo",
+                            scaleType = ContentScale.FillBounds,
+                            darkUrl = null,
+                        ),
+                        modifier = Modifier.size(50.dp, 50.dp),
+                        isPressed = false,
+                        offerState = emptyOfferState(),
+                        isDarkModeEnabled = isDarkModeEnabled,
+                        breakpointIndex = 0,
+                        onEventSent = {},
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { settled.contains(imageUrl) }
+        composeTestRule.onNodeWithContentDescription("Shared theme photo", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(10_000L, budget.availableBytes())
+        val releaseGenBeforeFlip = budget.releaseGeneration.value
+        assertEquals(1, attempts.get())
+
+        composeTestRule.runOnIdle { isDarkModeEnabled = true }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithContentDescription("Shared theme photo", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(10_000L, budget.availableBytes())
+        assertEquals(releaseGenBeforeFlip, budget.releaseGeneration.value)
+        assertEquals(1, attempts.get())
+
+        composeTestRule.runOnIdle { showImage = false }
+        composeTestRule.waitForIdle()
+
+        assertEquals(20_000L, budget.availableBytes())
+    }
+
+    @Test
+    fun transitionsLeaseAcrossThemeFlipWhenDarkUrlDiffers() {
+        val budget = DecodedImageBudget(maximumBytes = 20_000L)
+        val lightUrl = "https://example.com/light-theme-photo.png"
+        val darkUrl = "https://example.com/dark-theme-photo.png"
+        val settled = CopyOnWriteArrayList<String>()
+        val loader = ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components {
+                add(
+                    Interceptor { chain ->
+                        val isDark = chain.request.data == darkUrl
+                        val image = if (isDark) {
+                            ColorImage(Color.BLUE, width = 60, height = 50, size = 12_000L)
+                        } else {
+                            ColorImage(Color.RED, width = 40, height = 50, size = 8_000L)
+                        }
+                        SuccessResult(image = image, request = chain.request)
+                    },
+                )
+            }
+            .build()
+        val layout = createLayoutComponent(loader, budget)
+        val component = ImageComponent(ModifierFactory())
+        var isDarkModeEnabled by mutableStateOf(false)
+        var showImage by mutableStateOf(true)
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layout,
+                LocalImageLoadSettled provides { settled.add(it) },
+            ) {
+                if (showImage) {
+                    component.Render(
+                        model = imageModel(
+                            url = lightUrl,
+                            alt = "Themed photo",
+                            scaleType = ContentScale.FillBounds,
+                            darkUrl = darkUrl,
+                        ),
+                        modifier = Modifier.size(50.dp, 50.dp),
+                        isPressed = false,
+                        offerState = emptyOfferState(),
+                        isDarkModeEnabled = isDarkModeEnabled,
+                        breakpointIndex = 0,
+                        onEventSent = {},
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { settled.contains(lightUrl) }
+        composeTestRule.onNodeWithContentDescription("Themed photo", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(12_000L, budget.availableBytes())
+
+        composeTestRule.runOnIdle { isDarkModeEnabled = true }
+        composeTestRule.waitForIdle()
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { settled.contains(darkUrl) }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithContentDescription("Themed photo", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(8_000L, budget.availableBytes())
+
+        composeTestRule.runOnIdle { showImage = false }
+        composeTestRule.waitForIdle()
+
+        assertEquals(20_000L, budget.availableBytes())
+    }
+
+    @Test
+    fun themeFlipOnSharedUrlDoesNotWakeDeferredSiblingIntoFreedAllowance() {
+        val budget = DecodedImageBudget(maximumBytes = 10_000L)
+        val displayedUrl = "https://example.com/displayed-theme-photo.png"
+        val deferredUrl = "https://example.com/deferred-sibling-photo.png"
+        val settled = CopyOnWriteArrayList<String>()
+        val deferredAttempts = AtomicInteger(0)
+        val loader = ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components {
+                add(
+                    Interceptor { chain ->
+                        if (chain.request.data == deferredUrl) {
+                            deferredAttempts.incrementAndGet()
+                        }
+                        SuccessResult(
+                            image = ColorImage(Color.RED, width = 50, height = 50, size = 10_000L),
+                            request = chain.request,
+                        )
+                    },
+                )
+            }
+            .build()
+        val layout = createLayoutComponent(loader, budget)
+        val displayedComponent = ImageComponent(ModifierFactory())
+        val deferredComponent = ImageComponent(ModifierFactory())
+        var isDarkModeEnabled by mutableStateOf(false)
+        var showDisplayed by mutableStateOf(true)
+        var showDeferred by mutableStateOf(false)
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layout,
+                LocalImageLoadSettled provides { settled.add(it) },
+            ) {
+                if (showDisplayed) {
+                    displayedComponent.Render(
+                        model = imageModel(
+                            url = displayedUrl,
+                            alt = "Displayed theme photo",
+                            scaleType = ContentScale.FillBounds,
+                            darkUrl = null,
+                        ),
+                        modifier = Modifier.size(50.dp, 50.dp),
+                        isPressed = false,
+                        offerState = emptyOfferState(),
+                        isDarkModeEnabled = isDarkModeEnabled,
+                        breakpointIndex = 0,
+                        onEventSent = {},
+                    )
+                }
+                if (showDeferred) {
+                    deferredComponent.Render(
+                        model = imageModel(
+                            url = deferredUrl,
+                            alt = "Deferred sibling photo",
+                            scaleType = ContentScale.FillBounds,
+                            darkUrl = null,
+                        ),
+                        modifier = Modifier.size(50.dp, 50.dp),
+                        isPressed = false,
+                        offerState = emptyOfferState(),
+                        isDarkModeEnabled = isDarkModeEnabled,
+                        breakpointIndex = 0,
+                        onEventSent = {},
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { settled.contains(displayedUrl) }
+        assertEquals(0L, budget.availableBytes())
+
+        composeTestRule.runOnIdle { showDeferred = true }
+        composeTestRule.waitForIdle()
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { deferredAttempts.get() >= 1 }
+        composeTestRule.waitForIdle()
+        assertEquals(1, deferredAttempts.get())
+        assertTrue(!settled.contains(deferredUrl))
+        assertEquals(0L, budget.availableBytes())
+
+        composeTestRule.runOnIdle { isDarkModeEnabled = true }
+        composeTestRule.waitForIdle()
+
+        assertEquals(0L, budget.availableBytes())
+        assertEquals(1, deferredAttempts.get())
+        assertTrue(!settled.contains(deferredUrl))
+
+        composeTestRule.runOnIdle { showDisplayed = false }
+        composeTestRule.waitForIdle()
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { settled.contains(deferredUrl) }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithContentDescription("Deferred sibling photo", useUnmergedTree = true)
+            .assertIsDisplayed()
+        assertEquals(0L, budget.availableBytes())
+    }
+
+    @Test
     @Config(sdk = [34])
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun rejectsCachedGainmapBitmapExceedingForegroundBudget() {
@@ -884,12 +1119,17 @@ class ImageComponentBudgetTest {
         decodedImageBudget = budget,
     )
 
-    private fun imageModel(url: String, alt: String, scaleType: ContentScale?): ImageUiModel = ImageUiModel(
+    private fun imageModel(
+        url: String,
+        alt: String,
+        scaleType: ContentScale?,
+        darkUrl: String? = "",
+    ): ImageUiModel = ImageUiModel(
         ownModifiers = null,
         containerProperties = null,
         conditionalTransitionModifiers = null,
         lightUrl = url,
-        darkUrl = "",
+        darkUrl = darkUrl,
         title = null,
         scaleType = scaleType,
         alt = alt,
