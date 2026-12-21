@@ -16,8 +16,19 @@ import coil3.request.ImageResult
 import coil3.request.Options
 import coil3.svg.SvgDecoder
 import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.Source
+import okio.buffer
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import okhttp3.Interceptor as OkHttpInterceptor
 
 internal fun ImageLoader.forLayoutImages(context: Context): LayoutImageLoader =
@@ -127,13 +138,136 @@ interface ImageHandlingStrategy {
     fun getImageLoader(context: Context): ImageLoader
 }
 
+internal const val DEFAULT_MAX_IMAGE_RESPONSE_BYTES: Long = 10L * 1024L * 1024L
+internal const val DEFAULT_IMAGE_CALL_TIMEOUT_SECONDS: Long = 30L
+
+internal fun buildSdkOkHttpClient(interceptor: OkHttpInterceptor? = null): OkHttpClient = OkHttpClient.Builder()
+    .callTimeout(DEFAULT_IMAGE_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    .apply {
+        if (interceptor != null) {
+            addInterceptor(interceptor)
+        }
+    }
+    .build()
+
+internal class BoundedImageCallFactory(
+    private val delegate: Call.Factory,
+    private val maxResponseBytes: Long = DEFAULT_MAX_IMAGE_RESPONSE_BYTES,
+) : Call.Factory {
+    init {
+        require(maxResponseBytes > 0L) { "maxResponseBytes must be positive" }
+    }
+
+    override fun newCall(request: Request): Call = BoundedResponseCall(delegate.newCall(request), maxResponseBytes)
+}
+
+private class BoundedResponseCall(private val delegate: Call, private val maxResponseBytes: Long) : Call by delegate {
+    override fun execute(): Response = boundResponse(delegate.execute())
+
+    override fun enqueue(responseCallback: Callback) {
+        delegate.enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    responseCallback.onFailure(this@BoundedResponseCall, e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val bounded = try {
+                        boundResponse(response)
+                    } catch (e: IOException) {
+                        responseCallback.onFailure(this@BoundedResponseCall, e)
+                        return
+                    }
+                    responseCallback.onResponse(this@BoundedResponseCall, bounded)
+                }
+            },
+        )
+    }
+
+    override fun clone(): Call = BoundedResponseCall(delegate.clone(), maxResponseBytes)
+
+    private fun boundResponse(response: Response): Response {
+        val body = response.body ?: return response
+        return try {
+            val declaredTooLarge = body.contentLength() > maxResponseBytes ||
+                response.headers("Content-Length").any { isDeclaredLengthTooLarge(it, maxResponseBytes) }
+            if (declaredTooLarge) {
+                throw IOException(
+                    "Image response Content-Length exceeds maximum allowed size of $maxResponseBytes bytes",
+                )
+            }
+            response.newBuilder()
+                .body(BoundedResponseBody(body, maxResponseBytes))
+                .build()
+        } catch (t: Throwable) {
+            response.close()
+            throw t
+        }
+    }
+}
+
+private fun isDeclaredLengthTooLarge(header: String, maxBytes: Long): Boolean {
+    val trimmed = header.trim()
+    if (trimmed.isEmpty() || !trimmed.all { it in '0'..'9' }) return false
+    val parsed = trimmed.toLongOrNull()
+    return parsed == null || parsed > maxBytes
+}
+
+private class BoundedResponseBody(private val delegate: ResponseBody, private val maxBytes: Long) : ResponseBody() {
+    private val boundedSource: BufferedSource = BoundedSource(delegate.source(), maxBytes).buffer()
+
+    override fun contentType(): MediaType? = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun source(): BufferedSource = boundedSource
+
+    override fun close() {
+        try {
+            boundedSource.close()
+        } finally {
+            delegate.close()
+        }
+    }
+}
+
+private class BoundedSource(delegate: Source, private val maxBytes: Long) : ForwardingSource(delegate) {
+    private var totalBytesRead = 0L
+    private var exceeded = false
+
+    override fun read(sink: Buffer, byteCount: Long): Long {
+        require(byteCount >= 0L) { "byteCount < 0: $byteCount" }
+        if (exceeded) {
+            throw IOException("Image response body exceeds maximum allowed size of $maxBytes bytes")
+        }
+        if (byteCount == 0L) return 0L
+
+        val remaining = maxBytes - totalBytesRead
+        if (remaining <= 0L) {
+            val probeBuffer = Buffer()
+            val probe = super.read(probeBuffer, 1L)
+            if (probe > 0L) {
+                exceeded = true
+                throw IOException("Image response body exceeds maximum allowed size of $maxBytes bytes")
+            }
+            return probe
+        }
+
+        val bytesRead = super.read(sink, minOf(byteCount, remaining))
+        if (bytesRead > 0L) {
+            totalBytesRead += bytesRead
+        }
+        return bytesRead
+    }
+}
+
 @Immutable
 class NetworkStrategy : ImageHandlingStrategy {
     override fun getImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
         .diskCachePolicy(CachePolicy.DISABLED)
         .memoryCache(::boundedSdkMemoryCache)
         .components {
-            add(OkHttpNetworkFetcherFactory())
+            add(OkHttpNetworkFetcherFactory(BoundedImageCallFactory(buildSdkOkHttpClient())))
             add(SafeSvgDecoderFactory())
         }.build()
 }
@@ -144,7 +278,7 @@ class OkHttpClientStrategy(private val client: Call.Factory) : ImageHandlingStra
         .diskCachePolicy(CachePolicy.DISABLED)
         .memoryCache(::boundedSdkMemoryCache)
         .components {
-            add(OkHttpNetworkFetcherFactory(client))
+            add(OkHttpNetworkFetcherFactory(BoundedImageCallFactory(client)))
             add(SafeSvgDecoderFactory())
         }.build()
 }
@@ -155,7 +289,7 @@ class OkHttpInterceptorStrategy(private val interceptor: OkHttpInterceptor) : Im
         .diskCachePolicy(CachePolicy.DISABLED)
         .memoryCache(::boundedSdkMemoryCache)
         .components {
-            add(OkHttpNetworkFetcherFactory(OkHttpClient.Builder().addInterceptor(interceptor).build()))
+            add(OkHttpNetworkFetcherFactory(BoundedImageCallFactory(buildSdkOkHttpClient(interceptor))))
             add(SafeSvgDecoderFactory())
         }.build()
 }
