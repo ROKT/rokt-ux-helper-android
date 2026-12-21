@@ -129,6 +129,7 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
 
     private fun initialize(
         handleUrlByApp: Boolean = true,
+        currentOffer: Int = 0,
         domainStates: Map<String, Int> = emptyMap(),
         validationCoordinator: ValidationCoordinator = ValidationCoordinator(),
         completedDevicePayCartItemIds: Set<String> = emptySet(),
@@ -142,7 +143,7 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
             ioDispatcher = ioDispatcher,
             mainDispatcher = ioDispatcher,
             handleUrlByApp = handleUrlByApp,
-            currentOffer = 0,
+            currentOffer = currentOffer,
             viewStateChange = viewStateChange,
             customStates = mapOf(),
             offerCustomStates = mapOf(),
@@ -589,6 +590,39 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
             )
         }
         assertEquals("empty-slots-session", RoktUXLogger.sessionId)
+    }
+
+    @Test
+    fun `LayoutInitialised with restored currentOffer at or above slot cap emits NoOffers LayoutFailure`() = runTest {
+        clearMocks(uxEvent, viewStateChange)
+        every { mapper.transformResponse() } returns Result.success(mockk(relaxed = true))
+        every { mapper.getSavedExperience() } returns mockk(relaxed = true) {
+            every { sessionId } returns "out-of-range-offer-session"
+            every { plugins } returns persistentListOf(
+                mockk(relaxed = true) {
+                    every { id } returns "pluginId"
+                    every { targetElementSelector } returns "location1"
+                    every { outerLayoutSchema } returns mockk(relaxed = true)
+                    every { slots } returns persistentListOf(mockk(relaxed = true))
+                    every { settings } returns LayoutSettings(closeOnComplete = true)
+                },
+            )
+            every { options } returns OptionsModel(useDiagnosticEvents = false)
+        }
+
+        initialize(currentOffer = 32)
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.LayoutInitialised)
+
+        verify {
+            uxEvent.invoke(
+                RoktUxEvent.LayoutFailure(
+                    sessionId = "out-of-range-offer-session",
+                    reason = RoktUxEvent.LayoutFailure.Reason.NoOffers,
+                ),
+            )
+        }
+        verify(exactly = 0) { viewStateChange.invoke(any()) }
+        assertEquals("out-of-range-offer-session", RoktUXLogger.sessionId)
     }
 
     @Test

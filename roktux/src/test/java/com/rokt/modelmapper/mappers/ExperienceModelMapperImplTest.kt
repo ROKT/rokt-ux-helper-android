@@ -13,6 +13,7 @@ import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.utils.MAX_COMBINED_CATALOG_ITEMS
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
 import com.rokt.network.model.BasicTextModel
 import com.rokt.network.model.CatalogCombinedCollectionLayoutSchemaTemplateNode
@@ -1006,6 +1007,49 @@ class ExperienceModelMapperImplTest {
         val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
 
         assertEquals(1, mapped.plugins.size)
+    }
+
+    @Test
+    fun `transformResponse caps plugin slots at MAX_SLOTS_PER_PLUGIN`() {
+        val emptyColumn = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+        )
+        val oneByOneOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}""",
+        )
+
+        val response = responseWithMultiSlots(
+            outerLayout = oneByOneOuter,
+            slotCount = MAX_SLOTS_PER_PLUGIN + 15,
+            slotSchema = emptyColumn,
+            catalogItems = emptyList(),
+        )
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+        val slots = mapped.plugins.first().slots
+
+        assertEquals(MAX_SLOTS_PER_PLUGIN, slots.size)
+        assertEquals("slot-0", slots.first().instanceGuid)
+        assertEquals("slot-${MAX_SLOTS_PER_PLUGIN - 1}", slots.last().instanceGuid)
+    }
+
+    @Test
+    fun `transformResponse keeps all slots when count equals MAX_SLOTS_PER_PLUGIN`() {
+        val emptyColumn = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+        )
+        val oneByOneOuter = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}""",
+        )
+
+        val response = responseWithMultiSlots(
+            outerLayout = oneByOneOuter,
+            slotCount = MAX_SLOTS_PER_PLUGIN,
+            slotSchema = emptyColumn,
+            catalogItems = emptyList(),
+        )
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+
+        assertEquals(MAX_SLOTS_PER_PLUGIN, mapped.plugins.first().slots.size)
     }
 
     private fun responseWithMultiSlots(

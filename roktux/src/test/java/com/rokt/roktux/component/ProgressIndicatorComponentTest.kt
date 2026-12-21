@@ -34,6 +34,7 @@ import com.rokt.core.testutils.assertion.assertWidthWrapContent
 import com.rokt.core.testutils.assertion.hasBackgroundColor
 import com.rokt.modelmapper.data.DataBindingImpl
 import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.roktux.di.layout.LayoutComponent
 import com.rokt.roktux.di.layout.LocalFontFamilyProvider
 import com.rokt.roktux.di.layout.LocalLayoutComponent
@@ -78,6 +79,15 @@ class ProgressIndicatorComponentTest : BaseDcuiEspressoTest() {
     fun testProgressIndicatorAnnouncesSinglePage() {
         composeTestRule.onNodeWithContentDescription("1 of 1").assertIsDisplayed()
         composeTestRule.onNodeWithText("1", useUnmergedTree = true).onParent().assertBackgroundColor("#0066CC")
+    }
+
+    @Test
+    @DcuiNodeJson(jsonFile = "ProgressIndicatorComponent/ProgressIndicator_accessible.json")
+    @DcuiNodeComponentState(currentOffer = 0, totalOffer = 100)
+    fun testProgressIndicatorCapsRenderedPagesWhenLastOfferIndexExceedsSlotCap() {
+        composeTestRule.onNodeWithContentDescription("1 of $MAX_SLOTS_PER_PLUGIN").assertIsDisplayed()
+        composeTestRule.onNodeWithText("$MAX_SLOTS_PER_PLUGIN", useUnmergedTree = true).assertExists()
+        composeTestRule.onNodeWithText("${MAX_SLOTS_PER_PLUGIN + 1}", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test

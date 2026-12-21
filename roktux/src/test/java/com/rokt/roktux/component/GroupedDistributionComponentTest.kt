@@ -1,5 +1,6 @@
 package com.rokt.roktux.component
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +17,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.TransitionUiModel
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.roktux.di.layout.LayoutComponent
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.imagehandler.NetworkStrategy
@@ -108,11 +110,12 @@ class GroupedDistributionComponentTest {
     private fun setContent(
         state: () -> OfferUiState,
         viewableItemsPerBreakpoint: List<Int> = emptyList(),
+        factory: LayoutUiModelFactory = LayoutUiModelFactory(),
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
         composeTestRule.setContent {
             CompositionLocalProvider(LocalLayoutComponent provides layoutComponent()) {
-                GroupedDistributionComponent(LayoutUiModelFactory(), ModifierFactory()).Render(
+                GroupedDistributionComponent(factory, ModifierFactory()).Render(
                     model = LayoutSchemaUiModel.GroupedDistributionUiModel(
                         ownModifiers = null,
                         containerProperties = null,
@@ -219,5 +222,74 @@ class GroupedDistributionComponentTest {
             .assert(SemanticsMatcher.keyIsDefined(SemanticsActions.RequestFocus))
             .onChildren()
             .assertCountEquals(0)
+    }
+
+    @Test
+    fun `partial group at the end of 32 offers composes only indices 30 and 31 when 4 visible items are requested`() {
+        val composedOfferIndices = linkedSetOf<Int>()
+        val recordingFactory = recordingMarketingFactory(composedOfferIndices)
+
+        setContent(
+            state = { offerState(current = 30, last = MAX_SLOTS_PER_PLUGIN - 1, viewableItems = 4) },
+            viewableItemsPerBreakpoint = listOf(4),
+            factory = recordingFactory,
+            onEventSent = {},
+        )
+        composeTestRule.waitForIdle()
+
+        assertEquals(listOf(30, 31), composedOfferIndices.toList())
+        composeTestRule.onNode(hasContentDescription("Page 8 of 8")).assertExists()
+    }
+
+    @Test
+    fun `oversized lastOfferIndex is defensively capped at MAX_SLOTS_PER_PLUGIN in grouped distribution`() {
+        val composedOfferIndices = linkedSetOf<Int>()
+        val recordingFactory = recordingMarketingFactory(composedOfferIndices)
+
+        setContent(
+            state = { offerState(current = 30, last = 100, viewableItems = 4) },
+            viewableItemsPerBreakpoint = listOf(4),
+            factory = recordingFactory,
+            onEventSent = {},
+        )
+        composeTestRule.waitForIdle()
+
+        assertEquals(listOf(30, 31), composedOfferIndices.toList())
+        composeTestRule.onNode(hasContentDescription("Page 8 of 8")).assertExists()
+    }
+
+    @Test
+    fun `getViewableItems caps requested viewable items at MAX_SLOTS_PER_PLUGIN when lastOfferIndex is oversized`() {
+        var result = -1
+        composeTestRule.setContent {
+            result = getViewableItems(
+                breakpointIndex = 0,
+                viewableItemsList = persistentListOf(MAX_SLOTS_PER_PLUGIN + 10),
+                lastOfferIndex = 100,
+            )
+        }
+        composeTestRule.waitForIdle()
+
+        assertEquals(MAX_SLOTS_PER_PLUGIN, result)
+    }
+
+    private fun recordingMarketingFactory(composedOfferIndices: MutableSet<Int>): LayoutUiModelFactory {
+        val recordingComponent = object : ComposableComponent<LayoutSchemaUiModel.MarketingUiModel> {
+            @Composable
+            override fun Render(
+                model: LayoutSchemaUiModel.MarketingUiModel,
+                modifier: Modifier,
+                isPressed: Boolean,
+                offerState: OfferUiState,
+                isDarkModeEnabled: Boolean,
+                breakpointIndex: Int,
+                onEventSent: (LayoutContract.LayoutEvent) -> Unit,
+            ) {
+                composedOfferIndices.add(offerState.currentOfferIndex)
+            }
+        }
+        return LayoutUiModelFactory(
+            composableOverrides = mapOf(LayoutSchemaUiModel.MarketingUiModel::class to recordingComponent),
+        )
     }
 }

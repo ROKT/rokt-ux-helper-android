@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.TransitionUiModel
 import com.rokt.modelmapper.utils.DEFAULT_VIEWABLE_ITEMS
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.roktux.utils.AnimationState
 import com.rokt.roktux.utils.OfferScopedViewModelStoreOwner
 import com.rokt.roktux.utils.fadeInOutAnimationModifier
@@ -115,7 +116,9 @@ internal class GroupedDistributionComponent(
                 .animateContentSize(),
         ) {
             OfferPositionAnnouncement(text = getAccessibilityDescription(offerState), focusRequester = focusRequester)
-            for (offerIndexOffset in 0 until viewableItems) {
+            val boundedOfferCount = offerState.lastOfferIndex.coerceIn(-1, MAX_SLOTS_PER_PLUGIN - 1) + 1
+            val remainingOffers = (boundedOfferCount - offerState.currentOfferIndex).coerceAtLeast(0)
+            for (offerIndexOffset in 0 until minOf(viewableItems, remainingOffers)) {
                 val offerIndex = offerState.currentOfferIndex + offerIndexOffset
                 key(offerIndex) {
                     OfferScopedViewModelStoreOwner(offerIndex = offerIndex, cache = storeCache) {
@@ -156,6 +159,8 @@ internal class GroupedDistributionComponent(
 @Composable
 internal fun getViewableItems(breakpointIndex: Int, viewableItemsList: ImmutableList<Int>, lastOfferIndex: Int): Int =
     remember(breakpointIndex, viewableItemsList, lastOfferIndex) {
+        val boundedOfferCount = (lastOfferIndex.coerceIn(-1, MAX_SLOTS_PER_PLUGIN - 1) + 1)
+            .coerceAtLeast(DEFAULT_VIEWABLE_ITEMS)
         if (viewableItemsList.isEmpty()) {
             DEFAULT_VIEWABLE_ITEMS
         } else {
@@ -163,11 +168,16 @@ internal fun getViewableItems(breakpointIndex: Int, viewableItemsList: Immutable
             // negative breakpoint index (e.g. from a malformed breakpoints payload) can never
             // index out of bounds.
             val viewableItemsBreakpointIndex = breakpointIndex.coerceIn(0, viewableItemsList.size - 1)
-            viewableItemsList[viewableItemsBreakpointIndex].coerceIn(DEFAULT_VIEWABLE_ITEMS, lastOfferIndex + 1)
+            viewableItemsList[viewableItemsBreakpointIndex].coerceIn(DEFAULT_VIEWABLE_ITEMS, boundedOfferCount)
         }
     }
 
-private fun getAccessibilityDescription(offerState: OfferUiState): String = ACCESSIBILITY_READOUT_TEXT.format(
-    ceil((offerState.currentOfferIndex + 1).toDouble() / offerState.viewableItems).toInt(),
-    ceil((offerState.lastOfferIndex + 1).toDouble() / offerState.viewableItems).toInt(),
-)
+private fun getAccessibilityDescription(offerState: OfferUiState): String {
+    val effectiveViewableItems = offerState.viewableItems.coerceAtLeast(DEFAULT_VIEWABLE_ITEMS)
+    val boundedOfferCount = offerState.lastOfferIndex.coerceIn(-1, MAX_SLOTS_PER_PLUGIN - 1) + 1
+    val boundedCurrentOfferIndex = offerState.currentOfferIndex.coerceIn(0, (boundedOfferCount - 1).coerceAtLeast(0))
+    return ACCESSIBILITY_READOUT_TEXT.format(
+        ceil((boundedCurrentOfferIndex + 1).toDouble() / effectiveViewableItems).toInt(),
+        ceil(boundedOfferCount.toDouble() / effectiveViewableItems).toInt(),
+    )
+}

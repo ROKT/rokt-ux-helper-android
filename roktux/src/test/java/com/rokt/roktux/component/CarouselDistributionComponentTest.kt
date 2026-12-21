@@ -50,6 +50,7 @@ import com.rokt.modelmapper.mappers.ModelMapper
 import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.PeekThroughSizeUiModel
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.roktux.RoktLayout
 import com.rokt.roktux.RoktUxConfig
@@ -965,6 +966,49 @@ class CarouselDistributionComponentTest : BaseDcuiEspressoTest() {
         )
         tallImage.assertIsDisplayed()
         tallImage.assertHeightIsEqualTo(with(composeTestRule.density) { tallImageHeightPx.toDp() })
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    @Test
+    fun `oversized slots array is capped at MAX_SLOTS_PER_PLUGIN in carousel probe and pager`() {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val loader = countingImageLoader(requestedUrls)
+        val response = buildCarouselSelectResponse(slotCount = MAX_SLOTS_PER_PLUGIN + 10) { index ->
+            singleImageSlot(index)
+        }
+
+        renderCarousel(response, loader)
+
+        composeTestRule.onNode(hasContentDescription("Page 1 of $MAX_SLOTS_PER_PLUGIN")).assertIsDisplayed()
+        assertTrue("expected at least one slot image request", requestedUrls.isNotEmpty())
+        val overflowSlotRequests = requestedUrls.filter { url ->
+            val index = url.substringAfter("budget-slot-").substringBefore(".png").toIntOrNull()
+            index != null && index >= MAX_SLOTS_PER_PLUGIN
+        }
+        assertTrue(
+            "expected no probe or pager requests for slots at or above $MAX_SLOTS_PER_PLUGIN, got $overflowSlotRequests",
+            overflowSlotRequests.isEmpty(),
+        )
+    }
+
+    @Test
+    @DcuiNodeJson(jsonFile = "CarouselDistributionComponent/ScrollableRow_with_CarouselDistribution.json")
+    @DcuiNodeComponentState(totalOffer = 100)
+    fun `carousel caps page count defensively when offerState lastOfferIndex exceeds MAX_SLOTS_PER_PLUGIN`() {
+        composeTestRule.onNode(hasContentDescription("Page 1 of $MAX_SLOTS_PER_PLUGIN")).assertIsDisplayed()
+        val pager = composeTestRule.onNode(hasScrollToIndexAction())
+        pager.assertExists()
+        pager.performScrollToIndex(MAX_SLOTS_PER_PLUGIN - 1)
+        pager.assertExists()
+        val failure = runCatching {
+            pager.performScrollToIndex(MAX_SLOTS_PER_PLUGIN)
+        }.exceptionOrNull()
+        assertTrue(
+            "expected IllegalArgumentException for out-of-range index $MAX_SLOTS_PER_PLUGIN, got $failure",
+            failure is IllegalArgumentException &&
+                failure.message?.contains("$MAX_SLOTS_PER_PLUGIN") == true,
+        )
+        pager.assertExists()
     }
 
     private fun singleImageSlot(index: Int): String {

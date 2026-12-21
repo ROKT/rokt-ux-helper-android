@@ -48,6 +48,7 @@ import com.rokt.modelmapper.uimodel.SignalType
 import com.rokt.modelmapper.uimodel.SlotModel
 import com.rokt.modelmapper.uimodel.TransactionData
 import com.rokt.modelmapper.utils.MAX_COMBINED_CATALOG_ITEMS
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
 import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.roktux.logging.RoktUXLogger
@@ -133,7 +134,13 @@ class ExperienceModelMapperImpl(
         }
         val outerLayoutSchema = outerResult?.uiModel
         val demand = outerResult?.distributionDemand ?: DistributionDemand.NONE
-        val rawSlots = config?.slots ?: emptyList()
+        val allRawSlots = config?.slots ?: emptyList()
+        if (allRawSlots.size > MAX_SLOTS_PER_PLUGIN) {
+            RoktUXLogger.warning {
+                "Truncating plugin ${id.orEmpty()} slots from ${allRawSlots.size} to $MAX_SLOTS_PER_PLUGIN"
+            }
+        }
+        val rawSlots = allRawSlots.take(MAX_SLOTS_PER_PLUGIN)
         val effectiveWindow = demand.simultaneousSlotWindow
             .coerceAtLeast(1)
             .coerceAtMost(rawSlots.size.coerceAtLeast(1))

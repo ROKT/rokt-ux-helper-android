@@ -21,6 +21,7 @@ import com.rokt.modelmapper.uimodel.PluginModel
 import com.rokt.modelmapper.uimodel.SignalType
 import com.rokt.modelmapper.utils.DEFAULT_VIEWABLE_ITEMS
 import com.rokt.modelmapper.utils.FIRST_OFFER_INDEX
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.modelmapper.utils.roktDateFormat
 import com.rokt.roktux.RoktViewState
 import com.rokt.roktux.component.hostsSubcomposition
@@ -189,7 +190,7 @@ internal class LayoutViewModel(
 
         seedCompletedDevicePayOffers()
 
-        if (layoutSchema != null && lastOfferIndex >= FIRST_OFFER_INDEX) {
+        if (layoutSchema != null && lastOfferIndex >= FIRST_OFFER_INDEX && currentOffer < MAX_SLOTS_PER_PLUGIN) {
             sendViewState(currentOffer)
             val offerState = OfferUiState(
                 currentOfferIndex = currentOffer,

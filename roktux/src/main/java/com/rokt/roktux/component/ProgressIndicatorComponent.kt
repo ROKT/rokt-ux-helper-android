@@ -16,6 +16,8 @@ import androidx.compose.ui.semantics.semantics
 import com.rokt.modelmapper.data.BindData
 import com.rokt.modelmapper.data.BindState
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.utils.DEFAULT_VIEWABLE_ITEMS
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.modelmapper.utils.boundRenderedText
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
@@ -39,9 +41,15 @@ internal class ProgressIndicatorComponent(
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        val currentPageIndex = offerState.currentOfferIndex / offerState.viewableItems
-        val totalPages = remember(offerState.lastOfferIndex + 1, offerState.viewableItems) {
-            ceil((offerState.lastOfferIndex + 1).toDouble() / offerState.viewableItems).toInt()
+        val effectiveViewableItems = offerState.viewableItems.coerceAtLeast(DEFAULT_VIEWABLE_ITEMS)
+        val boundedOfferCount = offerState.lastOfferIndex.coerceIn(-1, MAX_SLOTS_PER_PLUGIN - 1) + 1
+        val boundedCurrentOfferIndex = offerState.currentOfferIndex.coerceIn(
+            0,
+            (boundedOfferCount - 1).coerceAtLeast(0),
+        )
+        val currentPageIndex = boundedCurrentOfferIndex / effectiveViewableItems
+        val totalPages = remember(boundedOfferCount, effectiveViewableItems) {
+            ceil(boundedOfferCount.toDouble() / effectiveViewableItems).toInt()
         }
         val startPosition = remember(model.startPosition, totalPages) {
             // startPosition is 1-based from the payload; coerce it into a valid page index so a

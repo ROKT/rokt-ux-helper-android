@@ -10,6 +10,7 @@ const val FIRST_OFFER_INDEX = 0
 const val DEFAULT_VIEWABLE_ITEMS = 1
 const val MAX_STACKED_CATALOG_ITEMS = 20
 const val MAX_COMBINED_CATALOG_ITEMS = 128
+internal const val MAX_SLOTS_PER_PLUGIN = 32
 const val ROKT_ICONS_FONT_FAMILY = "rokt-icons"
 
 val roktDateFormat

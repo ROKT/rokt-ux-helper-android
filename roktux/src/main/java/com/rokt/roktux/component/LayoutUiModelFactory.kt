@@ -20,10 +20,14 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlin.reflect.KClass
 
 @Immutable
-internal class LayoutUiModelFactory(modifierFactory: ModifierFactory = ModifierFactory()) {
+internal class LayoutUiModelFactory(
+    modifierFactory: ModifierFactory = ModifierFactory(),
+    composableOverrides: Map<KClass<out LayoutSchemaUiModel>, ComposableComponent<out LayoutSchemaUiModel>> =
+        emptyMap(),
+) {
     private val composableMap:
         ImmutableMap<KClass<out LayoutSchemaUiModel>, ComposableComponent<out LayoutSchemaUiModel>> =
-        persistentMapOf(
+        persistentMapOf<KClass<out LayoutSchemaUiModel>, ComposableComponent<out LayoutSchemaUiModel>>(
             LayoutSchemaUiModel.BasicTextUiModel::class to BasicTextComponent(modifierFactory),
             LayoutSchemaUiModel.RichTextUiModel::class to RichTextComponent(modifierFactory),
             LayoutSchemaUiModel.ColumnUiModel::class to ColumnComponent(this, modifierFactory),
@@ -87,7 +91,7 @@ internal class LayoutUiModelFactory(modifierFactory: ModifierFactory = ModifierF
                 CatalogDropdownComponent(modifierFactory),
             LayoutSchemaUiModel.CatalogStackedCollectionUiModel::class to
                 CatalogStackedCollectionComponent(this, modifierFactory),
-        )
+        ).putAll(composableOverrides)
 
     @Composable
     fun <T : LayoutSchemaUiModel> CreateComposable(

@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.PeekThroughSizeUiModel
 import com.rokt.modelmapper.utils.DEFAULT_VIEWABLE_ITEMS
+import com.rokt.modelmapper.utils.MAX_SLOTS_PER_PLUGIN
 import com.rokt.roktux.di.layout.LocalLayoutComponent
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
@@ -61,7 +62,8 @@ internal class CarouselDistributionComponent(
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        val pagerState = rememberPagerState { offerState.lastOfferIndex + 1 }
+        val pageCount = offerState.lastOfferIndex.coerceIn(-1, MAX_SLOTS_PER_PLUGIN - 1) + 1
+        val pagerState = rememberPagerState { pageCount }
         var canScroll by remember { mutableStateOf(true) }
         var hasComposedPager by remember { mutableStateOf(false) }
         val focusManager = LocalFocusManager.current
@@ -70,7 +72,7 @@ internal class CarouselDistributionComponent(
         val viewableItems = getViewableItems(
             breakpointIndex = breakpointIndex,
             viewableItemsList = model.viewableItems,
-            lastOfferIndex = offerState.lastOfferIndex,
+            lastOfferIndex = (pageCount - 1).coerceAtLeast(0),
         )
         onEventSent(LayoutContract.LayoutEvent.ViewableItemsChanged(viewableItems))
         val container = modifierFactory.createContainerUiProperties(
@@ -91,10 +93,11 @@ internal class CarouselDistributionComponent(
         }
         LaunchedEffect(key1 = offerState.targetOfferIndex) {
             coroutineScope.launch {
-                if (offerState.targetOfferIndex != (pagerState.currentPage)) {
+                val targetPage = offerState.targetOfferIndex.coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
+                if (pagerState.pageCount > 0 && targetPage != pagerState.currentPage) {
                     canScroll = false
-                    pagerState.animateScrollToPage(offerState.targetOfferIndex)
-                    onEventSent(LayoutContract.LayoutEvent.SetCurrentOffer(offerState.targetOfferIndex))
+                    pagerState.animateScrollToPage(targetPage)
+                    onEventSent(LayoutContract.LayoutEvent.SetCurrentOffer(targetPage))
                     canScroll = true
                     // requestFocus only works a single time so we need to clear focus and request it again after delay
                     // this is because the focus Active state is maintained and not automatically set to Inactive
@@ -302,7 +305,12 @@ private fun carouselPageSize(viewableItems: Int) = object : PageSize {
         carouselPageWidth(availableSpace, viewableItems).coerceAtLeast(1)
 }
 
-private fun getAccessibilityDescription(offerState: OfferUiState): String = ACCESSIBILITY_READOUT_TEXT.format(
-    ceil((offerState.currentOfferIndex + 1).toDouble() / offerState.viewableItems).toInt(),
-    ceil((offerState.lastOfferIndex + 1).toDouble() / offerState.viewableItems).toInt(),
-)
+private fun getAccessibilityDescription(offerState: OfferUiState): String {
+    val effectiveViewableItems = offerState.viewableItems.coerceAtLeast(DEFAULT_VIEWABLE_ITEMS)
+    val boundedOfferCount = offerState.lastOfferIndex.coerceIn(-1, MAX_SLOTS_PER_PLUGIN - 1) + 1
+    val boundedCurrentOfferIndex = offerState.currentOfferIndex.coerceIn(0, (boundedOfferCount - 1).coerceAtLeast(0))
+    return ACCESSIBILITY_READOUT_TEXT.format(
+        ceil((boundedCurrentOfferIndex + 1).toDouble() / effectiveViewableItems).toInt(),
+        ceil(boundedOfferCount.toDouble() / effectiveViewableItems).toInt(),
+    )
+}
