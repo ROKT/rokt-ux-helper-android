@@ -2233,11 +2233,6 @@ class BudgetedForegroundDecoderTest {
             },
         )
 
-        fun gzipBytes(bytes: ByteArray): ByteArray = ByteArrayOutputStream().use { out ->
-            GZIPOutputStream(out).use { gzip -> gzip.write(bytes) }
-            out.toByteArray()
-        }
-
         val entitySvg =
             """<!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;">]><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><text>&b;</text></svg>"""
         val cleanSvg =
@@ -2384,6 +2379,192 @@ class BudgetedForegroundDecoderTest {
             BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
             BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(truncatedGzip)),
         )
+    }
+
+    @Test
+    fun `preflight rejects oversized and truncated gzip headers as disallowed`() {
+        val entitySvg = """<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg"/>"""
+        val oversizedHeaderGzip = ByteArrayOutputStream().apply {
+            val base = gzipBytes(entitySvg.toByteArray(Charsets.UTF_8))
+            write(base, 0, 3)
+            write(base[3].toInt() or 0x08) // FNAME flag
+            write(base, 4, 6)
+            write(ByteArray(262_144) { 'a'.code.toByte() })
+            write(0)
+            write(base, 10, base.size - 10)
+        }.toByteArray()
+
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(oversizedHeaderGzip)),
+        )
+
+        val truncatedHeaderGzip = byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) +
+            ByteArray(32) { 'a'.code.toByte() }
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(truncatedHeaderGzip)),
+        )
+    }
+
+    @Test
+    fun `streaming svg prolog guard leaves no rejected gzip chunk readable after IOException`() {
+        val overlongCommentMember = gzipBytes(("<!-- " + "a".repeat(270_000) + " -->").toByteArray(Charsets.UTF_8))
+        val entitySvg = """<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg"/>"""
+        val oversizedSecondMember = ByteArrayOutputStream().apply {
+            val base = gzipBytes(entitySvg.toByteArray(Charsets.UTF_8))
+            write(base, 0, 3)
+            write(base[3].toInt() or 0x08) // FNAME flag
+            write(base, 4, 6)
+            write(ByteArray(262_144) { 'b'.code.toByte() })
+            write(0)
+            write(base, 10, base.size - 10)
+        }.toByteArray()
+
+        val payload = overlongCommentMember + oversizedSecondMember
+        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(
+            sourceResult(payload, "image/svg+xml"),
+        )
+        val guard = checkNotNull(guarded.guard)
+        val source = guarded.fetchResult.source.source()
+        val sink = Buffer()
+        var threw = false
+        try {
+            while (true) {
+                sink.clear()
+                if (source.read(sink, 8192L) == -1L) break
+            }
+        } catch (e: IOException) {
+            threw = true
+            assertEquals("SVG DOCTYPE and ENTITY declarations are not supported", e.message)
+        }
+        assertTrue(threw)
+        assertTrue(guard.rejected)
+        assertEquals(0L, sink.size)
+        assertEquals(0L, source.buffer.size)
+
+        try {
+            source.read(sink, 8192L)
+            fail("Expected IOException on subsequent read after rejection")
+        } catch (e: IOException) {
+            assertEquals("SVG DOCTYPE and ENTITY declarations are not supported", e.message)
+        }
+        assertEquals(0L, sink.size)
+        assertEquals(0L, source.buffer.size)
+    }
+
+    @Test
+    fun `streaming svg prolog guard rejects truncated second member gzip header at eof`() {
+        val overlongCommentMember = gzipBytes(("<!-- " + "a".repeat(270_000) + " -->").toByteArray(Charsets.UTF_8))
+        val truncatedSecondHeader = byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) +
+            ByteArray(16) { 'c'.code.toByte() }
+        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(
+            sourceResult(overlongCommentMember + truncatedSecondHeader, "image/svg+xml"),
+        )
+        val guard = checkNotNull(guarded.guard)
+        val source = guarded.fetchResult.source.source()
+        val sink = Buffer()
+        var threw = false
+        try {
+            while (true) {
+                sink.clear()
+                if (source.read(sink, 8192L) == -1L) break
+            }
+        } catch (e: IOException) {
+            threw = true
+            assertEquals("SVG DOCTYPE and ENTITY declarations are not supported", e.message)
+        }
+        assertTrue(threw)
+        assertTrue(guard.rejected)
+        assertEquals(0L, sink.size)
+        assertEquals(0L, source.buffer.size)
+    }
+
+    @Test
+    fun `preflight and streaming guard allow valid gzip headers at and across scan boundaries`() {
+        val cleanSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#000000"/></svg>"""
+        val maxHeaderBytes = 262_144
+        val fixedHeaderAndTerminatorBytes = 10 + 1
+
+        val firstMember = gzipBytesWithFname(
+            """<?xml version="1.0" encoding="utf-8"?>""".toByteArray(Charsets.UTF_8),
+            fnameLength = 200_000,
+            fill = 'a'.code.toByte(),
+        )
+        val secondMemberFnameLength = 100_000
+        val secondMember = gzipBytesWithFname(
+            cleanSvg.toByteArray(Charsets.UTF_8),
+            fnameLength = secondMemberFnameLength,
+            fill = 'b'.code.toByte(),
+        )
+        val straddlingPayload = firstMember + secondMember
+        assertTrue(firstMember.size < maxHeaderBytes)
+        assertTrue(firstMember.size + fixedHeaderAndTerminatorBytes + secondMemberFnameLength > maxHeaderBytes)
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.INCOMPLETE,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(straddlingPayload)),
+        )
+        assertStreamingGuardAllowsPayload(straddlingPayload)
+
+        val exactLimitFnameLength = maxHeaderBytes - fixedHeaderAndTerminatorBytes
+        val exactLimitPayload = gzipBytesWithFname(
+            cleanSvg.toByteArray(Charsets.UTF_8),
+            fnameLength = exactLimitFnameLength,
+            fill = 'c'.code.toByte(),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.INCOMPLETE,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(exactLimitPayload)),
+        )
+        assertStreamingGuardAllowsPayload(exactLimitPayload)
+
+        val oneByteOverLimitPayload = gzipBytesWithFname(
+            cleanSvg.toByteArray(Charsets.UTF_8),
+            fnameLength = exactLimitFnameLength + 1,
+            fill = 'd'.code.toByte(),
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
+            BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(oneByteOverLimitPayload)),
+        )
+    }
+
+    private fun assertStreamingGuardAllowsPayload(payload: ByteArray) {
+        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(
+            sourceResult(payload, "image/svg+xml"),
+        )
+        val guard = checkNotNull(guarded.guard)
+        val source = guarded.fetchResult.source.source()
+        val sink = Buffer()
+        val forwarded = Buffer()
+        while (true) {
+            sink.clear()
+            val n = source.read(sink, 8192L)
+            if (n == -1L) break
+            forwarded.write(sink, n)
+        }
+        assertFalse(guard.rejected)
+        assertTrue(payload.contentEquals(forwarded.readByteArray()))
+    }
+
+    private fun gzipBytesWithFname(
+        bytes: ByteArray,
+        fnameLength: Int,
+        fill: Byte = 'a'.code.toByte(),
+    ): ByteArray = ByteArrayOutputStream().apply {
+        val base = gzipBytes(bytes)
+        write(base, 0, 3)
+        write(base[3].toInt() or 0x08) // FNAME flag
+        write(base, 4, 6)
+        write(ByteArray(fnameLength) { fill })
+        write(0)
+        write(base, 10, base.size - 10)
+    }.toByteArray()
+
+    private fun gzipBytes(bytes: ByteArray): ByteArray = ByteArrayOutputStream().use { out ->
+        GZIPOutputStream(out).use { gzip -> gzip.write(bytes) }
+        out.toByteArray()
     }
 
     @Test

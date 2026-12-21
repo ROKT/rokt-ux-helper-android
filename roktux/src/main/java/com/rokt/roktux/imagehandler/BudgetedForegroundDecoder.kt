@@ -680,10 +680,10 @@ internal class BudgetedForegroundDecoder(
                     val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - totalCompressed).toInt()
                     val read = input.read(chunk, 0, toRead)
                     if (read <= 0) {
-                        return if (decoder.isAtCleanMemberBoundary()) {
-                            finishCleanGzipEof()
-                        } else {
-                            SvgPrologVerdict.INCOMPLETE
+                        return when {
+                            decoder.isAtCleanMemberBoundary() -> finishCleanGzipEof()
+                            decoder.isInHeader() -> SvgPrologVerdict.DISALLOWED
+                            else -> SvgPrologVerdict.INCOMPLETE
                         }
                     }
                     totalCompressed += read.toLong()
@@ -886,6 +886,22 @@ internal class BudgetedForegroundDecoder(
 
             fun isAtCleanMemberBoundary(): Boolean = state == State.ENDED || state == State.NEXT_MEMBER_MAGIC
 
+            fun isInHeader(): Boolean = when (state) {
+                State.HEADER_FIXED,
+                State.HEADER_EXTRA_LEN,
+                State.HEADER_EXTRA_DATA,
+                State.HEADER_FNAME,
+                State.HEADER_FCOMMENT,
+                State.HEADER_FHCRC,
+                -> true
+
+                State.PAYLOAD,
+                State.TRAILER,
+                State.NEXT_MEMBER_MAGIC,
+                State.ENDED,
+                -> false
+            }
+
             fun feed(chunk: ByteArray, offset: Int, length: Int, onOutput: (ByteArray, Int) -> Boolean): FeedStatus {
                 var pos = offset
                 val endOffset = offset + length
@@ -1073,6 +1089,7 @@ internal class BudgetedForegroundDecoder(
                         State.ENDED,
                         -> Unit
                     }
+                    if (state != State.PAYLOAD && headerBytesRead >= maxHeaderBytes) return -1
                 }
                 return i
             }
@@ -1251,14 +1268,21 @@ internal class BudgetedForegroundDecoder(
 
             override fun read(sink: Buffer, byteCount: Long): Long {
                 if (rejected) throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
-                val read = super.read(sink, byteCount)
-                if (prologDone) return read
+                if (prologDone) return super.read(sink, byteCount)
+                val staging = Buffer()
+                val read = super.read(staging, byteCount)
                 if (read == -1L) {
                     if (!initialized && rawInitLen > 0) {
                         flushRawInit()
                     }
-                    if (!prologDone && isGzip && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
-                        flushGzipPayloadInit()
+                    if (!prologDone && isGzip) {
+                        val inHeaderAtEof = gzipDecoder?.isInHeader() == true
+                        if (!gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
+                            flushGzipPayloadInit()
+                        }
+                        if (inHeaderAtEof) {
+                            reject()
+                        }
                     }
                     closeDecoder()
                     if (!prologDone && scanner.finishOnEof() == SvgPrologVerdict.DISALLOWED) {
@@ -1269,9 +1293,10 @@ internal class BudgetedForegroundDecoder(
                 }
                 val chunk = ByteArray(read.toInt())
                 val copy = Buffer()
-                sink.copyTo(copy, sink.size - read, read)
+                staging.copyTo(copy, 0L, read)
                 copy.readFully(chunk)
                 processChunk(chunk)
+                sink.write(staging, read)
                 return read
             }
 
