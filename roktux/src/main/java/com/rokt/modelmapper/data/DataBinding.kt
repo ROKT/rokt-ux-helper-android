@@ -57,12 +57,50 @@ internal inline fun <reified T : Any> bindModel(
     else -> null
 }
 
+internal const val MAX_PLACEHOLDER_EXPANSIONS = 64
+internal const val MAX_BOUND_TEXT_LENGTH = 131_072
+internal const val MAX_EXPANSION_BUDGET_CHARS = 262_144
+
+private class PlaceholderBudgetExceededException : IllegalStateException("Placeholder expansion budget exceeded")
+
 private class PlaceholderReplacer(
     private val value: String,
     private val contextKey: String?,
     private val offer: OfferModel? = null,
     private val itemIndex: Int,
 ) {
+    private var placeholderExpansions = 0
+    private var expandedChars = 0
+
+    private fun consumeExpansion() {
+        if (placeholderExpansions >= MAX_PLACEHOLDER_EXPANSIONS) {
+            throw PlaceholderBudgetExceededException()
+        }
+        placeholderExpansions++
+    }
+
+    private fun consumeExpandedChars(count: Int) {
+        if (count < 0 || count > MAX_EXPANSION_BUDGET_CHARS - expandedChars) {
+            throw PlaceholderBudgetExceededException()
+        }
+        expandedChars += count
+    }
+
+    private fun appendBounded(
+        builder: StringBuilder,
+        text: CharSequence,
+        start: Int = 0,
+        end: Int = text.length,
+        maxLength: Int = MAX_BOUND_TEXT_LENGTH,
+    ) {
+        val count = end - start
+        if (count <= 0) return
+        if (count > maxLength - builder.length) {
+            throw PlaceholderBudgetExceededException()
+        }
+        consumeExpandedChars(count)
+        builder.append(text, start, end)
+    }
     fun bindData(): BindData = try {
         if (isStateTemplate.matches(value)) {
             getStateData()
@@ -100,7 +138,13 @@ private class PlaceholderReplacer(
     }
 
     private fun bindTemplate(source: String, pattern: Regex, bind: (MatchResult) -> Replacement): BindData.Value {
-        val text = StringBuilder(source.length)
+        val matches = pattern.findAll(source).iterator()
+        if (!matches.hasNext()) {
+            val spans = if (source.isEmpty()) emptyList() else listOf(RenderSpan(source.indices))
+            return BindData.Value.fromBoundText(source, spans)
+        }
+
+        val text = StringBuilder(minOf(source.length, MAX_BOUND_TEXT_LENGTH))
         val spans = mutableListOf<RenderSpan>()
         var templateStart = 0
 
@@ -111,16 +155,18 @@ private class PlaceholderReplacer(
         }
 
         var start = 0
-        for (match in pattern.findAll(source)) {
-            text.append(source, start, match.range.first)
+        while (matches.hasNext()) {
+            val match = matches.next()
+            consumeExpansion()
+            appendBounded(text, source, start, match.range.first)
             val replacement = bind(match)
             if (replacement.renderer == RenderReplacement.Template) {
-                text.append(replacement.text)
+                appendBounded(text, replacement.text)
             } else {
                 // Even an empty substitution separates the authored text on either side.
                 finishTemplateRange()
                 val replacementStart = text.length
-                text.append(replacement.text)
+                appendBounded(text, replacement.text)
                 if (replacementStart < text.length) {
                     replacement.renderer?.let {
                         spans.add(RenderSpan(replacementStart until text.length, it))
@@ -130,7 +176,7 @@ private class PlaceholderReplacer(
             }
             start = match.range.last + 1
         }
-        text.append(source, start, source.length)
+        appendBounded(text, source, start, source.length)
         finishTemplateRange()
         return BindData.Value.fromBoundText(text.toString(), spans)
     }
@@ -151,21 +197,33 @@ private class PlaceholderReplacer(
     }
 
     private fun bindCatalogOptions(options: String): Replacement {
+        // Account for unresolvedText ("%^$options^%") before expanding any options.
+        consumeExpandedChars(options.length + 4)
+        val optionList = splitCatalogOptions(options)
+        if (optionList.size > MAX_PLACEHOLDER_EXPANSIONS) {
+            throw PlaceholderBudgetExceededException()
+        }
         val keys = mutableListOf<String>()
         val fallbacks = mutableListOf<RenderContent>()
-        val rawText = splitCatalogOptions(options).joinToString("|", prefix = "%^", postfix = "^%") { option ->
+        val rawText = StringBuilder(minOf(options.length + 4, MAX_BOUND_TEXT_LENGTH))
+        appendBounded(rawText, "%^")
+        optionList.forEachIndexed { index, option ->
+            if (index > 0) {
+                appendBounded(rawText, "|")
+            }
             val key = option.trim()
             if (catalogRuntimeKeyRegex.matches(key)) {
                 val resolvedKey = resolveCatalogRuntimeKey(key)
                 if (resolvedKey != null) keys.add(resolvedKey)
-                option
+                appendBounded(rawText, option)
             } else {
                 val (text, fallback) = bindCatalogFallback(option)
                 if (fallback != null) fallbacks.add(fallback)
-                text
+                appendBounded(rawText, text)
             }
         }
-        return Replacement(rawText, RenderReplacement.CatalogDefault(keys, fallbacks, "%^$options^%"))
+        appendBounded(rawText, "^%")
+        return Replacement(rawText.toString(), RenderReplacement.CatalogDefault(keys, fallbacks, "%^$options^%"))
     }
 
     private fun resolveCatalogRuntimeKey(key: String): String? {
@@ -194,10 +252,15 @@ private class PlaceholderReplacer(
         val isBareLookup = bareAuthoredKeyRegex.matches(key) && isSupportedLookup(key)
         val source = if (isBareLookup) "%^$key^%" else option
         var resolved = true
+        val expandedBefore = expandedChars
         val fallback = bindTemplate(source, nestedTemplateRegex) {
             val replacement = reduceOrNull(it.value, nestedCatalogOption = true)
             if (replacement == null) resolved = false
             replacement ?: Replacement(it.value)
+        }
+        if (resolved && expandedChars == expandedBefore) {
+            // Literal fallback with no nested matches still retains its text in RenderContent.
+            consumeExpandedChars(fallback.text.length)
         }
         val text = if (isBareLookup) option else fallback.text
         return text to fallback.renderContent.takeIf { resolved }

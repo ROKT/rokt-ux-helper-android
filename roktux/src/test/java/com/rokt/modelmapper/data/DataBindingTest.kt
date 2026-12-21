@@ -15,6 +15,7 @@ import com.rokt.modelmapper.uimodel.OfferImageModel
 import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.ResponseOptionModel
 import com.rokt.modelmapper.uimodel.TransactionData
+import com.rokt.modelmapper.utils.MAX_RENDERED_TEXT_LENGTH
 import io.mockk.every
 import io.mockk.mockk
 import junit.framework.TestCase.assertTrue
@@ -661,6 +662,101 @@ class DataBindingImplTest : MockkUnitTest() {
 
         // Assert
         assertEquals(mapOf(0 to otherImage, 1 to image), result)
+    }
+
+    @Test
+    fun `when bind value expands placeholders beyond MAX_BOUND_TEXT_LENGTH, it fails closed to Undefined`() {
+        val largeCopy = "a".repeat(20_000)
+        val largeOffer: OfferModel = mockk(relaxed = true) {
+            every { creative } returns mockk(relaxed = true) {
+                every { copy } returns persistentMapOf("big" to largeCopy)
+            }
+        }
+        val template = "%^DATA.creativeCopy.big^%".repeat(10)
+
+        val result = dataBinding.bindValue(template, offerModel = largeOffer)
+
+        assertThat(result, instanceOf(BindData.Undefined::class.java))
+    }
+
+    @Test
+    fun `when bind value expands placeholders up to MAX_BOUND_TEXT_LENGTH, it succeeds`() {
+        val exactCopy = "a".repeat(MAX_BOUND_TEXT_LENGTH)
+        val exactOffer: OfferModel = mockk(relaxed = true) {
+            every { creative } returns mockk(relaxed = true) {
+                every { copy } returns persistentMapOf("exact" to exactCopy)
+            }
+        }
+
+        val result = dataBinding.bindValue("%^DATA.creativeCopy.exact^%", offerModel = exactOffer)
+
+        assertThat(result, instanceOf(BindData.Value::class.java))
+        assertEquals(exactCopy, (result as BindData.Value).text)
+    }
+
+    @Test
+    fun `when bind value exceeds MAX_PLACEHOLDER_EXPANSIONS, it fails closed to Undefined`() {
+        val shortOffer: OfferModel = mockk(relaxed = true) {
+            every { creative } returns mockk(relaxed = true) {
+                every { copy } returns persistentMapOf("x" to "1")
+            }
+        }
+
+        val atLimit = dataBinding.bindValue(
+            "%^DATA.creativeCopy.x^%".repeat(MAX_PLACEHOLDER_EXPANSIONS),
+            offerModel = shortOffer,
+        )
+        val overLimit = dataBinding.bindValue(
+            "%^DATA.creativeCopy.x^%".repeat(MAX_PLACEHOLDER_EXPANSIONS + 1),
+            offerModel = shortOffer,
+        )
+
+        assertThat(atLimit, instanceOf(BindData.Value::class.java))
+        assertEquals("1".repeat(MAX_PLACEHOLDER_EXPANSIONS), (atLimit as BindData.Value).text)
+        assertThat(overLimit, instanceOf(BindData.Undefined::class.java))
+    }
+
+    @Test
+    fun `when bindCatalogOptions multiplies fallbacks beyond the expansion budget, it fails closed to Undefined`() {
+        val largeCopy = "a".repeat(50_000)
+        val largeOffer: OfferModel = mockk(relaxed = true) {
+            every { creative } returns mockk(relaxed = true) {
+                every { copy } returns persistentMapOf("big" to largeCopy)
+            }
+        }
+        // Bare lookups keep rawText short while each retained fallback RenderContent holds largeCopy.
+        val fallbacks = (1..6).joinToString("|") { "DATA.creativeCopy.big" }
+        val template = "%^DATA.catalogRuntime.label|$fallbacks^%"
+
+        val result = dataBinding.bindValue(template, offerModel = largeOffer)
+
+        assertThat(result, instanceOf(BindData.Undefined::class.java))
+    }
+
+    @Test
+    fun `when bindCatalogOptions has too many options, it fails closed to Undefined`() {
+        val options = (1..MAX_PLACEHOLDER_EXPANSIONS).joinToString("|") { "fallback$it" }
+        val template = "%^DATA.catalogRuntime.label|$options^%"
+
+        val result = dataBinding.bindValue(template, offerModel = offer)
+
+        assertThat(result, instanceOf(BindData.Undefined::class.java))
+    }
+
+    @Test
+    fun `when RenderContent expands repeated catalog runtime placeholders, rendered output is capped`() {
+        val template = "%^DATA.catalogRuntime.label^%".repeat(20)
+        val bound = dataBinding.bindValue(template, offerModel = offer) as BindData.Value
+        val largeRuntimeValue = "b".repeat(10_000)
+
+        val rendered = bound.render(
+            richText = false,
+            catalogValue = { if (it == "label") largeRuntimeValue else null },
+            resolve = { it },
+        )
+
+        assertEquals(MAX_RENDERED_TEXT_LENGTH, rendered.length)
+        assertEquals("b".repeat(MAX_RENDERED_TEXT_LENGTH), rendered)
     }
 
     @Test

@@ -1,9 +1,11 @@
 package com.rokt.modelmapper.data
 
 import com.rokt.modelmapper.utils.CURRENT_POSITION_PLACEHOLDER
+import com.rokt.modelmapper.utils.MAX_RENDERED_TEXT_LENGTH
 import com.rokt.modelmapper.utils.TOTAL_OFFERS_PLACEHOLDER
 import com.rokt.modelmapper.utils.asRenderedText
 import com.rokt.modelmapper.utils.toRichTextAnchorTag
+import com.rokt.modelmapper.utils.trimIncompleteTrailingHtmlTag
 
 internal const val DATA_CATALOG_RUNTIME_PREFIX = "DATA.catalogRuntime."
 
@@ -96,54 +98,86 @@ internal class RenderContent(private val text: String, spans: List<RenderSpan>) 
         requireCatalogValues: Boolean,
     ): String? {
         if (spans.isEmpty()) return text
-        return buildString(text.length) {
+        var truncated = false
+        val rendered = buildString(minOf(text.length, MAX_RENDERED_TEXT_LENGTH)) {
+            fun appendCapped(value: CharSequence, start: Int = 0, end: Int = value.length): Boolean {
+                val count = end - start
+                if (count <= 0) return true
+                val remaining = MAX_RENDERED_TEXT_LENGTH - length
+                if (remaining <= 0) {
+                    truncated = true
+                    return false
+                }
+                if (count <= remaining) {
+                    append(value, start, end)
+                    return true
+                }
+                val cut = start + remaining
+                val safeCut = if (cut > start && value[cut - 1].isHighSurrogate()) cut - 1 else cut
+                append(value, start, safeCut)
+                truncated = true
+                return false
+            }
+
             var start = 0
             for ((range, replacement) in spans) {
-                append(text, start, range.first)
-                when (replacement) {
-                    RenderReplacement.Template -> append(resolve(text.substring(range)))
+                if (!appendCapped(text, start, range.first)) {
+                    start = text.length
+                    break
+                }
+                val fits = when (replacement) {
+                    RenderReplacement.Template -> appendCapped(resolve(text.substring(range)))
 
                     RenderReplacement.Text -> {
-                        append(text.substring(range).asRenderedText(richText))
+                        appendCapped(text.substring(range).asRenderedText(richText))
                     }
 
                     is RenderReplacement.Anchor -> if (richText) {
-                        append(replacement.link.toRichTextAnchorTag())
+                        appendCapped(replacement.link.toRichTextAnchorTag())
                     } else {
-                        append(text, range.first, range.last + 1)
+                        appendCapped(text, range.first, range.last + 1)
                     }
 
                     is RenderReplacement.CatalogDefault -> {
                         val runtime = replacement.keys.firstNotNullOfOrNull(catalogValue)
                         if (runtime != null) {
-                            append(runtime.asRenderedText(richText))
+                            appendCapped(runtime.asRenderedText(richText))
                         } else {
                             var hasBlankFallback = false
                             val fallback = replacement.fallbacks.asReversed().firstNotNullOfOrNull {
-                                val rendered = it.renderOrNull(
+                                val fallbackRendered = it.renderOrNull(
                                     richText,
                                     catalogValue,
                                     resolve,
                                     requireCatalogValues = true,
                                 )
-                                val trimmed = rendered?.trim()
+                                val trimmed = fallbackRendered?.trim()
                                 if (trimmed == "") {
                                     hasBlankFallback = true
                                 }
                                 trimmed?.takeIf(String::isNotEmpty)
                             }
                             if (fallback != null) {
-                                append(fallback)
+                                appendCapped(fallback)
                             } else if (!hasBlankFallback) {
                                 if (requireCatalogValues) return null
-                                append(replacement.unresolvedText.asRenderedText(richText))
+                                appendCapped(replacement.unresolvedText.asRenderedText(richText))
+                            } else {
+                                true
                             }
                         }
                     }
                 }
                 start = range.last + 1
+                if (!fits) {
+                    start = text.length
+                    break
+                }
             }
-            append(text, start, text.length)
+            if (start < text.length) {
+                appendCapped(text, start, text.length)
+            }
         }
+        return if (truncated && richText) trimIncompleteTrailingHtmlTag(rendered) else rendered
     }
 }

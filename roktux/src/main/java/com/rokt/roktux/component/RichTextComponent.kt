@@ -44,6 +44,7 @@ import androidx.core.text.getSpans
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.TextUiTransform
 import com.rokt.modelmapper.utils.MAX_TEXT_FONT_SIZE_SP
+import com.rokt.modelmapper.utils.boundRenderedRichText
 import com.rokt.modelmapper.utils.boundTextFontSize
 import com.rokt.roktux.component.button.LocalIsButtonContent
 import com.rokt.roktux.utils.getRichTextValue
@@ -63,7 +64,7 @@ internal class RichTextParseCache {
     private val entries = LruCache<String, ParsedRichText>(MAX_CACHED_RICH_TEXT_ENTRIES)
 
     fun getOrParse(html: String, parseHtml: (String) -> Spanned): ParsedRichText {
-        // The limit applies only to caching; longer text is still rendered in full.
+        // The cache limit is below MAX_RENDERED_TEXT_LENGTH; longer text up to the cap parses uncached.
         if (html.length > MAX_CACHED_RICH_TEXT_LENGTH) return ParsedRichText(parseHtml(html))
         return entries[html] ?: ParsedRichText(parseHtml(html)).also { entries.put(html, it) }
     }
@@ -82,7 +83,8 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        val value = model.value.getRichTextValue(offerState, offerState.viewableItems) ?: return
+        val value = model.value.getRichTextValue(offerState, offerState.viewableItems)?.let(::boundRenderedRichText)
+            ?: return
         val textStyleUiState = modifierFactory.createTextStyle(
             text = value,
             textStyles = model.textStyles,
@@ -192,10 +194,11 @@ internal fun rememberRichTextContent(
     preparedContent: ParsedRichText? = null,
     onClick: (url: String) -> Unit,
 ): AnnotatedString {
+    val boundedHtml = boundRenderedRichText(html)
     val currentOnClick = rememberUpdatedState(onClick)
     val parseCache = LocalRichTextParseCache.current
-    val parsed = remember(html, parseHtml, preparedContent, parseCache) {
-        preparedContent ?: parseCache?.getOrParse(html, parseHtml) ?: ParsedRichText(parseHtml(html))
+    val parsed = remember(boundedHtml, parseHtml, preparedContent, parseCache) {
+        preparedContent ?: parseCache?.getOrParse(boundedHtml, parseHtml) ?: ParsedRichText(parseHtml(boundedHtml))
     }
     val locale = if (textTransform == TextUiTransform.Capitalize || linkTextTransform == TextUiTransform.Capitalize) {
         currentCapitalizationLocale()
@@ -222,10 +225,11 @@ private fun currentCapitalizationLocale(): Locale {
 private fun processLocale(): Locale = Locale.getDefault()
 
 internal fun parseRichTextHtml(html: String): Spanned {
-    plainRichText(html)?.let { return it }
-    simpleEmphasisRichText(html)?.let { return it }
-    simpleLinkRichText(html)?.let { return it }
-    return HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT)
+    val boundedHtml = boundRenderedRichText(html)
+    plainRichText(boundedHtml)?.let { return it }
+    simpleEmphasisRichText(boundedHtml)?.let { return it }
+    simpleLinkRichText(boundedHtml)?.let { return it }
+    return HtmlCompat.fromHtml(boundedHtml, HtmlCompat.FROM_HTML_MODE_COMPACT)
 }
 
 internal fun plainRichText(html: String): Spanned? {

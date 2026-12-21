@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.utils.boundRenderedText
 import com.rokt.roktux.utils.getValue
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
@@ -22,7 +23,7 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        val value = model.value.getValue(offerState, offerState.viewableItems) ?: return
+        val value = model.value.getValue(offerState, offerState.viewableItems)?.let(::boundRenderedText) ?: return
         val textStyleUiState = modifierFactory.createTextStyle(
             text = value,
             textStyles = model.textStyles,
@@ -33,11 +34,12 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
             offerState = offerState,
             onEventSent = onEventSent,
         )
-        if (value.isNotEmpty()) {
-            val hasReadableContent = textStyleUiState.value.isNotBlank()
+        val renderedText = boundRenderedText(textStyleUiState.value)
+        if (renderedText.isNotEmpty()) {
+            val hasReadableContent = renderedText.isNotBlank()
             if (hasReadableContent) ReportReadableContentToGroup()
             Text(
-                text = textStyleUiState.value,
+                text = renderedText,
                 style = textStyleUiState.textStyle,
                 modifier = modifierFactory
                     .createModifier(

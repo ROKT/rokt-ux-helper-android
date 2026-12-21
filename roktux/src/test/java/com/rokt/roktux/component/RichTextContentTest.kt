@@ -27,6 +27,7 @@ import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.OpenLinks
 import com.rokt.modelmapper.uimodel.TextUiTransform
 import com.rokt.modelmapper.utils.CURRENT_POSITION_PLACEHOLDER
+import com.rokt.modelmapper.utils.MAX_RENDERED_TEXT_LENGTH
 import com.rokt.roktux.utils.getRichTextValue
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.persistentListOf
@@ -1166,6 +1167,42 @@ class RichTextContentTest {
             Locale.setDefault(Locale.Category.DISPLAY, originalDisplayLocale)
             Locale.setDefault(Locale.Category.FORMAT, originalFormatLocale)
         }
+    }
+
+    @Test
+    fun `parseRichTextHtml caps oversized HTML at MAX_RENDERED_TEXT_LENGTH`() {
+        val oversized = "<b>" + "a".repeat(MAX_RENDERED_TEXT_LENGTH + 2_000) + "</b>"
+
+        val parsed = parseRichTextHtml(oversized)
+
+        assertTrue(parsed.length <= MAX_RENDERED_TEXT_LENGTH)
+    }
+
+    @Test
+    fun `rememberRichTextContent caps oversized HTML before invoking parseHtml`() {
+        val oversized = "<b>" + "a".repeat(MAX_RENDERED_TEXT_LENGTH + 2_000) + "</b>"
+        var observedLength = -1
+        var rendered: AnnotatedString? = null
+
+        composeTestRule.setContent {
+            val content = rememberRichTextContent(
+                html = oversized,
+                fontSize = 16.sp,
+                urlSpanStyle = SpanStyle(color = Color.Blue),
+                textTransform = TextUiTransform.None,
+                linkTextTransform = TextUiTransform.None,
+                parseHtml = { input ->
+                    observedLength = input.length
+                    parseRichTextHtml(input)
+                },
+                onClick = {},
+            )
+            SideEffect { rendered = content }
+        }
+        composeTestRule.waitForIdle()
+
+        assertTrue(observedLength in 1..MAX_RENDERED_TEXT_LENGTH)
+        assertTrue(requireNotNull(rendered).length <= MAX_RENDERED_TEXT_LENGTH)
     }
 
     private fun AnnotatedString.assertBoldItalicRange(start: Int, end: Int) {

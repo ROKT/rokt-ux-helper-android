@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.semantics
 import com.rokt.modelmapper.data.BindData
 import com.rokt.modelmapper.data.BindState
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.utils.boundRenderedText
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlin.math.ceil
@@ -62,7 +63,10 @@ internal class ProgressIndicatorComponent(
                         }
                     }
 
-                    is BindData.Value -> List(totalPages) { indicatorText.text }
+                    is BindData.Value -> {
+                        val bounded = boundRenderedText(indicatorText.text)
+                        List(totalPages) { bounded }
+                    }
 
                     is BindData.Undefined -> null
                 }
@@ -172,8 +176,9 @@ internal class ProgressIndicatorComponent(
                     offerState = offerState,
                     onEventSent = onEventSent,
                 )
+                val renderedText = boundRenderedText(textStyleUiState.value)
                 Text(
-                    text = textStyleUiState.value,
+                    text = renderedText,
                     style = textStyleUiState.textStyle,
                     maxLines = boundedTextMaxLines(
                         requestedLineLimit = Int.MAX_VALUE,

@@ -1,8 +1,11 @@
 package com.rokt.modelmapper.mappers
 
+import com.rokt.modelmapper.utils.MAX_RENDERED_TEXT_LENGTH
 import com.rokt.modelmapper.utils.MAX_TEXT_FONT_SIZE_SP
 import com.rokt.modelmapper.utils.MAX_TEXT_LETTER_SPACING_SP
 import com.rokt.modelmapper.utils.MAX_TEXT_LINE_HEIGHT_SP
+import com.rokt.modelmapper.utils.boundRenderedRichText
+import com.rokt.modelmapper.utils.boundRenderedText
 import com.rokt.modelmapper.utils.boundTextFontSize
 import com.rokt.modelmapper.utils.boundTextLetterSpacing
 import com.rokt.modelmapper.utils.boundTextLineHeight
@@ -97,5 +100,27 @@ class TextStyleMapperBoundsTest {
         assertThat(boundTextFontSize(0f)).isEqualTo(0f)
         assertThat(boundTextLineHeight(0f)).isEqualTo(0f)
         assertThat(boundTextLetterSpacing(0f)).isEqualTo(0f)
+    }
+
+    @Test
+    fun `boundRenderedText keeps text within limit and caps oversized text without splitting surrogate pairs`() {
+        val short = "Hello"
+        assertThat(boundRenderedText(short)).isSameAs(short)
+
+        val emoji = "\uD83D\uDE00"
+        val withTrailingSurrogate = "a".repeat(9) + emoji + "b".repeat(5)
+        assertThat(boundRenderedText(withTrailingSurrogate, maxLength = 10)).isEqualTo("a".repeat(9))
+
+        val oversized = "x".repeat(MAX_RENDERED_TEXT_LENGTH + 500)
+        assertThat(boundRenderedText(oversized).length).isEqualTo(MAX_RENDERED_TEXT_LENGTH)
+    }
+
+    @Test
+    fun `boundRenderedRichText caps oversized HTML and trims an incomplete trailing tag`() {
+        val short = "<b>Hello</b>"
+        assertThat(boundRenderedRichText(short)).isSameAs(short)
+
+        val htmlWithTagAtCut = "<b>" + "a".repeat(10) + "</b><a href=\"https://example.com\">link</a>"
+        assertThat(boundRenderedRichText(htmlWithTagAtCut, maxLength = 25)).isEqualTo("<b>" + "a".repeat(10) + "</b>")
     }
 }
