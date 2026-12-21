@@ -34,6 +34,7 @@ import java.util.Locale
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
+import kotlin.math.abs
 import kotlin.math.ceil
 
 /** Thrown when a foreground image exceeds the experience decoded-byte allowance. */
@@ -282,6 +283,7 @@ internal class BudgetedForegroundDecoder(
         val altWidth: Double? = null,
         val altHeight: Double? = null,
         val hasUnparsed: Boolean,
+        val hasAmbiguousSizing: Boolean = false,
     )
 
     internal companion object {
@@ -359,6 +361,28 @@ internal class BudgetedForegroundDecoder(
             val peek = source.peek()
             val normalized = normalizeSvgPrefixForSniff(mimeType, peek) ?: return false
             return normalized !== peek && isSvg(null, normalized)
+        }
+
+        internal fun peekSvgIntrinsicSizePx(
+            mimeType: String?,
+            source: BufferedSource,
+            preferViewBox: Boolean = false,
+        ): Pair<Int, Int>? {
+            if (!isSvg(mimeType, source) || !hasSafeSvgMimeCharset(mimeType)) return null
+            val rootTag = readRootSvgTag(source, verifySingleRoot = false)
+            val dims = parseSvgDimensions(rootTag)
+            if (!rootTag.isComplete || dims.hasUnparsed) return null
+            if (!preferViewBox && dims.hasAmbiguousSizing) return null
+            val width = dims.width ?: return null
+            val height = dims.height ?: return null
+            if (!width.isFinite() || width <= 0.0 || width > Int.MAX_VALUE.toDouble()) return null
+            if (!height.isFinite() || height <= 0.0 || height > Int.MAX_VALUE.toDouble()) return null
+            return ceil(width).toInt().coerceAtLeast(1) to ceil(height).toInt().coerceAtLeast(1)
+        }
+
+        internal fun peekSvgIntrinsicMaxEdgePx(mimeType: String?, source: BufferedSource): Int {
+            val (width, height) = peekSvgIntrinsicSizePx(mimeType, source) ?: return 0
+            return maxOf(width, height)
         }
 
         internal fun wrapWithStreamingSvgPrologGuard(result: SourceFetchResult): GuardedSvgResult {
@@ -3145,12 +3169,16 @@ internal class BudgetedForegroundDecoder(
                 val viewBoxDims = parseViewBoxAttribute(rawViewBox)
                     ?: return SvgParsedDimensions(null, null, hasUnparsed = true)
                 val usableAlt = !unparsedW && !unparsedH && width != null && height != null
+                val widthDisagrees = width != null && !svgDimensionMatchesViewBox(width, viewBoxDims.first)
+                val heightDisagrees = height != null && !svgDimensionMatchesViewBox(height, viewBoxDims.second)
+                val hasAmbiguousSizing = unparsedW || unparsedH || widthDisagrees || heightDisagrees
                 return SvgParsedDimensions(
                     width = viewBoxDims.first,
                     height = viewBoxDims.second,
                     altWidth = if (usableAlt) width else null,
                     altHeight = if (usableAlt) height else null,
                     hasUnparsed = false,
+                    hasAmbiguousSizing = hasAmbiguousSizing,
                 )
             }
             return SvgParsedDimensions(
@@ -3186,6 +3214,12 @@ internal class BudgetedForegroundDecoder(
                 val local = name.substring(colon + 1)
                 local == "viewBox" || local == "width" || local == "height"
             }
+        }
+
+        private fun svgDimensionMatchesViewBox(attrPx: Double, viewBoxPx: Double): Boolean {
+            if (attrPx.toFloat() == viewBoxPx.toFloat()) return true
+            val tolerance = maxOf(1e-4, maxOf(attrPx, viewBoxPx) * 1e-6)
+            return abs(attrPx - viewBoxPx) <= tolerance
         }
 
         private fun parseViewBoxAttribute(raw: String): Pair<Double, Double>? {

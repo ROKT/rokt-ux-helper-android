@@ -29,7 +29,12 @@ internal class BackgroundImageMemory(
     private val maxReloadBytes: Long = LAYOUT_RELOAD_BYTES,
     private val reloadDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
-    internal data class Rendition(val bitmap: Bitmap, val intrinsicSize: IntSize, val shareable: Boolean = true)
+    internal data class Rendition(
+        val bitmap: Bitmap,
+        val intrinsicSize: IntSize,
+        val shareable: Boolean = true,
+        val subsampled: Boolean = false,
+    )
 
     internal class EncodedRendition(val bytes: ByteArray, val intrinsicSize: IntSize)
 
@@ -54,9 +59,13 @@ internal class BackgroundImageMemory(
     private var nextReloadWriteId = 0L
     private val activeReloadWrites = mutableMapOf<String, Long>()
     private var available = maxBytes
+    private var inFlightReservedBytes = 0L
     private val changes = MutableStateFlow(0L)
     private val loading = mutableSetOf<String>()
     private var attachedNodes = 0
+
+    internal val currentReservedBytes: Long
+        get() = inFlightReservedBytes
 
     fun attachNode() {
         attachedNodes++
@@ -74,8 +83,24 @@ internal class BackgroundImageMemory(
         allowSubsampling: Boolean = false,
         onUpdate: (() -> Unit)? = null,
         decode: suspend () -> Rendition?,
+    ): RetainedBitmap? = acquire(
+        url = url,
+        allowSubsampling = allowSubsampling,
+        estimatedDecodeBytes = 0L,
+        onUpdate = onUpdate,
+    ) { _ -> decode() }
+
+    suspend fun acquire(
+        url: String,
+        allowSubsampling: Boolean = false,
+        estimatedDecodeBytes: Long,
+        onUpdate: (() -> Unit)? = null,
+        decode: suspend (decodeBudgetBytes: Long) -> Rendition?,
     ): RetainedBitmap? {
-        var required = if (allowSubsampling) 4L else 1L
+        val requestedReservation = estimatedDecodeBytes.coerceAtLeast(0L)
+        if (!allowSubsampling && requestedReservation > maxBytes) return null
+        val boundedReservation = requestedReservation.coerceAtMost(maxBytes)
+        var required = if (allowSubsampling) 4L else maxOf(1L, boundedReservation)
         while (true) {
             currentCoroutineContext().ensureActive()
             entries[url]?.let { return retain(url, it, onUpdate) }
@@ -86,14 +111,34 @@ internal class BackgroundImageMemory(
                 active.add(it)
                 return retain(url, it, onUpdate)
             }
-            if (canLoad(url, required, allowSubsampling)) {
+            if (canLoad(url, required, allowSubsampling, boundedReservation)) {
                 loading.add(url)
+                var reserved = 0L
                 try {
-                    val decoded = decode() ?: return null
+                    if (boundedReservation > 0L) {
+                        if (allowSubsampling && boundedReservation > available) {
+                            reclaimForSubsampling()
+                        }
+                        reserved = when {
+                            available >= boundedReservation -> boundedReservation
+                            allowSubsampling && available >= 4L -> available
+                            else -> return null
+                        }
+                        available -= reserved
+                        inFlightReservedBytes += reserved
+                        trimIdle()
+                    }
+                    val decodeBudget = if (reserved > 0L) reserved else maxBytes
+                    val decoded = decode(decodeBudget) ?: return null
                     currentCoroutineContext().ensureActive()
+                    if (reserved > 0L) {
+                        available += reserved
+                        inFlightReservedBytes -= reserved
+                        reserved = 0L
+                    }
                     val originalBytes = decoded.bitmap.allocationByteCount.toLong()
                     if (originalBytes !in 1..maxBytes) return null
-                    required = if (allowSubsampling) 4L else originalBytes
+                    required = if (allowSubsampling) 4L else maxOf(originalBytes, boundedReservation)
                     if (allowSubsampling && originalBytes > available && !reclaimForSubsampling()) return null
                     val bitmap = when {
                         originalBytes <= available -> decoded.bitmap
@@ -105,31 +150,43 @@ internal class BackgroundImageMemory(
                         if (bytes > available) return null
                         available -= bytes
                         trimIdle()
-                        val subsampled = bitmap !== decoded.bitmap
+                        val subsampled = decoded.subsampled || bitmap !== decoded.bitmap
                         val entry = Entry(bitmap.asImageBitmap(), decoded.intrinsicSize, bytes, subsampled = subsampled)
                         active.add(entry)
                         if (decoded.shareable) entries[url] = entry
                         return retain(url, entry, onUpdate)
                     }
                 } finally {
+                    if (reserved > 0L) {
+                        available += reserved
+                        inFlightReservedBytes -= reserved
+                        reserved = 0L
+                    }
                     loading.remove(url)
                     changes.value++
                 }
                 // A rendition that didn't fit must leave scope before waiting for capacity.
             }
-            changes.first { url in entries || url in idle || canLoad(url, required, allowSubsampling) }
+            changes.first {
+                url in entries || url in idle || canLoad(url, required, allowSubsampling, boundedReservation)
+            }
         }
+    }
+
+    private fun fairShare(additionalSlots: Int): Long {
+        val totalSlots = (active.size + loading.size + additionalSlots).toLong().coerceAtLeast(1L)
+        return (maxBytes / totalSlots).coerceAtLeast(4L)
     }
 
     private fun canReclaimForSubsampling(): Boolean {
         if (active.isEmpty()) return false
-        val fairShare = (maxBytes / (active.size + 1).toLong()).coerceAtLeast(4L)
+        val fairShare = fairShare(additionalSlots = 1)
         return active.any { it.bytes > fairShare }
     }
 
     private fun reclaimForSubsampling(): Boolean {
         if (active.isEmpty()) return true
-        val fairShare = (maxBytes / (active.size + 1).toLong()).coerceAtLeast(4L)
+        val fairShare = fairShare(additionalSlots = 0)
         if (available >= fairShare) return true
         var freed = 0L
         var oom = false
@@ -154,8 +211,14 @@ internal class BackgroundImageMemory(
         return !oom || freed > 0L
     }
 
-    private fun canLoad(url: String, required: Long, allowSubsampling: Boolean): Boolean {
+    private fun canLoad(
+        url: String,
+        required: Long,
+        allowSubsampling: Boolean,
+        boundedReservation: Long = 0L,
+    ): Boolean {
         if (url in loading || loading.size >= PARALLEL_BACKGROUND_LOADS) return false
+        if (boundedReservation > 0L && available < boundedReservation && inFlightReservedBytes > 0L) return false
         return available >= required || (allowSubsampling && canReclaimForSubsampling())
     }
 
@@ -394,13 +457,47 @@ internal fun encodeBackgroundReload(
     }
 }
 
-internal fun decodeBackgroundReload(encoded: BackgroundImageMemory.EncodedRendition): Bitmap? = try {
-    val options = BitmapFactory.Options().apply {
-        inPreferredConfig = Bitmap.Config.ARGB_8888
+internal fun decodeBackgroundReload(
+    encoded: BackgroundImageMemory.EncodedRendition,
+    maxBytes: Long = Long.MAX_VALUE,
+): Bitmap? = try {
+    if (maxBytes < 4L) {
+        null
+    } else {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(encoded.bytes, 0, encoded.bytes.size, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (width <= 0 || height <= 0) {
+            null
+        } else {
+            val options = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inSampleSize = calculateReloadSampleSize(width, height, maxBytes)
+            }
+            BitmapFactory.decodeByteArray(encoded.bytes, 0, encoded.bytes.size, options)
+        }
     }
-    BitmapFactory.decodeByteArray(encoded.bytes, 0, encoded.bytes.size, options)
 } catch (_: OutOfMemoryError) {
     null
+}
+
+internal fun calculateReloadSampleSize(width: Int, height: Int, maxBytes: Long): Int {
+    if (width <= 0 || height <= 0 || maxBytes <= 0L) return 1
+    var sampleSize = 1
+    while (sampleSize <= Int.MAX_VALUE / 2) {
+        val sampledWidth = (width.toLong() + sampleSize - 1L) / sampleSize
+        val sampledHeight = (height.toLong() + sampleSize - 1L) / sampleSize
+        val maxPixels = maxBytes / 4L
+        if (sampledWidth <= maxPixels / sampledHeight.coerceAtLeast(1L)) {
+            return sampleSize
+        }
+        if (sampledWidth <= 1L && sampledHeight <= 1L) {
+            return sampleSize
+        }
+        sampleSize *= 2
+    }
+    return sampleSize
 }
 
 private fun scaleReloadBitmap(source: Bitmap, width: Int, height: Int): Bitmap? = try {

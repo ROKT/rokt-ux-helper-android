@@ -3,6 +3,7 @@ package com.rokt.roktux.imagehandler
 import android.content.Context
 import androidx.compose.runtime.Immutable
 import coil3.ImageLoader
+import coil3.decode.DecodeResult
 import coil3.decode.Decoder
 import coil3.fetch.SourceFetchResult
 import coil3.intercept.Interceptor
@@ -96,11 +97,18 @@ private class SafeDelegatingDecoderFactory(private val delegateFactory: Decoder.
     }
 }
 
-internal class SafeSvgDecoderFactory(private val delegate: Decoder.Factory = SvgDecoder.Factory()) : Decoder.Factory {
+internal interface ViewBoxSizedSvgDecoder : Decoder
+
+internal class SafeSvgDecoderFactory(
+    private val delegate: Decoder.Factory,
+    private val usesViewBoxIntrinsicSize: Boolean = false,
+) : Decoder.Factory {
+    constructor() : this(delegate = SvgDecoder.Factory(), usesViewBoxIntrinsicSize = true)
+
     override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
         val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
         val delegateDecoder = delegate.create(guarded.fetchResult, options, imageLoader) ?: return null
-        return Decoder {
+        val decodeBlock: suspend () -> DecodeResult? = {
             val verdict = BudgetedForegroundDecoder.inspectSvgPrologPrefix(
                 guarded.fetchResult.mimeType,
                 guarded.fetchResult.source.source(),
@@ -120,6 +128,13 @@ internal class SafeSvgDecoderFactory(private val delegate: Decoder.Factory = Svg
                 throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
             }
             decoded
+        }
+        return if (usesViewBoxIntrinsicSize) {
+            object : ViewBoxSizedSvgDecoder {
+                override suspend fun decode(): DecodeResult? = decodeBlock()
+            }
+        } else {
+            Decoder { decodeBlock() }
         }
     }
 }

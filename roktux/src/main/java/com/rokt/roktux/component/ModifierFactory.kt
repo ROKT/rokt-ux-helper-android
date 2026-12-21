@@ -124,6 +124,7 @@ import coil3.request.SuccessResult
 import coil3.request.bitmapConfig
 import coil3.request.maxBitmapSize
 import coil3.size.Dimension
+import coil3.size.Precision
 import com.rokt.modelmapper.mappers.boundSpacingDp
 import com.rokt.modelmapper.mappers.transformSize
 import com.rokt.modelmapper.uimodel.ArrangementUiModel
@@ -604,7 +605,6 @@ internal class ModifierFactory {
                                 context,
                                 imageLoader,
                                 backgroundImageMemory,
-                                preserveIntrinsicSize = it.scaleType == ContentScale.None,
                             ),
                             alignment = it.position,
                             scale = it.scaleType,
@@ -710,12 +710,11 @@ internal class ModifierFactory {
         val context: Context,
         val imageLoader: ImageLoader,
         val memory: BackgroundImageMemory,
-        val preserveIntrinsicSize: Boolean,
     ) {
-        // Keep Coil's usual bound for intrinsic cropping while honoring any tighter loader ceiling.
+        // Bound background decodes directly within the rendition budget while honoring tighter loader ceilings.
         val decodeSize = clampBackgroundDecodeSize(
             configured = ImageRequest.Builder(context).defaults(imageLoader.defaults).build().maxBitmapSize,
-            fallbackEdge = if (preserveIntrinsicSize) MAX_INTRINSIC_BACKGROUND_EDGE else MAX_SCALED_BACKGROUND_EDGE,
+            fallbackEdge = BACKGROUND_RENDITION_EDGE,
         )
         val renditionKey = backgroundRenditionKey(decodeSize, url)
     }
@@ -873,24 +872,11 @@ internal class ModifierFactory {
                 } else {
                     CachePolicy.DISABLED
                 }
-                val request = buildBackgroundImageRequest(
-                    context = currentSource.context,
-                    imageLoader = currentSource.imageLoader,
-                    url = currentSource.url,
-                    maxEdgePx = if (currentSource.preserveIntrinsicSize) {
-                        MAX_INTRINSIC_BACKGROUND_EDGE
-                    } else {
-                        MAX_SCALED_BACKGROUND_EDGE
-                    },
-                ).newBuilder()
-                    .memoryCachePolicy(memoryPolicy)
-                    .maxBitmapSize(currentSource.decodeSize)
-                    .build()
-                retained = acquireRendition(currentSource, request, allowFallback = false)
+                retained = acquireRendition(currentSource, memoryPolicy, allowFallback = false)
                 if (retained == null) {
                     // Recover from a transient loader error without retrying on every draw.
                     delay(BACKGROUND_RETRY_DELAY_MS)
-                    retained = acquireRendition(currentSource, request, allowFallback = true)
+                    retained = acquireRendition(currentSource, memoryPolicy, allowFallback = true)
                 }
                 if (retained != null) invalidateDraw()
             }
@@ -898,14 +884,25 @@ internal class ModifierFactory {
 
         private suspend fun acquireRendition(
             source: BackgroundImageSource,
-            request: ImageRequest,
+            memoryPolicy: CachePolicy,
             allowFallback: Boolean,
         ): BackgroundImageMemory.RetainedBitmap? {
+            val estimatedBytes = estimateBackgroundDecodeBytes(source.decodeSize)
             return source.memory.acquire(
-                source.renditionKey,
+                url = source.renditionKey,
                 allowSubsampling = true,
+                estimatedDecodeBytes = estimatedBytes,
                 onUpdate = { if (isAttached) invalidateDraw() },
-            ) {
+            ) { decodeBudgetBytes ->
+                val effectiveDecodeSize = boundBackgroundDecodeSizeToBudget(source.decodeSize, decodeBudgetBytes)
+                val request = buildBackgroundImageRequest(
+                    context = source.context,
+                    imageLoader = source.imageLoader,
+                    url = source.url,
+                    decodeSize = effectiveDecodeSize,
+                ).newBuilder()
+                    .memoryCachePolicy(memoryPolicy)
+                    .build()
                 val result = source.imageLoader.execute(request)
                 currentCoroutineContext().ensureActive()
                 val cachePolicy = source.imageLoader.defaults.memoryCachePolicy
@@ -913,13 +910,17 @@ internal class ModifierFactory {
                     if (cachePolicy.readEnabled && cachePolicy.writeEnabled) {
                         val cached = source.memory.peekReload(source.renditionKey)
                         if (cached != null) {
-                            val restored = withContext(Dispatchers.Default) { decodeBackgroundReload(cached) }
+                            val reloadMaxBytes = minOf(decodeBudgetBytes, BACKGROUND_RENDITION_BYTES.toLong())
+                            val restored = withContext(Dispatchers.Default) {
+                                decodeBackgroundReload(cached, maxBytes = reloadMaxBytes)
+                            }
                             currentCoroutineContext().ensureActive()
-                            if (restored != null && restored.allocationByteCount in 1..BACKGROUND_RENDITION_BYTES) {
+                            if (restored != null && restored.allocationByteCount.toLong() in 1L..reloadMaxBytes) {
                                 return@acquire BackgroundImageMemory.Rendition(
                                     restored,
                                     cached.intrinsicSize,
                                     shareable = true,
+                                    subsampled = effectiveDecodeSize != source.decodeSize,
                                 )
                             }
                         }
@@ -929,8 +930,12 @@ internal class ModifierFactory {
                 val image = result.image ?: return@acquire null
                 val decodedSize = IntSize(image.width, image.height)
                 if (decodedSize.width <= 0 || decodedSize.height <= 0) return@acquire null
-                val decodeScaleFactor = if (result is SuccessResult) lookupSampledDecodeScale(result) else 1f
-                val intrinsicSize = restoredIntrinsicSize(decodedSize, decodeScaleFactor)
+                val intrinsicSize = if (result is SuccessResult) {
+                    val sampledSize = lookupSampledIntrinsicSize(result)
+                    sampledSize ?: restoredIntrinsicSize(decodedSize, lookupSampledDecodeScale(result))
+                } else {
+                    decodedSize
+                }
                 val rendition = try {
                     if (image is BitmapImage) {
                         val bitmap = image.bitmap
@@ -942,13 +947,19 @@ internal class ModifierFactory {
                             bitmap
                         }
                     } else {
-                        rasterizeBackgroundImage(image, decodedSize)
+                        rasterizeBackgroundImage(image, decodedSize, maxBytes = decodeBudgetBytes)
                     }
                 } catch (_: OutOfMemoryError) {
                     return@acquire null
                 }
                 if (rendition.allocationByteCount !in 1..BACKGROUND_RENDITION_BYTES) return@acquire null
-                if (result is SuccessResult && cachePolicy.readEnabled && cachePolicy.writeEnabled) {
+                val budgetSubsampled = effectiveDecodeSize != source.decodeSize
+                if (
+                    result is SuccessResult &&
+                    !budgetSubsampled &&
+                    cachePolicy.readEnabled &&
+                    cachePolicy.writeEnabled
+                ) {
                     val reloadBudget = source.memory.reloadBudgetFor(source.renditionKey)
                     val encoded = withContext(Dispatchers.Default) {
                         encodeBackgroundReload(rendition, intrinsicSize, reloadBudget)
@@ -962,6 +973,7 @@ internal class ModifierFactory {
                     rendition,
                     intrinsicSize,
                     shareable = result is SuccessResult && cachePolicy.readEnabled,
+                    subsampled = budgetSubsampled,
                 )
             }
         }
@@ -1893,7 +1905,8 @@ internal fun buildBackgroundImageRequest(
     context: Context,
     imageLoader: ImageLoader,
     url: String,
-    maxEdgePx: Int = MAX_INTRINSIC_BACKGROUND_EDGE,
+    maxEdgePx: Int = BACKGROUND_RENDITION_EDGE,
+    decodeSize: CoilSize? = null,
 ): ImageRequest {
     val request = buildBoundedImageRequest(
         context = context,
@@ -1901,8 +1914,14 @@ internal fun buildBackgroundImageRequest(
         url = url,
         maxEdgePx = maxEdgePx,
         allowHardware = false,
+        useOriginalSize = true,
     )
-    return request.newBuilder().bitmapConfig(Bitmap.Config.ARGB_8888).build()
+    val effectiveSize = decodeSize?.let { clampBackgroundDecodeSize(it, maxEdgePx) } ?: request.maxBitmapSize
+    return request.newBuilder()
+        .bitmapConfig(Bitmap.Config.ARGB_8888)
+        .maxBitmapSize(effectiveSize)
+        .precision(Precision.INEXACT)
+        .build()
 }
 
 private fun copySoftwareArgb8888(source: Bitmap): Bitmap? = try {
@@ -1979,16 +1998,34 @@ private fun observeWindowVisibility(observer: ViewTreeObserver, onChange: (Int) 
     return { it.removeOnWindowVisibilityChangeListener(listener) }
 }
 
-private const val BACKGROUND_RENDITION_BYTES = 8 * 1024 * 1024
-private const val BACKGROUND_RENDITION_EDGE = 1024
-private const val MAX_SCALED_BACKGROUND_EDGE = 2048
-private const val MAX_INTRINSIC_BACKGROUND_EDGE = 4096
+internal const val BACKGROUND_RENDITION_BYTES = 8 * 1024 * 1024
+internal const val BACKGROUND_RENDITION_EDGE = 1024
+
+// Peak software decode memory per pixel: 8 B/px (RGBA_F16 source) * 2 simultaneous buffers (EXIF transform).
+internal const val BACKGROUND_PEAK_DECODE_BYTES_PER_PIXEL = 16L
+private const val MAX_BACKGROUND_TEXTURE_EDGE = 2048
 private const val BACKGROUND_RETRY_DELAY_MS = 1_000L
 
 internal fun clampBackgroundDecodeSize(configured: CoilSize, fallbackEdge: Int): CoilSize = CoilSize(
     width = clampBackgroundDecodeDimension(configured.width, fallbackEdge),
     height = clampBackgroundDecodeDimension(configured.height, fallbackEdge),
 )
+
+internal fun estimateBackgroundDecodeBytes(decodeSize: CoilSize): Long {
+    val width = (decodeSize.width as? Dimension.Pixels)?.px?.toLong() ?: BACKGROUND_RENDITION_EDGE.toLong()
+    val height = (decodeSize.height as? Dimension.Pixels)?.px?.toLong() ?: BACKGROUND_RENDITION_EDGE.toLong()
+    val pixels = width.coerceAtLeast(1L) * height.coerceAtLeast(1L)
+    val maxPixels = Long.MAX_VALUE / BACKGROUND_PEAK_DECODE_BYTES_PER_PIXEL
+    return pixels.coerceAtMost(maxPixels) * BACKGROUND_PEAK_DECODE_BYTES_PER_PIXEL
+}
+
+internal fun boundBackgroundDecodeSizeToBudget(decodeSize: CoilSize, budgetBytes: Long): CoilSize {
+    val width = (decodeSize.width as? Dimension.Pixels)?.px ?: BACKGROUND_RENDITION_EDGE
+    val height = (decodeSize.height as? Dimension.Pixels)?.px ?: BACKGROUND_RENDITION_EDGE
+    val maxPixels = (budgetBytes / BACKGROUND_PEAK_DECODE_BYTES_PER_PIXEL).coerceAtLeast(1L)
+    val bounded = IntSize(width.coerceAtLeast(1), height.coerceAtLeast(1)).fitPixelBudget(maxPixels)
+    return CoilSize(bounded.width, bounded.height)
+}
 
 private fun clampBackgroundDecodeDimension(configured: Dimension, fallbackEdge: Int): Int = when (configured) {
     is Dimension.Pixels -> minOf(configured.px, fallbackEdge).coerceAtLeast(1)
@@ -2007,7 +2044,7 @@ private fun backgroundRenditionKey(decodeSize: CoilSize, url: String): String {
 
 // A thin bitmap can fit the byte budget while still exceeding a useful texture size.
 private fun exceedsBackgroundRenditionEdge(size: IntSize): Boolean =
-    maxOf(size.width, size.height) > MAX_SCALED_BACKGROUND_EDGE
+    maxOf(size.width, size.height) > MAX_BACKGROUND_TEXTURE_EDGE
 
 private fun compactBackgroundSize(size: IntSize): IntSize {
     val longestEdge = maxOf(size.width, size.height)
@@ -2018,13 +2055,18 @@ private fun compactBackgroundSize(size: IntSize): IntSize {
     )
 }
 
-internal fun rasterizeBackgroundImage(image: Image, intrinsicSize: IntSize): Bitmap {
+internal fun rasterizeBackgroundImage(
+    image: Image,
+    intrinsicSize: IntSize,
+    maxBytes: Long = BACKGROUND_RENDITION_BYTES.toLong(),
+): Bitmap {
+    val byteBudget = maxBytes.coerceIn(ARGB_BYTES_PER_PIXEL, BACKGROUND_RENDITION_BYTES.toLong())
+    val maxPixels = byteBudget / ARGB_BYTES_PER_PIXEL
     val argbPixels = intrinsicSize.width.toLong() * intrinsicSize.height
-    val size = if (exceedsBackgroundRenditionEdge(intrinsicSize) || argbPixels > BACKGROUND_RENDITION_BYTES / 4) {
-        compactBackgroundSize(intrinsicSize)
-    } else {
-        intrinsicSize
-    }
+    val maxDefaultPixels = BACKGROUND_RENDITION_BYTES / ARGB_BYTES_PER_PIXEL
+    val exceedsDefault = exceedsBackgroundRenditionEdge(intrinsicSize) || argbPixels > maxDefaultPixels
+    val baseSize = if (exceedsDefault) compactBackgroundSize(intrinsicSize) else intrinsicSize
+    val size = baseSize.fitPixelBudget(maxPixels)
     return Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888).also { bitmap ->
         val canvas = Canvas(bitmap)
         canvas.scale(size.width.toFloat() / intrinsicSize.width, size.height.toFloat() / intrinsicSize.height)
@@ -2054,7 +2096,7 @@ private fun compactBackgroundBitmap(decoded: Bitmap): Bitmap {
     return Bitmap.createScaledBitmap(decoded, width, height, true)
 }
 
-private fun restoredIntrinsicSize(decodedSize: IntSize, decodeScaleFactor: Float): IntSize {
+internal fun restoredIntrinsicSize(decodedSize: IntSize, decodeScaleFactor: Float): IntSize {
     if (!decodeScaleFactor.isFinite() || decodeScaleFactor <= 1f) return decodedSize
     return IntSize(
         width = (decodedSize.width * decodeScaleFactor).roundToInt().coerceAtLeast(1),

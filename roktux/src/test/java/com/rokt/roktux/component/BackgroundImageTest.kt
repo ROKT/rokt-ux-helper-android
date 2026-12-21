@@ -2,6 +2,7 @@ package com.rokt.roktux.component
 
 import android.graphics.Bitmap
 import android.graphics.Gainmap
+import android.graphics.drawable.ColorDrawable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -21,12 +22,28 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import coil3.BitmapImage
 import coil3.ImageLoader
+import coil3.asImage
+import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.request.bitmapConfig
+import coil3.request.maxBitmapSize
+import coil3.size.Dimension
+import coil3.size.Precision
+import coil3.size.Scale
+import com.rokt.roktux.imagehandler.BudgetedForegroundDecoder
+import com.rokt.roktux.imagehandler.OkHttpInterceptorStrategy
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,6 +51,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.util.zip.CRC32
+import java.util.zip.DeflaterOutputStream
+import coil3.size.Size as CoilSize
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], qualifiers = "mdpi")
@@ -49,6 +71,413 @@ class BackgroundImageTest {
         assertFalse(request.allowHardware)
         assertEquals(Bitmap.Config.ARGB_8888, request.bitmapConfig)
         assertEquals("https://example.com/bg.png", request.data)
+        assertEquals(CoilSize(BACKGROUND_RENDITION_EDGE, BACKGROUND_RENDITION_EDGE), request.maxBitmapSize)
+        assertEquals(CoilSize.ORIGINAL, runBlocking { request.sizeResolver.size() })
+        assertEquals(Scale.FIT, request.scale)
+        assertEquals(Precision.INEXACT, request.precision)
+        val widthPx = (request.maxBitmapSize.width as Dimension.Pixels).px.toLong()
+        val heightPx = (request.maxBitmapSize.height as Dimension.Pixels).px.toLong()
+        assertTrue(widthPx * heightPx * 4L <= BACKGROUND_RENDITION_BYTES.toLong())
+    }
+
+    @Test
+    fun `boundBackgroundDecodeSizeToBudget shrinks decode dimensions to fit tight reservation`() {
+        val fullPeakBytes = 1024L * 1024L * BACKGROUND_PEAK_DECODE_BYTES_PER_PIXEL
+        assertEquals(fullPeakBytes, estimateBackgroundDecodeBytes(CoilSize(1024, 1024)))
+        assertEquals(
+            CoilSize(1024, 1024),
+            boundBackgroundDecodeSizeToBudget(CoilSize(1024, 1024), fullPeakBytes),
+        )
+
+        val square = boundBackgroundDecodeSizeToBudget(CoilSize(1024, 1024), 1024L * 1024L)
+        assertEquals(CoilSize(256, 256), square)
+        assertTrue(estimateBackgroundDecodeBytes(square) <= 1024L * 1024L)
+
+        val asymmetric = boundBackgroundDecodeSizeToBudget(CoilSize(512, 1024), 512L * 1024L)
+        assertEquals(CoilSize(128, 256), asymmetric)
+        assertTrue(estimateBackgroundDecodeBytes(asymmetric) <= 512L * 1024L)
+    }
+
+    @Test
+    fun `thin 3072x4 crop background preserves exact original intrinsic dimensions after downsampling`() = runBlocking {
+        val url = "https://example.com/crop-thin-3072x4.png"
+        val thinPng = solidGrayscalePng(width = 3072, height = 4)
+        val context = RuntimeEnvironment.getApplication()
+        val strategy = OkHttpInterceptorStrategy { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(thinPng.toResponseBody("image/png".toMediaType()))
+                .build()
+        }
+        val imageLoader = strategy.getImageLoader(context)
+        val request = buildBackgroundImageRequest(context, imageLoader, url)
+        val result = imageLoader.execute(request) as SuccessResult
+        val bitmap = (result.image as BitmapImage).bitmap
+
+        assertTrue(bitmap.width <= BACKGROUND_RENDITION_EDGE)
+        assertTrue(bitmap.height <= BACKGROUND_RENDITION_EDGE)
+        assertEquals(IntSize(3072, 4), lookupSampledIntrinsicSize(result))
+
+        val geometry = computeBackgroundImageDrawGeometry(
+            bitmapSize = checkNotNull(lookupSampledIntrinsicSize(result)),
+            containerSize = Size(300f, 200f),
+            alignment = Alignment.Center,
+            scale = ContentScale.None,
+            layoutDirection = LayoutDirection.Ltr,
+        )
+        assertEquals(IntSize(3072, 4), geometry.dstSize)
+    }
+
+    @Test
+    fun `resolveIntrinsicSize accounts for EXIF orientation and unknown orientation swaps`() {
+        assertEquals(
+            IntSize(3072, 4),
+            resolveIntrinsicSize(IntSize(3072, 4), exifOrientation = 1, decodedSize = IntSize(1024, 1)),
+        )
+        assertEquals(
+            IntSize(4, 3072),
+            resolveIntrinsicSize(IntSize(3072, 4), exifOrientation = 6, decodedSize = IntSize(1, 1024)),
+        )
+        assertEquals(
+            IntSize(4, 3072),
+            resolveIntrinsicSize(IntSize(3072, 4), exifOrientation = 8, decodedSize = IntSize(1, 1024)),
+        )
+        assertEquals(
+            IntSize(4, 3072),
+            resolveIntrinsicSize(
+                IntSize(3072, 4),
+                exifOrientation = BudgetedForegroundDecoder.EXIF_ORIENTATION_UNKNOWN,
+                decodedSize = IntSize(1, 1024),
+            ),
+        )
+        assertEquals(
+            IntSize(3072, 4),
+            resolveIntrinsicSize(
+                IntSize(3072, 4),
+                exifOrientation = BudgetedForegroundDecoder.EXIF_ORIENTATION_UNKNOWN,
+                decodedSize = IntSize(1024, 1),
+            ),
+        )
+    }
+
+    @Test
+    fun `rasterizeBackgroundImage bounds drawable allocation to the assigned byte budget`() {
+        val drawable = object : ColorDrawable(android.graphics.Color.BLUE) {
+            override fun getIntrinsicWidth(): Int = 1024
+            override fun getIntrinsicHeight(): Int = 1024
+        }
+        val raster = rasterizeBackgroundImage(
+            image = drawable.asImage(),
+            intrinsicSize = IntSize(1024, 1024),
+            maxBytes = 1024L * 1024L,
+        )
+        assertEquals(IntSize(512, 512), IntSize(raster.width, raster.height))
+        assertTrue(raster.allocationByteCount.toLong() <= 1024L * 1024L)
+    }
+
+    @Test
+    fun `large 4096x4096 crop background decodes within rendition budget while preserving intrinsic geometry`() = runBlocking {
+        val url = "https://example.com/crop-4096.png"
+        val largePng = solidGrayscalePng(width = 4096, height = 4096)
+        val context = RuntimeEnvironment.getApplication()
+        val strategy = OkHttpInterceptorStrategy { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(largePng.toResponseBody("image/png".toMediaType()))
+                .build()
+        }
+        val imageLoader = strategy.getImageLoader(context)
+        val request = buildBackgroundImageRequest(context, imageLoader, url)
+        val result = imageLoader.execute(request) as SuccessResult
+        val bitmap = (result.image as BitmapImage).bitmap
+
+        assertTrue(bitmap.width <= BACKGROUND_RENDITION_EDGE)
+        assertTrue(bitmap.height <= BACKGROUND_RENDITION_EDGE)
+        assertTrue(bitmap.allocationByteCount <= BACKGROUND_RENDITION_BYTES)
+
+        val scale = lookupSampledDecodeScale(result)
+        val intrinsic = restoredIntrinsicSize(IntSize(bitmap.width, bitmap.height), scale)
+        assertEquals(IntSize(4096, 4096), intrinsic)
+
+        val geometry = computeBackgroundImageDrawGeometry(
+            bitmapSize = intrinsic,
+            containerSize = Size(300f, 200f),
+            alignment = Alignment.Center,
+            scale = ContentScale.None,
+            layoutDirection = LayoutDirection.Ltr,
+        )
+        assertEquals(IntSize(4096, 4096), geometry.dstSize)
+    }
+
+    @Test
+    fun `small SVG background preserves declared intrinsic size while large SVG stays bounded`() = runBlocking {
+        val smallUrl = "https://example.com/bg-small.svg"
+        val largeUrl = "https://example.com/bg-large.svg"
+        val smallSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200"><rect width="200" height="200" fill="#ff0000"/></svg>"""
+        val largeSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="0 0 4096 4096"><rect width="4096" height="4096" fill="#00ff00"/></svg>"""
+        val context = RuntimeEnvironment.getApplication()
+        val strategy = OkHttpInterceptorStrategy { chain ->
+            val body = if (chain.request().url.toString() == smallUrl) smallSvg else largeSvg
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("image/svg+xml".toMediaType()))
+                .build()
+        }
+        val imageLoader = strategy.getImageLoader(context)
+
+        val smallResult = imageLoader.execute(buildBackgroundImageRequest(context, imageLoader, smallUrl)) as SuccessResult
+        val smallDecoded = IntSize(smallResult.image.width, smallResult.image.height)
+        val smallIntrinsic = restoredIntrinsicSize(smallDecoded, lookupSampledDecodeScale(smallResult))
+        assertEquals(IntSize(200, 200), smallDecoded)
+        assertEquals(IntSize(200, 200), smallIntrinsic)
+        for (contentScale in listOf(ContentScale.None, ContentScale.Inside)) {
+            val geometry = computeBackgroundImageDrawGeometry(
+                bitmapSize = smallIntrinsic,
+                containerSize = Size(600f, 600f),
+                alignment = Alignment.Center,
+                scale = contentScale,
+                layoutDirection = LayoutDirection.Ltr,
+            )
+            assertEquals(IntSize(200, 200), geometry.dstSize)
+        }
+
+        val largeResult = imageLoader.execute(buildBackgroundImageRequest(context, imageLoader, largeUrl)) as SuccessResult
+        val largeDecoded = IntSize(largeResult.image.width, largeResult.image.height)
+        assertTrue(largeDecoded.width <= BACKGROUND_RENDITION_EDGE)
+        assertTrue(largeDecoded.height <= BACKGROUND_RENDITION_EDGE)
+        val largeIntrinsic = restoredIntrinsicSize(largeDecoded, lookupSampledDecodeScale(largeResult))
+        assertEquals(IntSize(4096, 4096), largeIntrinsic)
+        val largeCropGeometry = computeBackgroundImageDrawGeometry(
+            bitmapSize = largeIntrinsic,
+            containerSize = Size(300f, 200f),
+            alignment = Alignment.Center,
+            scale = ContentScale.None,
+            layoutDirection = LayoutDirection.Ltr,
+        )
+        assertEquals(IntSize(4096, 4096), largeCropGeometry.dstSize)
+    }
+
+    @Test
+    fun `SVG background with mismatched width height and viewBox draws undistorted at viewBox size`() = runBlocking {
+        val url = "https://example.com/bg-mismatched-aspect.svg"
+        val svg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="150" viewBox="0 0 100 100"><rect width="100" height="100" fill="#0000ff"/></svg>"""
+        val context = RuntimeEnvironment.getApplication()
+        val strategy = OkHttpInterceptorStrategy { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(svg.toResponseBody("image/svg+xml".toMediaType()))
+                .build()
+        }
+        val imageLoader = strategy.getImageLoader(context)
+        val result = imageLoader.execute(buildBackgroundImageRequest(context, imageLoader, url)) as SuccessResult
+        val decoded = IntSize(result.image.width, result.image.height)
+
+        assertEquals(IntSize(100, 100), decoded)
+        assertNull(lookupSampledIntrinsicSize(result))
+        assertEquals(1f, lookupSampledDecodeScale(result))
+
+        val intrinsic = lookupSampledIntrinsicSize(result)
+            ?: restoredIntrinsicSize(decoded, lookupSampledDecodeScale(result))
+        assertEquals(IntSize(100, 100), intrinsic)
+        val geometry = computeBackgroundImageDrawGeometry(
+            bitmapSize = intrinsic,
+            containerSize = Size(300f, 300f),
+            alignment = Alignment.Center,
+            scale = ContentScale.None,
+            layoutDirection = LayoutDirection.Ltr,
+        )
+        assertEquals(IntSize(100, 100), geometry.dstSize)
+    }
+
+    @Test
+    fun `large crop SVG with differing width height and viewBox restores viewBox geometry on built-in loader`() = runBlocking {
+        val url = "https://example.com/bg-large-viewbox.svg"
+        val svg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200" viewBox="0 0 2400 1800"><rect width="2400" height="1800" fill="#00ff00"/></svg>"""
+        val context = RuntimeEnvironment.getApplication()
+        val strategy = OkHttpInterceptorStrategy { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(svg.toResponseBody("image/svg+xml".toMediaType()))
+                .build()
+        }
+        val imageLoader = strategy.getImageLoader(context)
+        val result = imageLoader.execute(buildBackgroundImageRequest(context, imageLoader, url)) as SuccessResult
+        val decoded = IntSize(result.image.width, result.image.height)
+
+        assertTrue(decoded.width <= BACKGROUND_RENDITION_EDGE)
+        assertTrue(decoded.height <= BACKGROUND_RENDITION_EDGE)
+        assertEquals(IntSize(2400, 1800), lookupSampledIntrinsicSize(result))
+
+        val geometry = computeBackgroundImageDrawGeometry(
+            bitmapSize = checkNotNull(lookupSampledIntrinsicSize(result)),
+            containerSize = Size(300f, 200f),
+            alignment = Alignment.Center,
+            scale = ContentScale.None,
+            layoutDirection = LayoutDirection.Ltr,
+        )
+        assertEquals(IntSize(2400, 1800), geometry.dstSize)
+    }
+
+    @Test
+    fun `matchesDecodedAspectRatio rejects distorted intrinsic sizes and accepts downsampled thin crops`() {
+        assertTrue(matchesDecodedAspectRatio(IntSize(4096, 4096), IntSize(1024, 1024)))
+        assertTrue(matchesDecodedAspectRatio(IntSize(3072, 4), IntSize(1024, 1)))
+        assertTrue(matchesDecodedAspectRatio(IntSize(4, 3072), IntSize(1, 1024)))
+        assertFalse(matchesDecodedAspectRatio(IntSize(300, 150), IntSize(100, 100)))
+        assertFalse(matchesDecodedAspectRatio(IntSize(24, 24), IntSize(960, 960)))
+        assertFalse(matchesDecodedAspectRatio(IntSize(100, 100), IntSize(100, 100)))
+    }
+
+    @Test
+    fun `peekSvgIntrinsicSizePx returns null when viewBox and explicit width or height disagree`() {
+        val mismatched =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 -960 960 960"/>"""
+        val scaledViewBox =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200" viewBox="0 0 2400 1800"/>"""
+        val distortedAspect =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="150" viewBox="0 0 100 100"/>"""
+        val partialWidth =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" viewBox="0 0 960 960"/>"""
+        val unparsedUnits =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24em" height="24em" viewBox="0 0 960 960"/>"""
+        val viewBoxOnly =
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4096 4096"/>"""
+        val widthHeightOnly =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"/>"""
+        val matchingBoth =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="0 0 4096 4096"/>"""
+        val percentWithViewBox =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 4096 4096"/>"""
+        val singleMatchingWidth =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="4096" viewBox="0 0 4096 4096"/>"""
+        val matchingDecimals =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1366.7" height="768.3" viewBox="0 0 1366.7 768.3"/>"""
+        val matchingDecimalsNonZeroOrigin =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1366.7" height="768.3" viewBox="10 20 1366.7 768.3"/>"""
+        val mismatchedDecimals =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="1366.7" height="768.3" viewBox="0 0 1367.0 768.3"/>"""
+        val invalidPercent =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="0%" height="100%" viewBox="0 0 4096 4096"/>"""
+
+        assertNull(
+            BudgetedForegroundDecoder.peekSvgIntrinsicSizePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(mismatched),
+            ),
+        )
+        assertNull(
+            BudgetedForegroundDecoder.peekSvgIntrinsicSizePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(scaledViewBox),
+            ),
+        )
+        assertEquals(
+            2400 to 1800,
+            BudgetedForegroundDecoder.peekSvgIntrinsicSizePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(scaledViewBox),
+                preferViewBox = true,
+            ),
+        )
+        assertNull(
+            BudgetedForegroundDecoder.peekSvgIntrinsicSizePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(distortedAspect),
+            ),
+        )
+        assertEquals(
+            0,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(partialWidth),
+            ),
+        )
+        assertEquals(
+            0,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(unparsedUnits),
+            ),
+        )
+        assertEquals(
+            4096,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(viewBoxOnly),
+            ),
+        )
+        assertEquals(
+            4096,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(widthHeightOnly),
+            ),
+        )
+        assertEquals(
+            4096,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(matchingBoth),
+            ),
+        )
+        assertEquals(
+            4096,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(percentWithViewBox),
+            ),
+        )
+        assertEquals(
+            4096,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(singleMatchingWidth),
+            ),
+        )
+        assertEquals(
+            1367,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(matchingDecimals),
+            ),
+        )
+        assertEquals(
+            1367,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(matchingDecimalsNonZeroOrigin),
+            ),
+        )
+        assertNull(
+            BudgetedForegroundDecoder.peekSvgIntrinsicSizePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(mismatchedDecimals),
+            ),
+        )
+        assertEquals(
+            0,
+            BudgetedForegroundDecoder.peekSvgIntrinsicMaxEdgePx(
+                "image/svg+xml",
+                Buffer().writeUtf8(invalidPercent),
+            ),
+        )
     }
 
     @Test
@@ -279,6 +708,47 @@ class BackgroundImageTest {
         assertTrue(tinyBudgetDrawn.isEmpty())
         assertEquals(android.graphics.Color.BLUE, tinyBudgetOutput.getPixel(0, 0))
         assertEquals(android.graphics.Color.TRANSPARENT, tinyBudgetOutput.getPixel(3, 3))
+    }
+
+    private fun solidGrayscalePng(width: Int, height: Int): ByteArray {
+        val output = ByteArrayOutputStream()
+        DataOutputStream(output).use { out ->
+            out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+            val ihdr = ByteArrayOutputStream().apply {
+                DataOutputStream(this).use { header ->
+                    header.writeInt(width)
+                    header.writeInt(height)
+                    header.writeByte(8) // bit depth
+                    header.writeByte(0) // grayscale
+                    header.writeByte(0) // compression
+                    header.writeByte(0) // filter
+                    header.writeByte(0) // interlace
+                }
+            }.toByteArray()
+            writePngChunk(out, "IHDR", ihdr)
+
+            val idat = ByteArrayOutputStream().apply {
+                DeflaterOutputStream(this).use { deflater ->
+                    val row = ByteArray(1 + width) { index -> if (index == 0) 0 else 0x80.toByte() }
+                    repeat(height) { deflater.write(row) }
+                }
+            }.toByteArray()
+            writePngChunk(out, "IDAT", idat)
+            writePngChunk(out, "IEND", ByteArray(0))
+        }
+        return output.toByteArray()
+    }
+
+    private fun writePngChunk(out: DataOutputStream, type: String, data: ByteArray) {
+        val typeBytes = type.toByteArray(Charsets.US_ASCII)
+        val crc = CRC32().apply {
+            update(typeBytes)
+            update(data)
+        }
+        out.writeInt(data.size)
+        out.write(typeBytes)
+        out.write(data)
+        out.writeInt(crc.value.toInt())
     }
 
     private fun redBitmap(width: Int, height: Int, config: Bitmap.Config): Bitmap = Bitmap.createBitmap(width, height, config).apply {

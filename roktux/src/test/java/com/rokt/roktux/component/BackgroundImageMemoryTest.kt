@@ -500,6 +500,211 @@ class BackgroundImageMemoryTest {
         }
     }
 
+    @Test
+    fun `in-flight decode reservations keep parallel loads within the pool budget`() = runBlocking {
+        val memory = BackgroundImageMemory(maxBytes = 256L)
+        val finishFirst = CompletableDeferred<Unit>()
+        val finishThird = CompletableDeferred<Unit>()
+        var secondStarted = false
+        var thirdStarted = false
+        var firstBudget = 0L
+
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            memory.acquire("first", allowSubsampling = false, estimatedDecodeBytes = 160L) { budget ->
+                firstBudget = budget
+                finishFirst.await()
+                rendition(edge = 4)
+            }
+        }
+        val second = async(start = CoroutineStart.UNDISPATCHED) {
+            memory.acquire("second", allowSubsampling = false, estimatedDecodeBytes = 160L) {
+                secondStarted = true
+                rendition(edge = 4)
+            }
+        }
+        try {
+            assertEquals(160L, firstBudget)
+            assertEquals(160L, memory.currentReservedBytes)
+            assertFalse(secondStarted)
+
+            val third = async(start = CoroutineStart.UNDISPATCHED) {
+                memory.acquire("third", allowSubsampling = false, estimatedDecodeBytes = 96L) {
+                    thirdStarted = true
+                    finishThird.await()
+                    rendition(edge = 2)
+                }
+            }
+            try {
+                assertTrue(thirdStarted)
+                assertEquals(256L, memory.currentReservedBytes)
+                assertFalse(secondStarted)
+
+                finishFirst.complete(Unit)
+                finishThird.complete(Unit)
+                val firstLease = withTimeout(5_000) { checkNotNull(first.await()) }
+                val thirdLease = withTimeout(5_000) { checkNotNull(third.await()) }
+                try {
+                    assertTrue(secondStarted)
+                    val secondLease = withTimeout(5_000) { checkNotNull(second.await()) }
+                    secondLease.release()
+                } finally {
+                    firstLease.release()
+                    thirdLease.release()
+                }
+                assertEquals(0L, memory.currentReservedBytes)
+            } finally {
+                third.cancel()
+            }
+        } finally {
+            first.cancel()
+            second.cancel()
+        }
+    }
+
+    @Test
+    fun `cancelling a reserved load releases its in-flight bytes for waiting loads`() = runBlocking {
+        val image = rendition(edge = 4)
+        val memory = BackgroundImageMemory(maxBytes = 128L)
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            memory.acquire("first", allowSubsampling = false, estimatedDecodeBytes = 128L) {
+                awaitCancellation()
+            }
+        }
+        var secondStarted = false
+        val second = async(start = CoroutineStart.UNDISPATCHED) {
+            memory.acquire("second", allowSubsampling = false, estimatedDecodeBytes = 128L) {
+                secondStarted = true
+                image
+            }
+        }
+        try {
+            assertEquals(128L, memory.currentReservedBytes)
+            assertFalse(secondStarted)
+            withTimeout(5_000) {
+                first.cancelAndJoin()
+                checkNotNull(second.await()).release()
+            }
+            assertTrue(secondStarted)
+            assertEquals(0L, memory.currentReservedBytes)
+        } finally {
+            first.cancel()
+            second.cancel()
+        }
+    }
+
+    @Test
+    fun `subsampled load reclaims active space before reserving in-flight decode bytes`() = runBlocking {
+        val full = rendition(edge = 4)
+        val fullBytes = full.bitmap.allocationByteCount.toLong()
+        val maxBytes = 4L * fullBytes
+        val memory = BackgroundImageMemory(maxBytes = maxBytes)
+        val active = (1..4).map { index ->
+            checkNotNull(memory.acquire("bg-$index", allowSubsampling = true) { rendition(edge = 4) })
+        }
+        var observedBudget = 0L
+        var observedTotalDuringDecode = 0L
+        val fifth = withTimeout(5_000) {
+            checkNotNull(
+                memory.acquire("bg-5", allowSubsampling = true, estimatedDecodeBytes = fullBytes) { budget ->
+                    observedBudget = budget
+                    val activeBytes = active.sumOf { it.image.width.toLong() * it.image.height * 4L }
+                    observedTotalDuringDecode = activeBytes + memory.currentReservedBytes
+                    rendition(edge = 4)
+                },
+            )
+        }
+        try {
+            assertTrue(observedBudget in 4L..fullBytes)
+            assertTrue(observedTotalDuringDecode <= maxBytes)
+            assertEquals(0L, memory.currentReservedBytes)
+            val finalTotal = (active + fifth).sumOf { it.image.width.toLong() * it.image.height * 4L }
+            assertTrue(finalTotal <= maxBytes)
+        } finally {
+            fifth.release()
+            active.forEach { it.release() }
+        }
+    }
+
+    @Test
+    fun `decodeBackgroundReload samples cached PNG to stay within a reduced byte allowance`() {
+        val source = Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+        val encoded = checkNotNull(encodeBackgroundReload(source, IntSize(1024, 1024)))
+        assertEquals(2, calculateReloadSampleSize(1024, 1024, 1024L * 1024L))
+        assertEquals(4, calculateReloadSampleSize(1024, 1024, 512L * 1024L))
+
+        val restored = checkNotNull(decodeBackgroundReload(encoded, maxBytes = 1024L * 1024L))
+        assertTrue(restored.allocationByteCount.toLong() <= 1024L * 1024L)
+        assertEquals(512, restored.width)
+        assertEquals(512, restored.height)
+    }
+
+    @Test
+    fun `subsampled load waits for in-flight reservations instead of shrinking when pool has room`() = runBlocking {
+        // Mirrors a 32 MiB pool with 16 MiB peak reservations and 4 MiB finished bitmaps.
+        val bitmapBytes = rendition(edge = 4).bitmap.allocationByteCount.toLong()
+        val reservationBytes = bitmapBytes * 4L
+        val memory = BackgroundImageMemory(maxBytes = bitmapBytes * 8L)
+        val finishFirst = CompletableDeferred<Unit>()
+        val finishSecond = CompletableDeferred<Unit>()
+        var thirdStarted = false
+        var thirdBudget = 0L
+
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            memory.acquire("bg-1", allowSubsampling = true, estimatedDecodeBytes = reservationBytes) {
+                finishFirst.await()
+                rendition(edge = 4)
+            }
+        }
+        val second = async(start = CoroutineStart.UNDISPATCHED) {
+            memory.acquire("bg-2", allowSubsampling = true, estimatedDecodeBytes = reservationBytes) {
+                finishSecond.await()
+                rendition(edge = 4)
+            }
+        }
+        val third = async(start = CoroutineStart.UNDISPATCHED) {
+            memory.acquire("bg-3", allowSubsampling = true, estimatedDecodeBytes = reservationBytes) { budget ->
+                thirdStarted = true
+                thirdBudget = budget
+                rendition(edge = 4)
+            }
+        }
+        try {
+            assertEquals(reservationBytes * 2L, memory.currentReservedBytes)
+            assertFalse(thirdStarted)
+
+            finishFirst.complete(Unit)
+            val firstLease = withTimeout(5_000) { checkNotNull(first.await()) }
+            try {
+                // First finished (bitmapBytes active), second still holds reservationBytes in flight;
+                // third must wait rather than start with a reduced partial reservation.
+                yield()
+                assertFalse(thirdStarted)
+
+                finishSecond.complete(Unit)
+                val secondLease = withTimeout(5_000) { checkNotNull(second.await()) }
+                val thirdLease = withTimeout(5_000) { checkNotNull(third.await()) }
+                try {
+                    assertTrue(thirdStarted)
+                    assertEquals(reservationBytes, thirdBudget)
+                    assertEquals(0L, memory.currentReservedBytes)
+                } finally {
+                    thirdLease.release(reuseOnScroll = true)
+                    secondLease.release()
+                }
+                val reused = checkNotNull(memory.acquire("bg-3") { null })
+                reused.release()
+            } finally {
+                firstLease.release()
+            }
+        } finally {
+            first.cancel()
+            second.cancel()
+            third.cancel()
+        }
+    }
+
     private fun patternedBitmap(edge: Int, redDominant: Boolean): Bitmap {
         val bitmap = Bitmap.createBitmap(edge, edge, Bitmap.Config.ARGB_8888)
         for (y in 0 until edge) {

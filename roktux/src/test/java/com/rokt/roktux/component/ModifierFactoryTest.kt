@@ -3,6 +3,7 @@ package com.rokt.roktux.component
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -43,6 +44,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import coil3.ImageLoader
 import coil3.asImage
 import coil3.request.CachePolicy
+import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.maxBitmapSize
@@ -74,6 +76,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -285,14 +288,14 @@ class ModifierFactoryTest {
             }
         }
         composeTestRule.waitUntil(timeoutMillis = 5_000) {
-            layoutComponent.backgroundImageMemory.peekReload("2048:$url") != null
+            layoutComponent.backgroundImageMemory.peekReload("1024:$url") != null
         }
         composeTestRule.runOnIdle {
             val memory = layoutComponent.backgroundImageMemory
             fun readLease(key: String) = runBlocking {
                 withTimeout(5_000) { memory.acquire(key) { null } }
             }
-            checkNotNull(readLease("2048:$url")).release()
+            checkNotNull(readLease("1024:$url")).release()
             val idleLease = runBlocking {
                 memory.acquire(idleKey) {
                     BackgroundImageMemory.Rendition(
@@ -307,7 +310,7 @@ class ModifierFactoryTest {
             owner.lifecycle.currentState = Lifecycle.State.CREATED
 
             assertTrue("lifecycle stop releases backgrounds without detaching the view", hostView.isAttachedToWindow)
-            listOf("2048:$url", idleKey).forEach { key ->
+            listOf("1024:$url", idleKey).forEach { key ->
                 val remaining = readLease(key)
                 remaining?.release()
                 assertNull(remaining)
@@ -378,7 +381,7 @@ class ModifierFactoryTest {
         composeTestRule.runOnIdle {
             owner.lifecycle.currentState = Lifecycle.State.CREATED
             val remaining = runBlocking {
-                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("2048:$url") { null } }
+                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("1024:$url") { null } }
             }
             remaining?.release()
             assertNull("stopping the host clears uncompressed bitmaps", remaining)
@@ -462,10 +465,10 @@ class ModifierFactoryTest {
         composeTestRule.runOnIdle {
             owner.lifecycle.currentState = Lifecycle.State.CREATED
             val remainingRed = runBlocking {
-                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("2048:$redUrl") { null } }
+                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("1024:$redUrl") { null } }
             }
             val remainingBlue = runBlocking {
-                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("2048:$blueUrl") { null } }
+                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("1024:$blueUrl") { null } }
             }
             remainingRed?.release()
             remainingBlue?.release()
@@ -611,24 +614,28 @@ class ModifierFactoryTest {
                 }
             }
         }
-        composeTestRule.waitUntil(timeoutMillis = 5_000) { decodeSizes.size == 2 }
-        assertEquals(setOf(Size(512, 2_048), Size(512, 3_000)), decodeSizes)
+        composeTestRule.waitUntil(timeoutMillis = 5_000) { decodeSizes.isNotEmpty() }
+        composeTestRule.runOnIdle {
+            assertEquals(setOf(Size(512, 1_024)), decodeSizes)
+        }
         assertEquals(
-            Size(640, 2_048),
-            clampBackgroundDecodeSize(Size(Dimension.Pixels(640), Dimension.Undefined), 2_048),
+            Size(640, 1_024),
+            clampBackgroundDecodeSize(Size(Dimension.Pixels(640), Dimension.Undefined), 1_024),
         )
     }
 
     @Test
-    fun `scaled and intrinsic backgrounds request separate decode bounds for the same URL`() {
+    fun `scaled and intrinsic backgrounds both decode within rendition bounds`() {
         val url = "https://example.com/background.png"
         val decodeSizes = ConcurrentHashMap.newKeySet<Size>()
+        val loads = AtomicInteger()
         val image = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).asImage()
         val loader = backgroundLoader(CachePolicy.DISABLED)
         coEvery { loader.execute(any()) } coAnswers {
             val request = firstArg<ImageRequest>()
             assertEquals(CachePolicy.DISABLED, request.memoryCachePolicy)
             decodeSizes.add(request.maxBitmapSize)
+            loads.incrementAndGet()
             SuccessResult(image, request)
         }
         val layoutComponent = layoutComponent(loader)
@@ -640,8 +647,137 @@ class ModifierFactoryTest {
                 }
             }
         }
-        composeTestRule.waitUntil(timeoutMillis = 5_000) { decodeSizes.size == 2 }
-        assertEquals(setOf(Size(2048, 2048), Size(4096, 4096)), decodeSizes)
+        composeTestRule.waitUntil(timeoutMillis = 5_000) { loads.get() == 2 }
+        assertEquals(setOf(Size(1_024, 1_024)), decodeSizes)
+    }
+
+    @Test
+    fun `budget-reduced background decode does not overwrite or populate reload cache`() {
+        val existingUrl = "https://example.com/existing-reload.png"
+        val freshUrl = "https://example.com/fresh-reload.png"
+        val existingKey = "1024:$existingUrl"
+        val freshKey = "1024:$freshUrl"
+        val memory = BackgroundImageMemory(maxBytes = 1024L * 1024L)
+        val originalReload = BackgroundImageMemory.EncodedRendition(
+            bytes = byteArrayOf(1, 2, 3, 4),
+            intrinsicSize = IntSize(1_024, 1_024),
+        )
+        runBlocking { memory.saveReload(existingKey, originalReload) }
+
+        val loads = AtomicInteger()
+        val requestedSizes = ConcurrentHashMap.newKeySet<Size>()
+        val loader = backgroundLoader()
+        val image = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).asImage()
+        coEvery { loader.execute(any()) } coAnswers {
+            val request = firstArg<ImageRequest>()
+            requestedSizes.add(request.maxBitmapSize)
+            loads.incrementAndGet()
+            SuccessResult(image, request)
+        }
+        val layoutComponent = layoutComponent(loader, memory)
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Column {
+                    Background(existingUrl)
+                    Background(freshUrl)
+                }
+            }
+        }
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            loads.get() == 2 && memory.currentReservedBytes == 0L
+        }
+        composeTestRule.runOnIdle {
+            val existingLease = runBlocking { withTimeout(5_000) { memory.acquire(existingKey) { null } } }
+            val freshLease = runBlocking { withTimeout(5_000) { memory.acquire(freshKey) { null } } }
+            existingLease?.release()
+            freshLease?.release()
+            assertTrue(existingLease != null && freshLease != null)
+            assertEquals(2, loads.get())
+            assertTrue(requestedSizes.isNotEmpty())
+            assertTrue(requestedSizes.all { it != Size(BACKGROUND_RENDITION_EDGE, BACKGROUND_RENDITION_EDGE) })
+            assertSame(originalReload, memory.peekReload(existingKey))
+            assertNull(memory.peekReload(freshKey))
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `reload fallback under pool pressure decodes cached PNG within the reduced reservation`() {
+        val url = "https://example.com/reload-pressure.png"
+        val key = "1024:$url"
+        val budgetBytes = 1024L * 1024L
+        val memory = BackgroundImageMemory(maxBytes = budgetBytes)
+        val cachedBitmap = Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.GREEN)
+        }
+        val encoded = checkNotNull(encodeBackgroundReload(cachedBitmap, IntSize(1024, 1024)))
+        runBlocking { memory.saveReload(key, encoded) }
+
+        val loads = AtomicInteger()
+        val loader = backgroundLoader()
+        coEvery { loader.execute(any()) } coAnswers {
+            loads.incrementAndGet()
+            ErrorResult(image = null, request = firstArg(), throwable = IOException("offline"))
+        }
+        val layoutComponent = layoutComponent(loader, memory)
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Background(url)
+            }
+        }
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            loads.get() >= 1 && memory.currentReservedBytes == 0L
+        }
+        composeTestRule.runOnIdle {
+            val lease = checkNotNull(runBlocking { withTimeout(5_000) { memory.acquire(key) { null } } })
+            try {
+                assertEquals(IntSize(1024, 1024), lease.intrinsicSize)
+                assertTrue(lease.image.width.toLong() * lease.image.height * 4L <= budgetBytes)
+                assertEquals(512, lease.image.width)
+                assertEquals(512, lease.image.height)
+            } finally {
+                lease.release()
+            }
+        }
+    }
+
+    @Test
+    fun `drawable result under pool pressure rasterizes within the reduced reservation`() {
+        val url = "https://example.com/drawable-pressure.png"
+        val key = "1024:$url"
+        val budgetBytes = 1024L * 1024L
+        val memory = BackgroundImageMemory(maxBytes = budgetBytes)
+        val drawable = object : ColorDrawable(Color.BLUE) {
+            override fun getIntrinsicWidth(): Int = 1024
+            override fun getIntrinsicHeight(): Int = 1024
+        }
+
+        val loads = AtomicInteger()
+        val loader = backgroundLoader()
+        coEvery { loader.execute(any()) } coAnswers {
+            loads.incrementAndGet()
+            SuccessResult(drawable.asImage(), firstArg())
+        }
+        val layoutComponent = layoutComponent(loader, memory)
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Background(url)
+            }
+        }
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            loads.get() >= 1 && memory.currentReservedBytes == 0L
+        }
+        composeTestRule.runOnIdle {
+            val lease = checkNotNull(runBlocking { withTimeout(5_000) { memory.acquire(key) { null } } })
+            try {
+                assertEquals(IntSize(1024, 1024), lease.intrinsicSize)
+                assertTrue(lease.image.width.toLong() * lease.image.height * 4L <= budgetBytes)
+                assertEquals(512, lease.image.width)
+                assertEquals(512, lease.image.height)
+            } finally {
+                lease.release()
+            }
+        }
     }
 
     private fun backgroundLoader(memoryPolicy: CachePolicy = CachePolicy.ENABLED): ImageLoader = mockk {
@@ -693,7 +829,7 @@ class ModifierFactoryTest {
         composeTestRule.waitUntil(timeoutMillis = 5_000) { loads[secondUrl] == 1 }
         composeTestRule.runOnIdle {
             val remaining = runBlocking {
-                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("2048:$firstUrl") { null } }
+                withTimeout(5_000) { layoutComponent.backgroundImageMemory.acquire("1024:$firstUrl") { null } }
             }
             remaining?.release()
             assertNull("the clipped background no longer owns a lease", remaining)
