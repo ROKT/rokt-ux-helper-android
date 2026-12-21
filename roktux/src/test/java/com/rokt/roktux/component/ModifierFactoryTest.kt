@@ -8,15 +8,20 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.ScrollView
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
@@ -51,10 +56,13 @@ import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Size
 import com.rokt.modelmapper.uimodel.BackgroundImageUiModel
+import com.rokt.modelmapper.uimodel.BooleanWhenUiCondition
+import com.rokt.modelmapper.uimodel.ConditionalTransitionModifier
 import com.rokt.modelmapper.uimodel.HeightUiModel
 import com.rokt.modelmapper.uimodel.ModifierProperties
 import com.rokt.modelmapper.uimodel.StateBlock
 import com.rokt.modelmapper.uimodel.ThemeColorUiModel
+import com.rokt.modelmapper.uimodel.WhenUiPredicate
 import com.rokt.modelmapper.uimodel.WidthUiModel
 import com.rokt.roktux.di.layout.LayoutComponent
 import com.rokt.roktux.di.layout.LocalLayoutComponent
@@ -88,6 +96,7 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import androidx.compose.ui.graphics.Color as ComposeColor
 
 @RunWith(AndroidJUnit4::class)
 @Config(qualifiers = "mdpi")
@@ -902,6 +911,7 @@ class ModifierFactoryTest {
                         Measurement(
                             size = IntSize(placeable.width, placeable.height),
                             modifierCount = modifier.foldIn(0) { count, _ -> count + 1 },
+                            hasBlurModifier = modifier.hasBlurModifier(),
                         )
                     }
                     layout(constraints.minWidth, constraints.minHeight) {}
@@ -927,9 +937,604 @@ class ModifierFactoryTest {
         check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, buffer))
     }.toByteArray()
 
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `conditional style transition without blur does not attach blur layer`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget()
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        val transitionWithoutBlur = ConditionalTransitionModifier(
+            modifier = ModifierProperties(width = WidthUiModel.Fixed(80f)),
+            predicates = persistentListOf(
+                WhenUiPredicate.StaticBoolean(BooleanWhenUiCondition.IsTrue, value = true),
+            ),
+            duration = 100,
+        )
+        lateinit var builtModifier: Modifier
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                builtModifier = factory.createModifier(
+                    modifierPropertiesList = persistentListOf(StateBlock(default = ModifierProperties())),
+                    conditionalTransitionModifier = transitionWithoutBlur,
+                    breakpointIndex = 0,
+                    isPressed = false,
+                    isDarkModeEnabled = false,
+                    offerState = offerState,
+                )
+                Box(builtModifier.size(100.dp))
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertFalse(builtModifier.hasBlurModifier())
+            assertEquals(0, blurBudget.activeLayerCount)
+            assertEquals(0L, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `non-positive and non-finite blur radii do not attach blur modifier`() {
+        val (absent, zero, negative, nan, positiveInf) = measure(
+            ModifierProperties(blurRadius = null),
+            ModifierProperties(blurRadius = 0f),
+            ModifierProperties(blurRadius = -4f),
+            ModifierProperties(blurRadius = Float.NaN),
+            ModifierProperties(blurRadius = Float.POSITIVE_INFINITY),
+        )
+
+        assertFalse(absent.hasBlurModifier)
+        assertFalse(zero.hasBlurModifier)
+        assertFalse(negative.hasBlurModifier)
+        assertFalse(nan.hasBlurModifier)
+        assertFalse(positiveInf.hasBlurModifier)
+        assertEquals(absent.modifierCount, negative.modifierCount)
+        assertEquals(absent.modifierCount, nan.modifierCount)
+        assertEquals(absent.modifierCount, positiveInf.modifierCount)
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `blur layer reserves budget while attached and releases on detach`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget()
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        var showBlurred by mutableStateOf(true)
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                if (showBlurred) {
+                    val modifier = factory.createModifier(
+                        modifierPropertiesList = persistentListOf(
+                            StateBlock(
+                                default = ModifierProperties(
+                                    width = WidthUiModel.Fixed(100f),
+                                    height = HeightUiModel.Fixed(50f),
+                                    blurRadius = 8f,
+                                ),
+                            ),
+                        ),
+                        conditionalTransitionModifier = null,
+                        breakpointIndex = 0,
+                        isPressed = false,
+                        isDarkModeEnabled = false,
+                        offerState = offerState,
+                    )
+                    Box(modifier)
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertEquals(1, blurBudget.activeLayerCount)
+            assertEquals(100L * 50L * BlurLayerBudget.BYTES_PER_PIXEL, blurBudget.activeBytes)
+        }
+        showBlurred = false
+        composeTestRule.runOnIdle {
+            assertEquals(0, blurBudget.activeLayerCount)
+            assertEquals(0L, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `oversized blurred node is rejected by area budget`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget()
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        lateinit var builtModifier: Modifier
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                builtModifier = factory.createModifier(
+                    modifierPropertiesList = persistentListOf(
+                        StateBlock(
+                            default = ModifierProperties(
+                                width = WidthUiModel.Fixed(5_000f),
+                                height = HeightUiModel.Fixed(5_000f),
+                                blurRadius = 12f,
+                            ),
+                        ),
+                    ),
+                    conditionalTransitionModifier = null,
+                    breakpointIndex = 0,
+                    isPressed = false,
+                    isDarkModeEnabled = false,
+                    offerState = offerState,
+                )
+                Layout(content = { Box(builtModifier) }) { measurables, constraints ->
+                    val placeable = measurables.single().measure(Constraints())
+                    layout(constraints.minWidth, constraints.minHeight) {
+                        placeable.place(0, 0)
+                    }
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertFalse(builtModifier.hasBlockGraphicsLayer())
+            assertEquals(0, blurBudget.activeLayerCount)
+            assertEquals(0L, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `blur budget caps concurrent layer count`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget(
+            maxLayers = 2,
+            maxLayerBytes = 100_000L,
+            maxTotalBytes = 1_000_000L,
+        )
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Column {
+                    repeat(4) {
+                        val modifier = factory.createModifier(
+                            modifierPropertiesList = persistentListOf(
+                                StateBlock(
+                                    default = ModifierProperties(
+                                        width = WidthUiModel.Fixed(50f),
+                                        height = HeightUiModel.Fixed(50f),
+                                        blurRadius = 10f,
+                                    ),
+                                ),
+                            ),
+                            conditionalTransitionModifier = null,
+                            breakpointIndex = 0,
+                            isPressed = false,
+                            isDarkModeEnabled = false,
+                            offerState = offerState,
+                        )
+                        Box(modifier)
+                    }
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertEquals(2, blurBudget.activeLayerCount)
+            assertEquals(2L * 50L * 50L * BlurLayerBudget.BYTES_PER_PIXEL, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `blur budget caps total layer bytes`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget(
+            maxLayers = 6,
+            maxLayerBytes = 40_000L,
+            maxTotalBytes = 80_000L,
+        )
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Column {
+                    repeat(4) {
+                        val modifier = factory.createModifier(
+                            modifierPropertiesList = persistentListOf(
+                                StateBlock(
+                                    default = ModifierProperties(
+                                        width = WidthUiModel.Fixed(100f),
+                                        height = HeightUiModel.Fixed(100f),
+                                        blurRadius = 10f,
+                                    ),
+                                ),
+                            ),
+                            conditionalTransitionModifier = null,
+                            breakpointIndex = 0,
+                            isPressed = false,
+                            isDarkModeEnabled = false,
+                            offerState = offerState,
+                        )
+                        Box(modifier)
+                    }
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertEquals(2, blurBudget.activeLayerCount)
+            assertEquals(80_000L, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `measure-only pass without placement does not consume blur budget`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget()
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                val modifier = factory.createModifier(
+                    modifierPropertiesList = persistentListOf(
+                        StateBlock(
+                            default = ModifierProperties(
+                                width = WidthUiModel.Fixed(100f),
+                                height = HeightUiModel.Fixed(100f),
+                                blurRadius = 10f,
+                            ),
+                        ),
+                    ),
+                    conditionalTransitionModifier = null,
+                    breakpointIndex = 0,
+                    isPressed = false,
+                    isDarkModeEnabled = false,
+                    offerState = offerState,
+                )
+                Layout(content = { Box(modifier) }) { measurables, constraints ->
+                    measurables.single().measure(Constraints())
+                    layout(constraints.minWidth, constraints.minHeight) {}
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertEquals(0, blurBudget.activeLayerCount)
+            assertEquals(0L, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "w360dp-h800dp-xxxhdpi")
+    fun `full-screen blur layer fits default budget on QHD display`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget()
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                val modifier = factory.createModifier(
+                    modifierPropertiesList = persistentListOf(
+                        StateBlock(
+                            default = ModifierProperties(
+                                width = WidthUiModel.Fixed(360f),
+                                height = HeightUiModel.Fixed(800f),
+                                blurRadius = 12f,
+                            ),
+                        ),
+                    ),
+                    conditionalTransitionModifier = null,
+                    breakpointIndex = 0,
+                    isPressed = false,
+                    isDarkModeEnabled = false,
+                    offerState = offerState,
+                )
+                Layout(content = { Box(modifier) }) { measurables, constraints ->
+                    val placeable = measurables.single().measure(Constraints())
+                    layout(constraints.minWidth, constraints.minHeight) {
+                        placeable.place(0, 0)
+                    }
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertEquals(1, blurBudget.activeLayerCount)
+            assertEquals(1440L * 3200L * BlurLayerBudget.BYTES_PER_PIXEL, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `pre-render measure skips blur layer allocation`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget()
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        lateinit var builtModifier: Modifier
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalPreRenderMeasure provides true,
+            ) {
+                builtModifier = factory.createModifier(
+                    modifierPropertiesList = persistentListOf(
+                        StateBlock(
+                            default = ModifierProperties(
+                                width = WidthUiModel.Fixed(100f),
+                                height = HeightUiModel.Fixed(100f),
+                                blurRadius = 10f,
+                            ),
+                        ),
+                    ),
+                    conditionalTransitionModifier = null,
+                    breakpointIndex = 0,
+                    isPressed = false,
+                    isDarkModeEnabled = false,
+                    offerState = offerState,
+                )
+                Box(builtModifier)
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertFalse(builtModifier.hasBlurModifier())
+            assertEquals(0, blurBudget.activeLayerCount)
+            assertEquals(0L, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `rejected blurred node in independent branch recovers when another branch removes its blur`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget(
+            maxLayers = 1,
+            maxLayerBytes = 100_000L,
+            maxTotalBytes = 100_000L,
+        )
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        var showFirst by mutableStateOf(true)
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Row {
+                    Box(Modifier.size(100.dp)) {
+                        if (showFirst) {
+                            val firstModifier = factory.createModifier(
+                                modifierPropertiesList = persistentListOf(
+                                    StateBlock(
+                                        default = ModifierProperties(
+                                            width = WidthUiModel.Fixed(40f),
+                                            height = HeightUiModel.Fixed(40f),
+                                            blurRadius = 8f,
+                                        ),
+                                    ),
+                                ),
+                                conditionalTransitionModifier = null,
+                                breakpointIndex = 0,
+                                isPressed = false,
+                                isDarkModeEnabled = false,
+                                offerState = offerState,
+                            )
+                            Box(firstModifier)
+                        }
+                    }
+                    Box(Modifier.size(100.dp)) {
+                        val secondModifier = factory.createModifier(
+                            modifierPropertiesList = persistentListOf(
+                                StateBlock(
+                                    default = ModifierProperties(
+                                        width = WidthUiModel.Fixed(50f),
+                                        height = HeightUiModel.Fixed(60f),
+                                        blurRadius = 8f,
+                                    ),
+                                ),
+                            ),
+                            conditionalTransitionModifier = null,
+                            breakpointIndex = 0,
+                            isPressed = false,
+                            isDarkModeEnabled = false,
+                            offerState = offerState,
+                        )
+                        Box(secondModifier)
+                    }
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertEquals(1, blurBudget.activeLayerCount)
+            assertEquals(40L * 40L * BlurLayerBudget.BYTES_PER_PIXEL, blurBudget.activeBytes)
+        }
+
+        showFirst = false
+        composeTestRule.runOnIdle {
+            assertEquals(1, blurBudget.activeLayerCount)
+            assertEquals(50L * 60L * BlurLayerBudget.BYTES_PER_PIXEL, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `rejected blurred node in independent branch recovers when another branch shrinks`() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val blurBudget = BlurLayerBudget(
+            maxLayers = 2,
+            maxLayerBytes = 40_000L,
+            maxTotalBytes = 45_000L,
+        )
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        var firstWidth by mutableStateOf(100f)
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Row {
+                    Box(Modifier.size(120.dp)) {
+                        val firstModifier = factory.createModifier(
+                            modifierPropertiesList = persistentListOf(
+                                StateBlock(
+                                    default = ModifierProperties(
+                                        width = WidthUiModel.Fixed(firstWidth),
+                                        height = HeightUiModel.Fixed(100f),
+                                        blurRadius = 8f,
+                                    ),
+                                ),
+                            ),
+                            conditionalTransitionModifier = null,
+                            breakpointIndex = 0,
+                            isPressed = false,
+                            isDarkModeEnabled = false,
+                            offerState = offerState,
+                        )
+                        Box(firstModifier)
+                    }
+                    Box(Modifier.size(120.dp)) {
+                        val secondModifier = factory.createModifier(
+                            modifierPropertiesList = persistentListOf(
+                                StateBlock(
+                                    default = ModifierProperties(
+                                        width = WidthUiModel.Fixed(50f),
+                                        height = HeightUiModel.Fixed(100f),
+                                        blurRadius = 8f,
+                                    ),
+                                ),
+                            ),
+                            conditionalTransitionModifier = null,
+                            breakpointIndex = 0,
+                            isPressed = false,
+                            isDarkModeEnabled = false,
+                            offerState = offerState,
+                        )
+                        Box(secondModifier)
+                    }
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            assertEquals(1, blurBudget.activeLayerCount)
+            assertEquals(40_000L, blurBudget.activeBytes)
+        }
+
+        firstWidth = 50f
+        composeTestRule.runOnIdle {
+            assertEquals(2, blurBudget.activeLayerCount)
+            assertEquals(40_000L, blurBudget.activeBytes)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `explicit zero blur preserves rectangular clipping without allocating a blur layer`() {
+        assertClippedWithoutBlurLayer(
+            blurRadius = 0f,
+            blurBudget = BlurLayerBudget(),
+            expectBlurElement = false,
+        )
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [33], qualifiers = "mdpi")
+    fun `budget-rejected blur preserves rectangular clipping without allocating a blur layer`() {
+        assertClippedWithoutBlurLayer(
+            blurRadius = 8f,
+            blurBudget = BlurLayerBudget(maxLayers = 0, maxLayerBytes = 0L, maxTotalBytes = 0L),
+            expectBlurElement = true,
+        )
+    }
+
+    private fun assertClippedWithoutBlurLayer(
+        blurRadius: Float,
+        blurBudget: BlurLayerBudget,
+        expectBlurElement: Boolean,
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val layoutComponent = layoutComponent(
+            imageLoader = NetworkStrategy().getImageLoader(context),
+            blurLayerBudget = blurBudget,
+        )
+        val factory = ModifierFactory()
+        lateinit var hostView: View
+        lateinit var containerModifier: Modifier
+        composeTestRule.setContent {
+            hostView = LocalView.current
+            CompositionLocalProvider(LocalLayoutComponent provides layoutComponent) {
+                Box(Modifier.size(100.dp).background(ComposeColor.White)) {
+                    containerModifier = factory.createModifier(
+                        modifierPropertiesList = persistentListOf(
+                            StateBlock(
+                                default = ModifierProperties(
+                                    width = WidthUiModel.Fixed(40f),
+                                    height = HeightUiModel.Fixed(40f),
+                                    blurRadius = blurRadius,
+                                ),
+                            ),
+                        ),
+                        conditionalTransitionModifier = null,
+                        breakpointIndex = 0,
+                        isPressed = false,
+                        isDarkModeEnabled = false,
+                        offerState = offerState,
+                    )
+                    Box(containerModifier) {
+                        Box(Modifier.offset(x = 20.dp).size(40.dp).background(ComposeColor.Red))
+                    }
+                }
+            }
+        }
+        composeTestRule.runOnIdle {
+            if (expectBlurElement) {
+                assertFalse(containerModifier.hasBlockGraphicsLayer())
+            } else {
+                assertFalse(containerModifier.hasBlurModifier())
+            }
+            assertEquals(0, blurBudget.activeLayerCount)
+            assertEquals(0L, blurBudget.activeBytes)
+
+            val bitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            hostView.draw(canvas)
+            assertEquals(Color.RED, bitmap.getPixel(30, 20))
+            assertEquals(Color.WHITE, bitmap.getPixel(50, 20))
+        }
+    }
+
+    private fun Modifier.hasBlockGraphicsLayer(): Boolean = foldIn(false) { found, element ->
+        found || element.javaClass.simpleName == "BlockGraphicsLayerElement"
+    }
+
+    private fun Modifier.hasBlurModifier(): Boolean = foldIn(false) { found, element ->
+        found ||
+            element.javaClass.simpleName == "BlockGraphicsLayerElement" ||
+            element.javaClass.simpleName == "BudgetedBlurElement"
+    }
+
     private fun layoutComponent(
         imageLoader: ImageLoader,
         backgroundImageMemory: BackgroundImageMemory = BackgroundImageMemory(),
+        blurLayerBudget: BlurLayerBudget = BlurLayerBudget(),
     ) = LayoutComponent(
         experienceResponse = "",
         parsedExperienceResponse = null,
@@ -948,6 +1553,7 @@ class ModifierFactoryTest {
         mainDispatcher = Dispatchers.Main,
         ioDispatcher = Dispatchers.IO,
         backgroundImageMemory = backgroundImageMemory,
+        blurLayerBudget = blurLayerBudget,
     )
 
     private val offerState = OfferUiState(
@@ -959,5 +1565,9 @@ class ModifierFactoryTest {
         customState = persistentMapOf(),
     )
 
-    private data class Measurement(val size: IntSize, val modifierCount: Int)
+    private data class Measurement(
+        val size: IntSize,
+        val modifierCount: Int,
+        val hasBlurModifier: Boolean = false,
+    )
 }

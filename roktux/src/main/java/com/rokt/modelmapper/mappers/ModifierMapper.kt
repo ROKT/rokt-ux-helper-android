@@ -41,7 +41,7 @@ import kotlinx.collections.immutable.toImmutableList
 
 private const val paddingArraySize: Int = 4
 private const val MAX_SHADOW_BLUR_RADIUS_DP = 1000f
-private const val MAX_BLUR_RADIUS_DP = 100f
+internal const val MAX_BLUR_RADIUS_DP = 100f
 private const val MAX_SPACING_DP = 1000
 private const val MAX_GAP_DP = 1000f
 private const val MAX_DIMENSION_DP = 5_000f

@@ -39,23 +39,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -65,12 +68,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
@@ -86,6 +91,7 @@ import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.invalidatePlacement
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -125,6 +131,7 @@ import coil3.request.bitmapConfig
 import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Precision
+import com.rokt.modelmapper.mappers.MAX_BLUR_RADIUS_DP
 import com.rokt.modelmapper.mappers.boundSpacingDp
 import com.rokt.modelmapper.mappers.transformSize
 import com.rokt.modelmapper.uimodel.ArrangementUiModel
@@ -196,6 +203,7 @@ internal class ModifierFactory {
         val layoutComponent = LocalLayoutComponent.current
         val imageLoader = layoutComponent[ImageLoader::class.java]
         val backgroundImageMemory = layoutComponent.backgroundImageMemory
+        val blurLayerBudget = layoutComponent.blurLayerBudget
         val isPreRenderMeasure = LocalPreRenderMeasure.current
         val transitionStyleState = evaluateState(
             predicates = conditionalTransitionModifier?.predicates,
@@ -219,8 +227,10 @@ internal class ModifierFactory {
                 context,
                 imageLoader,
                 backgroundImageMemory,
+                blurLayerBudget,
                 borderCornerRadiusMode,
                 allowBackgroundImage = !isPreRenderMeasure,
+                allowBlur = !isPreRenderMeasure,
             )
         } else {
             remember(
@@ -234,6 +244,7 @@ internal class ModifierFactory {
                 context,
                 imageLoader,
                 backgroundImageMemory,
+                blurLayerBudget,
             ) {
                 val modifierProperty =
                     createModifierProperties(isPressed, breakpointIndex, modifierPropertiesList, basePropertiesList)
@@ -243,8 +254,10 @@ internal class ModifierFactory {
                     context,
                     imageLoader,
                     backgroundImageMemory,
+                    blurLayerBudget,
                     borderCornerRadiusMode,
                     allowBackgroundImage = !isPreRenderMeasure,
+                    allowBlur = !isPreRenderMeasure,
                 )
             }
         }
@@ -379,13 +392,27 @@ internal class ModifierFactory {
             } ?: Float.MIN_VALUE
         }
 
-        val blurRadius = transition.animateFloat({ tween(transitionDuration) }, label = "blurRadius") { state ->
-            when (state) {
+        val hasBlur = rememberUpdatedState(
+            modifierProperty.blurRadius != null || transitionModifier.blurRadius != null,
+        )
+        val animatedBlurRadius = transition.animateFloat(
+            { tween(transitionDuration) },
+            label = "blurRadius",
+        ) { state ->
+            val target = when (state) {
                 ConditionalStyleState.Normal -> modifierProperty.blurRadius
-
-                ConditionalStyleState.Transition ->
-                    transitionModifier.blurRadius ?: modifierProperty.blurRadius
-            } ?: Float.MIN_VALUE
+                ConditionalStyleState.Transition -> transitionModifier.blurRadius ?: modifierProperty.blurRadius
+            }
+            target?.takeIf { it.isFinite() }?.coerceIn(0f, MAX_BLUR_RADIUS_DP) ?: 0f
+        }
+        val blurRadius = remember(transition) {
+            derivedStateOf {
+                if (hasBlur.value || animatedBlurRadius.value > 0f) {
+                    animatedBlurRadius.value
+                } else {
+                    null
+                }
+            }
         }
 
         val shadowColor = when (transitionStyleState) {
@@ -508,8 +535,10 @@ internal class ModifierFactory {
         context: Context,
         imageLoader: ImageLoader,
         backgroundImageMemory: BackgroundImageMemory,
+        blurLayerBudget: BlurLayerBudget,
         borderCornerRadiusMode: BorderCornerRadiusMode?,
         allowBackgroundImage: Boolean = true,
+        allowBlur: Boolean = true,
     ): Modifier {
         val shape = createBackgroundShape(properties = properties, borderCornerRadiusMode = borderCornerRadiusMode)
         return this
@@ -615,13 +644,29 @@ internal class ModifierFactory {
                 },
             )
             .then(
-                properties.blurRadius?.let {
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                        Modifier.alpha(blurRadiusToAlpha(it))
+                if (allowBlur) {
+                    val rawRadius = properties.blurRadius
+                    val radius = rawRadius?.takeIf { it.isFinite() && it > 0f }?.coerceAtMost(MAX_BLUR_RADIUS_DP)
+                    if (radius == null) {
+                        if (rawRadius == 0f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            RECTANGULAR_CLIP_MODIFIER
+                        } else {
+                            Modifier
+                        }
+                    } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        Modifier.alpha(blurRadiusToAlpha(radius))
                     } else {
-                        Modifier.blur(it.dp)
+                        val displayMetrics = context.resources.displayMetrics
+                        BudgetedBlurElement(
+                            radius = radius.dp,
+                            budget = blurLayerBudget,
+                            displayWidthPx = displayMetrics.widthPixels,
+                            displayHeightPx = displayMetrics.heightPixels,
+                        )
                     }
-                } ?: Modifier,
+                } else {
+                    Modifier
+                },
             )
             .then(properties.padding?.let { Modifier.padding(it) } ?: Modifier)
     }
@@ -696,6 +741,118 @@ internal class ModifierFactory {
                     paint = paint,
                 )
             }
+        }
+    }
+
+    private data class BudgetedBlurElement(
+        val radius: Dp,
+        val budget: BlurLayerBudget,
+        val displayWidthPx: Int,
+        val displayHeightPx: Int,
+    ) : ModifierNodeElement<BudgetedBlurNode>() {
+        override fun InspectorInfo.inspectableProperties() {
+            name = "budgetedBlur"
+            properties["radius"] = radius
+        }
+
+        override fun create(): BudgetedBlurNode = BudgetedBlurNode(radius, budget, displayWidthPx, displayHeightPx)
+
+        override fun update(node: BudgetedBlurNode) {
+            node.update(radius, budget, displayWidthPx, displayHeightPx)
+        }
+    }
+
+    private class BudgetedBlurNode(
+        private var radius: Dp,
+        private var budget: BlurLayerBudget,
+        private var displayWidthPx: Int,
+        private var displayHeightPx: Int,
+    ) : Modifier.Node(),
+        LayoutModifierNode,
+        DrawModifierNode {
+        private var isBlurred: Boolean = false
+        private val retryPlacement: () -> Unit = {
+            if (isAttached) {
+                invalidatePlacement()
+            }
+        }
+
+        override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+            val placeable = measurable.measure(constraints)
+            val layerWidth = maxOf(placeable.width, placeable.measuredWidth)
+            val layerHeight = maxOf(placeable.height, placeable.measuredHeight)
+            val radiusPx = radius.toPx()
+            return layout(placeable.width, placeable.height) {
+                val canBlur = radiusPx.isFinite() && radiusPx > 0f
+                val shouldBlur = canBlur && budget.tryAcquireOrUpdate(
+                    owner = this@BudgetedBlurNode,
+                    widthPx = layerWidth,
+                    heightPx = layerHeight,
+                    displayWidthPx = displayWidthPx,
+                    displayHeightPx = displayHeightPx,
+                    onCapacityAvailable = retryPlacement,
+                )
+                val wasBlurred = isBlurred
+                isBlurred = shouldBlur
+                if (wasBlurred != shouldBlur && isAttached) {
+                    invalidateDraw()
+                }
+                if (!shouldBlur) {
+                    if (!canBlur) {
+                        budget.release(this@BudgetedBlurNode)
+                    }
+                    placeable.place(0, 0)
+                } else {
+                    placeable.placeWithLayer(0, 0) {
+                        renderEffect = BlurEffect(radiusPx, radiusPx, TileMode.Clamp)
+                        shape = RectangleShape
+                        clip = true
+                    }
+                }
+            }
+        }
+
+        override fun ContentDrawScope.draw() {
+            if (isBlurred) {
+                drawContent()
+            } else {
+                clipRect {
+                    this@draw.drawContent()
+                }
+            }
+        }
+
+        fun update(newRadius: Dp, newBudget: BlurLayerBudget, newDisplayWidthPx: Int, newDisplayHeightPx: Int) {
+            val budgetChanged = budget !== newBudget
+            val radiusChanged = radius != newRadius
+            val displayChanged = displayWidthPx != newDisplayWidthPx || displayHeightPx != newDisplayHeightPx
+            if (budgetChanged) {
+                budget.release(this)
+                budget = newBudget
+            }
+            if (radiusChanged) {
+                radius = newRadius
+                if (!newRadius.value.isFinite() || newRadius <= 0.dp) {
+                    budget.release(this)
+                }
+            }
+            if (displayChanged) {
+                displayWidthPx = newDisplayWidthPx
+                displayHeightPx = newDisplayHeightPx
+            }
+            if ((budgetChanged || radiusChanged || displayChanged) && isAttached) {
+                invalidatePlacement()
+            }
+        }
+
+        override fun onDetach() {
+            isBlurred = false
+            budget.release(this)
+        }
+
+        override fun onReset() {
+            isBlurred = false
+            budget.release(this)
         }
     }
 
@@ -2208,6 +2365,12 @@ internal fun computeBackgroundImageDrawGeometry(
 
 private const val MAX_BACKGROUND_IMAGE_DIMENSION_PX = 4096f
 private const val ARGB_BYTES_PER_PIXEL = 4L
+
+private val RECTANGULAR_CLIP_MODIFIER: Modifier = Modifier.drawWithContent {
+    clipRect {
+        this@drawWithContent.drawContent()
+    }
+}
 
 // 96 MiB keeps every drawn background strictly below Android's 100 MiB RecordingCanvas per-bitmap
 // draw limit while preserving identity reuse for in-budget bitmaps up to 96 MiB.

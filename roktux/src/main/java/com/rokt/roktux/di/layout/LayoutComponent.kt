@@ -7,6 +7,7 @@ import com.rokt.core.di.Component
 import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.roktux.RoktViewState
 import com.rokt.roktux.component.BackgroundImageMemory
+import com.rokt.roktux.component.BlurLayerBudget
 import com.rokt.roktux.component.PreRenderMeasureImageBudget
 import com.rokt.roktux.event.RoktPlatformEvent
 import com.rokt.roktux.event.RoktUxEvent
@@ -35,6 +36,7 @@ internal class LayoutComponent(
     decodedImageBudget: DecodedImageBudget = DecodedImageBudget(DecodedImageBudget.DEFAULT_MAX_BYTES),
     val backgroundImageMemory: BackgroundImageMemory = BackgroundImageMemory(),
     val preRenderMeasureImageBudget: PreRenderMeasureImageBudget = PreRenderMeasureImageBudget(),
+    val blurLayerBudget: BlurLayerBudget = BlurLayerBudget(),
 ) : Component(
     listOf(
         LayoutModule(
