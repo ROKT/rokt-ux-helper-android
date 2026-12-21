@@ -202,6 +202,39 @@ class ImageLayoutSizeTest {
     }
 
     @Test
+    fun `unbounded intrinsic probe after finite probe keeps bounded fallback on zero-area measure`() = runTest {
+        val resolver = ConstraintsSizeResolver()
+        val policy = ImageMeasurePolicy(
+            intrinsicSize = { Size.Unspecified },
+            hasPainter = { false },
+            contentScale = ContentScale.Fit,
+            sizeResolver = resolver,
+        )
+        val measureScope = testMeasureScope()
+
+        val resolvedSize = async { resolver.size() }
+        runCurrent()
+
+        with(policy) {
+            with(measureScope) {
+                assertEquals(0, maxIntrinsicHeight(emptyList(), width = 240))
+                assertEquals(0, maxIntrinsicHeight(emptyList(), width = Constraints.Infinity))
+            }
+        }
+        runCurrent()
+        assertFalse(resolvedSize.isCompleted)
+
+        with(policy) {
+            with(measureScope) {
+                measure(emptyList(), Constraints.fixed(0, 0))
+            }
+        }
+        runCurrent()
+        assertTrue(resolvedSize.isCompleted)
+        assertEquals(CoilSize(Dimension(240), Dimension.Undefined), resolvedSize.await())
+    }
+
+    @Test
     fun `zero-area measurement without prior intrinsic probe does not resolve a request size`() = runTest {
         val resolver = ConstraintsSizeResolver()
         val policy = ImageMeasurePolicy(

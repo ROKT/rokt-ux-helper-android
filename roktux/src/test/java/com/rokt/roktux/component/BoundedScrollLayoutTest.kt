@@ -1,5 +1,6 @@
 package com.rokt.roktux.component
 
+import android.graphics.Color
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -16,10 +17,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.IntrinsicMeasurable
 import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
@@ -50,6 +54,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import coil3.ColorImage
+import coil3.ImageLoader
+import coil3.intercept.Interceptor
+import coil3.request.SuccessResult
+import coil3.size.Dimension
+import coil3.size.Size
 import com.rokt.modelmapper.data.DataBindingImpl
 import com.rokt.modelmapper.mappers.ExperienceModelMapperImpl
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
@@ -73,6 +83,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.roundToInt
 
 @RunWith(AndroidJUnit4::class)
@@ -1517,6 +1529,648 @@ class BoundedScrollLayoutTest {
         assertEquals(MAX_SCROLL_CONTENT_PX / 128, computedMaxLines)
     }
 
+    @Test
+    fun deeplyNestedAlternatingRowAndColumnIntrinsicsCompleteInBoundedQueries() {
+        var measured = MeasuredIntrinsics()
+        var widthQueries = 0
+        var heightQueries = 0
+
+        composeTestRule.setContent {
+            MeasureIntrinsics(available = 500, onMeasured = { measured = it }) {
+                NestedAlternatingScrollContainers(depth = 60, addFixedSibling = false) {
+                    Layout(
+                        content = {},
+                        measurePolicy = recordingIntrinsicChildPolicy(
+                            minWidth = 80,
+                            maxWidth = 120,
+                            minHeight = 40,
+                            maxHeight = 60,
+                            onWidthQueryHeight = { widthQueries++ },
+                            onHeightQueryWidth = { heightQueries++ },
+                        ),
+                    )
+                }
+            }
+        }
+
+        val totalLeafQueries = widthQueries + heightQueries
+        assertEquals(80, measured.minWidth)
+        assertEquals(120, measured.maxWidth)
+        assertEquals(40, measured.minHeight)
+        assertEquals(60, measured.maxHeight)
+        assertTrue("Expected leaf to be queried at least once", totalLeafQueries > 0)
+        assertTrue("Expected memoised leaf queries <= 32, got $totalLeafQueries", totalLeafQueries <= 32)
+    }
+
+    @Test
+    fun intrinsicPerPolicyCapBoundsDistinctConstraintPaths() {
+        var minWidth = -1
+        val distinctHeightWidths = mutableSetOf<Int>()
+        var heightQueries = 0
+
+        composeTestRule.setContent {
+            Layout(
+                content = {
+                    NestedAlternatingScrollContainers(depth = 40, addFixedSibling = true) {
+                        Layout(
+                            content = {},
+                            measurePolicy = recordingIntrinsicChildPolicy(
+                                minWidth = 200,
+                                maxWidth = 20_000,
+                                minHeight = 200,
+                                maxHeight = 20_000,
+                                onHeightQueryWidth = { width ->
+                                    heightQueries++
+                                    distinctHeightWidths.add(width)
+                                },
+                            ),
+                        )
+                    }
+                },
+            ) { measurables, _ ->
+                minWidth = measurables.single().minIntrinsicWidth(10_000)
+                layout(0, 0) {}
+            }
+        }
+
+        // Without the per-(policy, kind) distinct-constraint cap, 40 alternating levels with fixed siblings
+        // and a large leaf generate ~20 distinct finite width arguments at the leaf; the cap bounds them.
+        assertTrue(
+            "Expected distinct height-query widths <= ${MAX_DISTINCT_QUERIES_PER_POLICY_KIND * 2}, got ${distinctHeightWidths.size}",
+            distinctHeightWidths.size <= MAX_DISTINCT_QUERIES_PER_POLICY_KIND * 2,
+        )
+        assertTrue("Expected bounded leaf height queries, got $heightQueries", heightQueries in 1..(MAX_DISTINCT_QUERIES_PER_POLICY_KIND * 4))
+        assertTrue(minWidth in 1..MAX_SCROLL_CONTENT_PX)
+    }
+
+    @Test
+    fun linearStretchColumnWithManyNestedChildrenMeasuresWidestLastChildExactly() {
+        var measured = MeasuredIntrinsics()
+
+        composeTestRule.setContent {
+            MeasureIntrinsics(available = 50_000, onMeasured = { measured = it }) {
+                BoundedScrollColumn(arrangement = Arrangement.Top, alignment = Alignment.Start) {
+                    repeat(899) {
+                        BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                            BoundedScrollColumn(arrangement = Arrangement.Top, alignment = Alignment.Start) {
+                                Layout(
+                                    content = {},
+                                    measurePolicy = intrinsicChildPolicy(
+                                        minWidth = 10,
+                                        maxWidth = 10,
+                                        minHeight = 10,
+                                        maxHeight = 10,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                        BoundedScrollColumn(arrangement = Arrangement.Top, alignment = Alignment.Start) {
+                            Layout(
+                                content = {},
+                                measurePolicy = intrinsicChildPolicy(
+                                    minWidth = 250,
+                                    maxWidth = 250,
+                                    minHeight = 10,
+                                    maxHeight = 10,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        assertEquals(250, measured.minWidth)
+        assertEquals(250, measured.maxWidth)
+    }
+
+    @Test
+    fun nestedWeightedStretchRowsPreserveConstrainedLeafHeight() {
+        var measuredHeight = -1
+
+        composeTestRule.setContent {
+            Layout(
+                content = {
+                    BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                        NestedWeightedStretchLayers(weights = listOf(196f, 197f, 198f, 199f)) {
+                            Layout(
+                                content = {},
+                                measurePolicy = object : MeasurePolicy {
+                                    override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult = layout(0, 0) {}
+
+                                    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int = 200
+
+                                    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int = 200
+
+                                    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int = if (width == Constraints.Infinity) 200 else width.coerceIn(0, 200)
+
+                                    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int = if (width == Constraints.Infinity) 200 else width.coerceIn(0, 200)
+                                },
+                            )
+                        }
+                    }
+                },
+            ) { measurables, _ ->
+                measuredHeight = measurables.single().minIntrinsicHeight(20)
+                layout(0, 0) {}
+            }
+        }
+
+        assertEquals(20, measuredHeight)
+    }
+
+    @Composable
+    private fun NestedWeightedStretchLayers(weights: List<Float>, leaf: @Composable () -> Unit) {
+        if (weights.isEmpty()) {
+            leaf()
+            return
+        }
+        BoundedScrollColumn(arrangement = Arrangement.Top, alignment = Alignment.Start) {
+            BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                Box(modifier = scrollChildModifier(weight = weights.first(), alignmentBias = null)) {
+                    BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                        NestedWeightedStretchLayers(weights = weights.drop(1), leaf = leaf)
+                    }
+                }
+                Box(modifier = scrollChildModifier(weight = 1f, alignmentBias = null))
+            }
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun nestedTextLayoutCrossingIntrinsicCapPreservesDimensionsAndBoundsWork() {
+        val layers = 24
+        val sampleText = "Representative wrapping copy that spans multiple lines inside nested weighted containers"
+        val textStyle = TextStyle(fontSize = 16.sp, lineHeight = 20.sp)
+        val aboveLayer2MaxHeightWidths = mutableListOf<Int>()
+        val belowLayer2MaxHeightWidths = mutableListOf<Int>()
+        val leafMinHeightWidths = mutableListOf<Int>()
+        val leafMaxHeightWidths = mutableListOf<Int>()
+        var aboveLayer2DistinctCount = 0
+        var belowLayer2QueryCount = 0
+        var leafMaxHeightQueryCount = 0
+        var expectedLeafWidth = -1
+        var leafConstrainedWidth = -1
+        var nestedMinHeight = -1
+        var nestedMaxHeight = -1
+        var nestedMinWidth = -1
+        var nestedMaxWidth = -1
+        var standaloneMinWidth = -1
+        var standaloneMaxWidth = -1
+        var standaloneSingleLineHeight = -1
+        var standaloneWrappedHeight = -1
+
+        fun expectedNestedWidthByLayer(leafWidth: Int): IntArray {
+            val widths = IntArray(layers + 1)
+            widths[0] = leafWidth
+            for (layer in 1..layers) {
+                val weight = (10 + layer).toFloat()
+                val weightUnit = maxOf((widths[layer - 1] / weight).roundToInt(), 1)
+                widths[layer] = 2 + (weightUnit * (weight + 1f)).roundToInt()
+            }
+            return widths
+        }
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                Layout(
+                    content = {
+                        BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                            NestedWeightedTextLayers(
+                                layer = layers,
+                                onAboveLayer2MaxHeight = { aboveLayer2MaxHeightWidths.add(it) },
+                                onBelowLayer2MaxHeight = { belowLayer2MaxHeightWidths.add(it) },
+                            ) {
+                                RecordingIntrinsicWrapper(
+                                    onMinHeightWidth = { leafMinHeightWidths.add(it) },
+                                    onMaxHeightWidth = { leafMaxHeightWidths.add(it) },
+                                ) {
+                                    Text(text = sampleText, style = textStyle)
+                                }
+                            }
+                        }
+                        Text(text = sampleText, style = textStyle)
+                    },
+                ) { measurables, _ ->
+                    val nested = measurables[0]
+                    val standalone = measurables[1]
+                    aboveLayer2MaxHeightWidths.clear()
+                    belowLayer2MaxHeightWidths.clear()
+                    leafMinHeightWidths.clear()
+                    leafMaxHeightWidths.clear()
+
+                    nestedMinHeight = nested.minIntrinsicHeight(300)
+                    aboveLayer2DistinctCount = aboveLayer2MaxHeightWidths.toSet().size
+                    belowLayer2QueryCount = belowLayer2MaxHeightWidths.size
+                    leafMaxHeightQueryCount = leafMaxHeightWidths.size
+                    leafConstrainedWidth = leafMinHeightWidths.single()
+
+                    nestedMaxHeight = nested.maxIntrinsicHeight(300)
+                    nestedMinWidth = nested.minIntrinsicWidth(1000)
+                    nestedMaxWidth = nested.maxIntrinsicWidth(1000)
+                    standaloneMinWidth = standalone.minIntrinsicWidth(1000)
+                    standaloneMaxWidth = standalone.maxIntrinsicWidth(1000)
+                    val standaloneUnboundedWidth = standalone.maxIntrinsicWidth(Constraints.Infinity)
+                    val expectedMaxWidths = expectedNestedWidthByLayer(standaloneUnboundedWidth)
+                    var computedLeafWidth = minOf(expectedMaxWidths[layers], 300)
+                    for (layer in layers downTo 1) {
+                        val weight = (10 + layer).toFloat()
+                        val remainingWidth = (computedLeafWidth - 2).coerceAtLeast(0)
+                        val weightedSpace = ((remainingWidth / (weight + 1f)) * weight).roundToInt()
+                        computedLeafWidth = minOf(expectedMaxWidths[layer - 1], weightedSpace)
+                    }
+                    expectedLeafWidth = computedLeafWidth
+                    standaloneSingleLineHeight = standalone.minIntrinsicHeight(Constraints.Infinity)
+                    standaloneWrappedHeight = standalone.minIntrinsicHeight(expectedLeafWidth)
+                    layout(0, 0) {}
+                }
+            }
+        }
+
+        assertTrue(
+            "Expected > $MAX_DISTINCT_QUERIES_PER_POLICY_KIND distinct maxIntrinsicHeight widths to reach layer 2 so nearestCachedResult runs, got $aboveLayer2DistinctCount",
+            aboveLayer2DistinctCount > MAX_DISTINCT_QUERIES_PER_POLICY_KIND,
+        )
+        assertTrue(
+            "Expected layer 2 child maxIntrinsicHeight queries <= $MAX_DISTINCT_QUERIES_PER_POLICY_KIND, got $belowLayer2QueryCount",
+            belowLayer2QueryCount in 1..MAX_DISTINCT_QUERIES_PER_POLICY_KIND,
+        )
+        assertTrue(
+            "Expected bounded leaf maxIntrinsicHeight queries <= $MAX_DISTINCT_QUERIES_PER_POLICY_KIND, got $leafMaxHeightQueryCount",
+            leafMaxHeightQueryCount in 1..MAX_DISTINCT_QUERIES_PER_POLICY_KIND,
+        )
+        assertEquals(expectedLeafWidth, leafConstrainedWidth)
+        assertTrue(
+            "Expected constrained text height ($standaloneWrappedHeight) to wrap taller than a single line ($standaloneSingleLineHeight)",
+            standaloneWrappedHeight > standaloneSingleLineHeight,
+        )
+        assertEquals(standaloneWrappedHeight, nestedMinHeight)
+        assertTrue(
+            "Expected nearest-constraint fallback maxIntrinsicHeight ($nestedMaxHeight) to stay within [$standaloneSingleLineHeight, $standaloneWrappedHeight]",
+            nestedMaxHeight in standaloneSingleLineHeight..standaloneWrappedHeight,
+        )
+        assertEquals(expectedNestedWidthByLayer(standaloneMinWidth)[layers], nestedMinWidth)
+        assertEquals(expectedNestedWidthByLayer(standaloneMaxWidth)[layers], nestedMaxWidth)
+    }
+
+    @Composable
+    private fun NestedWeightedTextLayers(
+        layer: Int,
+        onAboveLayer2MaxHeight: (Int) -> Unit,
+        onBelowLayer2MaxHeight: (Int) -> Unit,
+        leaf: @Composable () -> Unit,
+    ) {
+        if (layer <= 0) {
+            leaf()
+            return
+        }
+        val weight = (10 + layer).toFloat()
+        BoundedScrollColumn(arrangement = Arrangement.Top, alignment = Alignment.Start) {
+            val rowContent: @Composable () -> Unit = {
+                BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                    Box(Modifier.size(2.dp))
+                    if (layer == 2) {
+                        RecordingIntrinsicWrapper(
+                            modifier = scrollChildModifier(weight = weight, alignmentBias = null),
+                            onMaxHeightWidth = onBelowLayer2MaxHeight,
+                        ) {
+                            BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                                NestedWeightedTextLayers(
+                                    layer = layer - 1,
+                                    onAboveLayer2MaxHeight = onAboveLayer2MaxHeight,
+                                    onBelowLayer2MaxHeight = onBelowLayer2MaxHeight,
+                                    leaf = leaf,
+                                )
+                            }
+                        }
+                    } else {
+                        BoundedScrollRow(
+                            modifier = scrollChildModifier(weight = weight, alignmentBias = null),
+                            arrangement = Arrangement.Start,
+                            alignment = Alignment.Top,
+                        ) {
+                            NestedWeightedTextLayers(
+                                layer = layer - 1,
+                                onAboveLayer2MaxHeight = onAboveLayer2MaxHeight,
+                                onBelowLayer2MaxHeight = onBelowLayer2MaxHeight,
+                                leaf = leaf,
+                            )
+                        }
+                    }
+                    Box(Modifier.size(1.dp).then(scrollChildModifier(weight = 1f, alignmentBias = null)))
+                }
+            }
+            if (layer == 2) {
+                RecordingIntrinsicWrapper(onMaxHeightWidth = onAboveLayer2MaxHeight) {
+                    rowContent()
+                }
+            } else {
+                rowContent()
+            }
+        }
+    }
+
+    @Composable
+    private fun RecordingIntrinsicWrapper(
+        modifier: Modifier = Modifier,
+        onMinHeightWidth: (Int) -> Unit = {},
+        onMaxHeightWidth: (Int) -> Unit = {},
+        content: @Composable () -> Unit,
+    ) {
+        val measurePolicy = object : MeasurePolicy {
+            override fun MeasureScope.measure(
+                measurables: List<Measurable>,
+                constraints: Constraints,
+            ): MeasureResult {
+                val placeable = measurables.single().measure(constraints)
+                return layout(placeable.width, placeable.height) {
+                    placeable.place(0, 0)
+                }
+            }
+
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(
+                measurables: List<IntrinsicMeasurable>,
+                height: Int,
+            ): Int = measurables.single().minIntrinsicWidth(height)
+
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(
+                measurables: List<IntrinsicMeasurable>,
+                height: Int,
+            ): Int = measurables.single().maxIntrinsicWidth(height)
+
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(
+                measurables: List<IntrinsicMeasurable>,
+                width: Int,
+            ): Int {
+                onMinHeightWidth(width)
+                return measurables.single().minIntrinsicHeight(width)
+            }
+
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(
+                measurables: List<IntrinsicMeasurable>,
+                width: Int,
+            ): Int {
+                onMaxHeightWidth(width)
+                return measurables.single().maxIntrinsicHeight(width)
+            }
+        }
+        Layout(modifier = modifier, content = content, measurePolicy = measurePolicy)
+    }
+
+    @Test
+    fun intrinsicMemoisationClearsBetweenMeasurePasses() {
+        val leafWidth = mutableIntStateOf(40)
+        var measured = MeasuredIntrinsics()
+
+        composeTestRule.setContent {
+            val currentWidth = leafWidth.intValue
+            MeasureIntrinsics(available = 500, onMeasured = { measured = it }) {
+                BoundedScrollColumn(arrangement = Arrangement.Top, alignment = Alignment.Start) {
+                    BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                        Layout(
+                            content = {},
+                            measurePolicy = intrinsicChildPolicy(
+                                minWidth = currentWidth,
+                                maxWidth = currentWidth,
+                                minHeight = 20,
+                                maxHeight = 20,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        assertEquals(40, measured.minWidth)
+        composeTestRule.runOnIdle { leafWidth.intValue = 90 }
+        composeTestRule.waitForIdle()
+        assertEquals(90, measured.minWidth)
+    }
+
+    @Test
+    fun deeplyNestedAlternatingStretchDcuiLayoutMeasuresWithoutHanging() {
+        var nestedJson = fixedBoxJson(widthDp = 80, heightDp = 40)
+        for (level in 49 downTo 0) {
+            val type = if (level % 2 == 0) "Row" else "Column"
+            nestedJson = """
+                {
+                  "type": "$type",
+                  "node": {
+                    "children": [$nestedJson]
+                  }
+                }
+            """.trimIndent()
+        }
+        val stretchColumn = parseDcuiNode(
+            """
+            {
+              "type": "Column",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "container": { "alignItems": "stretch" }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [$nestedJson]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val factory = LayoutUiModelFactory()
+        val offerState = emptyOfferState()
+        val layoutComponent = testLayoutComponent()
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                factory.CreateComposable(
+                    model = stretchColumn,
+                    modifier = Modifier.testTag("deep-stretch-column"),
+                    isPressed = false,
+                    offerState = offerState,
+                    isDarkModeEnabled = false,
+                    breakpointIndex = 0,
+                ) {}
+            }
+        }
+
+        composeTestRule.onNodeWithTag("deep-stretch-column").assertWidthIsEqualTo(80.dp)
+        composeTestRule.onNodeWithTag("deep-stretch-column").assertHeightIsEqualTo(40.dp)
+    }
+
+    @Test
+    fun unloadedImageUnderWeightedContainersFiniteUnboundedFiniteKeepsBoundedDownloadSize() {
+        assertUnloadedImageDownloadSizeUnderAlternatingQueries(
+            queryWidths = listOf(240, Constraints.Infinity, 240),
+            expectedObservedWidths = listOf(240, Constraints.Infinity),
+        )
+    }
+
+    @Test
+    fun unloadedImageUnderWeightedContainersUnboundedFiniteUnboundedKeepsBoundedDownloadSize() {
+        assertUnloadedImageDownloadSizeUnderAlternatingQueries(
+            queryWidths = listOf(Constraints.Infinity, 240, Constraints.Infinity),
+            expectedObservedWidths = listOf(Constraints.Infinity, 240),
+        )
+    }
+
+    private fun assertUnloadedImageDownloadSizeUnderAlternatingQueries(
+        queryWidths: List<Int>,
+        expectedObservedWidths: List<Int>,
+    ) {
+        val resolvedSizes = CopyOnWriteArrayList<Size>()
+        val loader = ImageLoader.Builder(InstrumentationRegistry.getInstrumentation().targetContext)
+            .components {
+                add(
+                    Interceptor { chain ->
+                        resolvedSizes.add(chain.size)
+                        SuccessResult(
+                            image = ColorImage(Color.RED, width = 480, height = 240),
+                            request = chain.request,
+                        )
+                    },
+                )
+            }
+            .build()
+        val layoutComponent = testLayoutComponent(imageLoader = loader)
+        val imageComponent = ImageComponent(ModifierFactory())
+        val imageModel = LayoutSchemaUiModel.ImageUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            lightUrl = "https://example.com/weighted-cached-fallback.png",
+            darkUrl = "",
+            title = null,
+            scaleType = ContentScale.Fit,
+            alt = "Weighted cached fallback image",
+        )
+        val observedImageWidths = mutableListOf<Int>()
+        var firstPassObservedWidths: List<Int>? = null
+        val alternatingProbePolicy = object : MeasurePolicy {
+            override fun MeasureScope.measure(
+                measurables: List<Measurable>,
+                constraints: Constraints,
+            ): MeasureResult {
+                val placeable = measurables.single().measure(constraints)
+                return layout(placeable.width, placeable.height) {
+                    placeable.place(0, 0)
+                }
+            }
+
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(
+                measurables: List<IntrinsicMeasurable>,
+                width: Int,
+            ): Int {
+                val child = measurables.single()
+                var last = 0
+                for (probeWidth in queryWidths) {
+                    last = child.maxIntrinsicHeight(probeWidth)
+                }
+                return last
+            }
+        }
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                Layout(
+                    content = {
+                        BoundedScrollColumn(arrangement = Arrangement.Top, alignment = Alignment.Start) {
+                            Layout(
+                                content = {
+                                    BoundedScrollRow(arrangement = Arrangement.Start, alignment = Alignment.Top) {
+                                        BoundedScrollColumn(
+                                            modifier = scrollChildModifier(weight = 1f, alignmentBias = null),
+                                            arrangement = Arrangement.Top,
+                                            alignment = Alignment.Start,
+                                        ) {
+                                            RecordingIntrinsicWrapper(
+                                                modifier = scrollChildModifier(weight = 1f, alignmentBias = null),
+                                                onMaxHeightWidth = { observedImageWidths.add(it) },
+                                            ) {
+                                                imageComponent.Render(
+                                                    model = imageModel,
+                                                    modifier = Modifier,
+                                                    isPressed = false,
+                                                    offerState = emptyOfferState(),
+                                                    isDarkModeEnabled = false,
+                                                    breakpointIndex = 0,
+                                                    onEventSent = {},
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                measurePolicy = alternatingProbePolicy,
+                            )
+                        }
+                    },
+                ) { measurables, _ ->
+                    val outerColumn = measurables.single()
+                    outerColumn.maxIntrinsicHeight(240)
+                    if (firstPassObservedWidths == null) {
+                        firstPassObservedWidths = observedImageWidths.toList()
+                    }
+                    val placeable = outerColumn.measure(Constraints.fixed(0, 0))
+                    layout(placeable.width, placeable.height) {
+                        placeable.place(0, 0)
+                    }
+                }
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { resolvedSizes.isNotEmpty() }
+        assertEquals(expectedObservedWidths, firstPassObservedWidths)
+        assertEquals(Size(Dimension(240), Dimension.Undefined), resolvedSizes.first())
+    }
+
+    @Composable
+    private fun NestedAlternatingScrollContainers(
+        depth: Int,
+        addFixedSibling: Boolean,
+        leaf: @Composable () -> Unit,
+    ) {
+        if (depth <= 0) {
+            leaf()
+            return
+        }
+        if (depth % 2 == 0) {
+            BoundedScrollColumn(
+                arrangement = if (addFixedSibling) Arrangement.spacedBy(1.dp) else Arrangement.Top,
+                alignment = Alignment.Start,
+            ) {
+                if (addFixedSibling) {
+                    Box(Modifier.size(1.dp))
+                }
+                NestedAlternatingScrollContainers(depth - 1, addFixedSibling, leaf)
+            }
+        } else {
+            BoundedScrollRow(
+                arrangement = if (addFixedSibling) Arrangement.spacedBy(1.dp) else Arrangement.Start,
+                alignment = Alignment.Top,
+            ) {
+                if (addFixedSibling) {
+                    Box(Modifier.size(1.dp))
+                }
+                NestedAlternatingScrollContainers(depth - 1, addFixedSibling, leaf)
+            }
+        }
+    }
+
     private fun textLayoutResultIn(containerTag: String): TextLayoutResult {
         val results = mutableListOf<TextLayoutResult>()
         composeTestRule.onNode(
@@ -1594,24 +2248,28 @@ class BoundedScrollLayoutTest {
         """.trimIndent()
     }
 
-    private fun testLayoutComponent(): LayoutComponent = LayoutComponent(
-        experienceResponse = "",
-        parsedExperienceResponse = null,
-        location = "",
-        startTimeStamp = System.currentTimeMillis(),
-        onUxEvent = {},
-        onPlatformEvent = {},
-        onViewStateChange = {},
-        imageLoader = NetworkStrategy().getImageLoader(InstrumentationRegistry.getInstrumentation().targetContext),
-        handleUrlByApp = true,
-        currentOffer = 0,
-        customStates = mapOf(),
-        offerCustomStates = mapOf(),
-        domainStates = mapOf(),
-        edgeToEdgeDisplay = false,
-        mainDispatcher = Dispatchers.Main,
-        ioDispatcher = Dispatchers.IO,
-    )
+    private fun testLayoutComponent(imageLoader: ImageLoader? = null): LayoutComponent {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val resolvedLoader = imageLoader ?: NetworkStrategy().getImageLoader(context)
+        return LayoutComponent(
+            experienceResponse = "",
+            parsedExperienceResponse = null,
+            location = "",
+            startTimeStamp = System.currentTimeMillis(),
+            onUxEvent = {},
+            onPlatformEvent = {},
+            onViewStateChange = {},
+            imageLoader = resolvedLoader,
+            handleUrlByApp = true,
+            currentOffer = 0,
+            customStates = mapOf(),
+            offerCustomStates = mapOf(),
+            domainStates = mapOf(),
+            edgeToEdgeDisplay = false,
+            mainDispatcher = Dispatchers.Main,
+            ioDispatcher = Dispatchers.IO,
+        )
+    }
 
     private fun emptyOfferState(): OfferUiState = OfferUiState(
         currentOfferIndex = 0,

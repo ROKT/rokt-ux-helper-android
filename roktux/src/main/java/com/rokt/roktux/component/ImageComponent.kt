@@ -512,7 +512,12 @@ internal class ImageMeasurePolicy(
     private fun intrinsicMeasuredSize(probeConstraints: Constraints): IntSize {
         val loaded = hasPainter()
         if (!loaded && !probeConstraints.isZero) {
-            pendingIntrinsicConstraints = probeConstraints
+            val existing = pendingIntrinsicConstraints
+            val probeHasBound = probeConstraints.hasBoundedWidth || probeConstraints.hasBoundedHeight
+            val existingHasBound = existing != null && (existing.hasBoundedWidth || existing.hasBoundedHeight)
+            if (probeHasBound || !existingHasBound) {
+                pendingIntrinsicConstraints = probeConstraints
+            }
         } else if (loaded) {
             pendingIntrinsicConstraints = null
         }

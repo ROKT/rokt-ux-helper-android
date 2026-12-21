@@ -18,12 +18,37 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sign
 
 // Compose layout results use 24 bits per dimension (16,777,215 px). Cap well below that ceiling
 // so surrounding padding, margins, or wrapper layouts cannot push a capped container over the limit.
 internal const val MAX_SCROLL_CONTENT_PX = (1 shl 22) - 1
+
+// Cap distinct available-space evaluations per (policy, query kind) in one intrinsic pass so
+// adversarial nesting stays linear in tree size while normal and wide linear traversals stay exact.
+internal const val MAX_DISTINCT_QUERIES_PER_POLICY_KIND = 16
+
+private enum class IntrinsicQueryKind {
+    MIN_WIDTH,
+    MAX_WIDTH,
+    MIN_HEIGHT,
+    MAX_HEIGHT,
+}
+
+private data class IntrinsicPolicyKindKey(val policy: ScrollMeasurePolicy, val kind: IntrinsicQueryKind)
+
+private data class IntrinsicCacheKey(val policy: ScrollMeasurePolicy, val kind: IntrinsicQueryKind, val available: Int)
+
+private data class CachedIntrinsicEntry(val available: Int, val result: Int)
+
+private class IntrinsicQuerySession {
+    val cache = HashMap<IntrinsicCacheKey, Int>()
+    val entries = HashMap<IntrinsicPolicyKindKey, ArrayList<CachedIntrinsicEntry>>()
+}
+
+private val intrinsicSessionLocal = ThreadLocal<IntrinsicQuerySession?>()
 
 internal data class ScrollContentExtent(val size: Int, val childSizes: IntArray, val trailingGap: Int = 0)
 
@@ -271,44 +296,92 @@ private class ScrollMeasurePolicy(
     }
 
     override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
-        if (horizontal) {
-            val safeHeight = height.coerceIntrinsicConstraint()
-            intrinsicMain(measurables) { it.minIntrinsicWidth(safeHeight) }
-        } else {
-            intrinsicCross(measurables, height, { it.maxIntrinsicHeight(Constraints.Infinity) }) { child, space ->
-                child.minIntrinsicWidth(space)
+        memoisedIntrinsic(IntrinsicQueryKind.MIN_WIDTH, height) {
+            if (horizontal) {
+                val safeHeight = height.coerceIntrinsicConstraint()
+                intrinsicMain(measurables) { it.minIntrinsicWidth(safeHeight) }
+            } else {
+                intrinsicCross(measurables, height, { it.maxIntrinsicHeight(Constraints.Infinity) }) { child, space ->
+                    child.minIntrinsicWidth(space)
+                }
             }
         }
 
     override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
-        if (horizontal) {
-            intrinsicCross(measurables, width, { it.maxIntrinsicWidth(Constraints.Infinity) }) { child, space ->
-                child.minIntrinsicHeight(space)
+        memoisedIntrinsic(IntrinsicQueryKind.MIN_HEIGHT, width) {
+            if (horizontal) {
+                intrinsicCross(measurables, width, { it.maxIntrinsicWidth(Constraints.Infinity) }) { child, space ->
+                    child.minIntrinsicHeight(space)
+                }
+            } else {
+                val safeWidth = width.coerceIntrinsicConstraint()
+                intrinsicMain(measurables) { it.minIntrinsicHeight(safeWidth) }
             }
-        } else {
-            val safeWidth = width.coerceIntrinsicConstraint()
-            intrinsicMain(measurables) { it.minIntrinsicHeight(safeWidth) }
         }
 
     override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
-        if (horizontal) {
-            val safeHeight = height.coerceIntrinsicConstraint()
-            intrinsicMain(measurables) { it.maxIntrinsicWidth(safeHeight) }
-        } else {
-            intrinsicCross(measurables, height, { it.maxIntrinsicHeight(Constraints.Infinity) }) { child, space ->
-                child.maxIntrinsicWidth(space)
+        memoisedIntrinsic(IntrinsicQueryKind.MAX_WIDTH, height) {
+            if (horizontal) {
+                val safeHeight = height.coerceIntrinsicConstraint()
+                intrinsicMain(measurables) { it.maxIntrinsicWidth(safeHeight) }
+            } else {
+                intrinsicCross(measurables, height, { it.maxIntrinsicHeight(Constraints.Infinity) }) { child, space ->
+                    child.maxIntrinsicWidth(space)
+                }
             }
         }
 
     override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
-        if (horizontal) {
-            intrinsicCross(measurables, width, { it.maxIntrinsicWidth(Constraints.Infinity) }) { child, space ->
-                child.maxIntrinsicHeight(space)
+        memoisedIntrinsic(IntrinsicQueryKind.MAX_HEIGHT, width) {
+            if (horizontal) {
+                intrinsicCross(measurables, width, { it.maxIntrinsicWidth(Constraints.Infinity) }) { child, space ->
+                    child.maxIntrinsicHeight(space)
+                }
+            } else {
+                val safeWidth = width.coerceIntrinsicConstraint()
+                intrinsicMain(measurables) { it.maxIntrinsicHeight(safeWidth) }
             }
-        } else {
-            val safeWidth = width.coerceIntrinsicConstraint()
-            intrinsicMain(measurables) { it.maxIntrinsicHeight(safeWidth) }
         }
+
+    private inline fun memoisedIntrinsic(kind: IntrinsicQueryKind, available: Int, compute: () -> Int): Int {
+        val existing = intrinsicSessionLocal.get()
+        val isRoot = existing == null
+        val session = existing ?: IntrinsicQuerySession().also { intrinsicSessionLocal.set(it) }
+        return try {
+            val cacheKey = IntrinsicCacheKey(this, kind, available)
+            session.cache[cacheKey]?.let { return it }
+
+            val policyKindKey = IntrinsicPolicyKindKey(this, kind)
+            val policyEntries = session.entries.getOrPut(policyKindKey) { ArrayList() }
+            if (policyEntries.size >= MAX_DISTINCT_QUERIES_PER_POLICY_KIND) {
+                return nearestCachedResult(policyEntries, available)
+            }
+
+            val result = compute()
+            session.cache[cacheKey] = result
+            policyEntries.add(CachedIntrinsicEntry(available, result))
+            result
+        } finally {
+            if (isRoot) {
+                intrinsicSessionLocal.remove()
+            }
+        }
+    }
+
+    private fun nearestCachedResult(entries: List<CachedIntrinsicEntry>, available: Int): Int {
+        if (entries.isEmpty()) return 0
+        var best = entries[0]
+        var bestDistance = abs(best.available.toLong() - available.toLong())
+        for (index in 1 until entries.size) {
+            val candidate = entries[index]
+            val distance = abs(candidate.available.toLong() - available.toLong())
+            if (distance < bestDistance || (distance == bestDistance && candidate.available < best.available)) {
+                best = candidate
+                bestDistance = distance
+            }
+        }
+        return best.result
+    }
 
     private inline fun IntrinsicMeasureScope.intrinsicMain(
         children: List<IntrinsicMeasurable>,
