@@ -1902,21 +1902,34 @@ internal class BudgetedForegroundDecoder(
                 knownDimsOverflow = true
             }
 
-            val hasUnknownIntrinsicAspect = !rootTag.isComplete || dims.hasUnparsed || knownDimsOverflow
+            val hasUnparsedOrIncomplete = !rootTag.isComplete || dims.hasUnparsed || knownDimsOverflow
+            val hasSingleIntrinsicDim = (intrinsicW != null) != (intrinsicH != null)
+            val hasUnknownIntrinsicAspect = hasUnparsedOrIncomplete || hasSingleIntrinsicDim
             if (options.scale == Scale.FILL && hasUnknownIntrinsicAspect) {
                 return null
             }
 
-            val hasKnownDims = !hasUnknownIntrinsicAspect
             val intrinsicWL = if (!knownDimsOverflow) intrinsicW?.let { ceil(it).toLong() } else null
             val intrinsicHL = if (!knownDimsOverflow) intrinsicH?.let { ceil(it).toLong() } else null
+            val singleDimFallback = maxOf(SVG_DEFAULT_SIZE_PX, intrinsicWL ?: 0L, intrinsicHL ?: 0L)
+            val freeHeight = if (hasUnparsedOrIncomplete) {
+                conservativeH
+            } else {
+                maxOf(SVG_DEFAULT_SIZE_PX, intrinsicHL ?: 0L, widthPx ?: 0L)
+            }
+            val freeWidth = if (hasUnparsedOrIncomplete) {
+                conservativeW
+            } else {
+                maxOf(SVG_DEFAULT_SIZE_PX, intrinsicWL ?: 0L, heightPx ?: 0L)
+            }
+            val unparsedW = if (hasSingleIntrinsicDim && intrinsicWL != null) singleDimFallback else conservativeW
+            val unparsedH = if (hasSingleIntrinsicDim && intrinsicHL != null) singleDimFallback else conservativeH
             val (rawW, rawH) = when {
                 widthPx != null && heightPx != null -> widthPx to heightPx
-                widthPx != null -> widthPx to if (hasKnownDims) intrinsicHL ?: widthPx else conservativeH
-                heightPx != null -> (if (hasKnownDims) intrinsicWL ?: heightPx else conservativeW) to heightPx
-                intrinsicWL != null -> intrinsicWL to if (hasKnownDims) intrinsicWL else conservativeH
-                intrinsicHL != null -> (if (hasKnownDims) intrinsicHL else conservativeW) to intrinsicHL
-                hasUnknownIntrinsicAspect -> conservativeW to conservativeH
+                widthPx != null -> widthPx to freeHeight
+                heightPx != null -> freeWidth to heightPx
+                hasUnparsedOrIncomplete -> unparsedW to unparsedH
+                hasSingleIntrinsicDim -> singleDimFallback to singleDimFallback
                 else -> SVG_DEFAULT_SIZE_PX to SVG_DEFAULT_SIZE_PX
             }
 
