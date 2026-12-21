@@ -7,6 +7,7 @@ import com.rokt.modelmapper.uimodel.Module
 import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.StateBlock
 import com.rokt.modelmapper.uimodel.WidthUiModel
+import com.rokt.modelmapper.utils.MAX_COMBINED_CATALOG_ITEMS
 import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
 import com.rokt.network.model.BasicStateStylingBlock
 import com.rokt.network.model.CatalogCombinedCollectionLayoutSchemaTemplateNode
@@ -261,6 +262,7 @@ internal fun transformCatalogCombinedCollection(
 
     val template = catalogCombinedCollection.node.template.toLayoutSchemaModel()
     val childrenByCatalogItem = offerModel?.catalogItems
+        ?.take(MAX_COMBINED_CATALOG_ITEMS)
         ?.mapIndexedNotNull { index, _ ->
             transformLayoutSchemaChildren(index, Module.AddToCart, template)
                 ?.let { child -> index to listOf(child).toImmutableList() }

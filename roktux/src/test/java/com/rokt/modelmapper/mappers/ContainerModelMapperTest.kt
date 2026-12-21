@@ -23,6 +23,7 @@ import com.rokt.modelmapper.uimodel.StringWhenUiCondition
 import com.rokt.modelmapper.uimodel.TransactionData
 import com.rokt.modelmapper.uimodel.WhenUiPredicate
 import com.rokt.modelmapper.uimodel.WidthUiModel
+import com.rokt.modelmapper.utils.MAX_COMBINED_CATALOG_ITEMS
 import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
 import com.rokt.network.model.BackgroundStylingProperties
 import com.rokt.network.model.BasicStateStylingBlock
@@ -227,6 +228,59 @@ class ContainerModelMapperTest {
         assertThat(result.childrenByCatalogItem).containsOnlyKeys(0, 1)
         assertThat(result.childrenByCatalogItem[0]?.single()?.text()).isEqualTo("item-0")
         assertThat(result.childrenByCatalogItem[1]?.single()?.text()).isEqualTo("item-1")
+    }
+
+    @Test
+    fun `transformCatalogCombinedCollection builds at most the maximum number of items bound to leading indices`() {
+        val collection = LayoutSchemaModel.CatalogCombinedCollection(
+            CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = emptyList(),
+                    ),
+                ),
+            ),
+        )
+        val calls = mutableListOf<Int>()
+
+        val result = transformCatalogCombinedCollection(
+            collection,
+            createOfferModel(catalogItemCount = MAX_COMBINED_CATALOG_ITEMS + 20),
+        ) { index, module, _ ->
+            assertThat(module).isEqualTo(Module.AddToCart)
+            calls += index
+            createTextUiModel("item-$index")
+        }
+
+        assertThat(MAX_COMBINED_CATALOG_ITEMS).isEqualTo(128)
+        assertThat(calls).containsExactlyElementsOf((0 until MAX_COMBINED_CATALOG_ITEMS).toList())
+        assertThat(result.childrenByCatalogItem.keys).containsExactlyElementsOf((0 until MAX_COMBINED_CATALOG_ITEMS).toList())
+        assertThat(result.childrenByCatalogItem[0]?.single()?.text()).isEqualTo("item-0")
+        assertThat(result.childrenByCatalogItem[MAX_COMBINED_CATALOG_ITEMS - 1]?.single()?.text())
+            .isEqualTo("item-${MAX_COMBINED_CATALOG_ITEMS - 1}")
+    }
+
+    @Test
+    fun `transformCatalogCombinedCollection builds no items when the offer has none`() {
+        val collection = LayoutSchemaModel.CatalogCombinedCollection(
+            CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = emptyList(),
+                    ),
+                ),
+            ),
+        )
+
+        val result = transformCatalogCombinedCollection(collection, createOfferModel(catalogItemCount = 0)) { index, _, _ ->
+            createTextUiModel("item-$index")
+        }
+
+        assertThat(result.childrenByCatalogItem).isEmpty()
     }
 
     @Test

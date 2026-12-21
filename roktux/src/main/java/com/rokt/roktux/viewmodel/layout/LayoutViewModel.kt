@@ -395,7 +395,7 @@ internal class LayoutViewModel(
             }
 
             is LayoutContract.LayoutEvent.SetActiveCatalogItem -> {
-                updateActiveCatalogItem(event.index)
+                updateActiveCatalogItem(event.offerId, event.index)
             }
 
             is LayoutContract.LayoutEvent.SignalViewed -> {
@@ -893,11 +893,15 @@ internal class LayoutViewModel(
         }
     }
 
-    private fun updateActiveCatalogItem(index: Int) {
+    private fun updateActiveCatalogItem(offerId: Int, index: Int) {
         updateState { currentUiState ->
+            val updatedIndices = currentUiState.offerUiState.activeCatalogItemIndicesByOffer
+                .toMutableMap()
+                .apply { put(offerId, index) }
+                .toImmutableMap()
             currentUiState.copy(
                 offerUiState = currentUiState.offerUiState.copy(
-                    activeCatalogItemIndex = index,
+                    activeCatalogItemIndicesByOffer = updatedIndices,
                 ),
             )
         }

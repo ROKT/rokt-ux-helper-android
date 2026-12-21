@@ -3,14 +3,21 @@ package com.rokt.modelmapper.mappers
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.rokt.core.testutils.TestJsonLoader
 import com.rokt.modelmapper.data.BindData
+import com.rokt.modelmapper.data.DataBinding
 import com.rokt.modelmapper.data.DataBindingImpl
 import com.rokt.modelmapper.model.txn.SelectCatalogItem
+import com.rokt.modelmapper.model.txn.SelectCatalogItemGroup
+import com.rokt.modelmapper.model.txn.SelectCatalogItemGroupAttribute
+import com.rokt.modelmapper.model.txn.SelectCatalogItemGroupOption
 import com.rokt.modelmapper.model.txn.SelectResponse
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
+import com.rokt.modelmapper.uimodel.OfferModel
+import com.rokt.modelmapper.utils.MAX_COMBINED_CATALOG_ITEMS
 import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
 import com.rokt.network.model.BasicTextModel
 import com.rokt.network.model.CatalogCombinedCollectionLayoutSchemaTemplateNode
 import com.rokt.network.model.CatalogCombinedCollectionModel
+import com.rokt.network.model.CatalogDropdownModel
 import com.rokt.network.model.CatalogStackedCollectionLayoutSchemaTemplateNode
 import com.rokt.network.model.CatalogStackedCollectionModel
 import com.rokt.network.model.ColumnModel
@@ -460,6 +467,284 @@ class ExperienceModelMapperImplTest {
     }
 
     @Test
+    fun `transformResponse caps CatalogCombinedCollection expansion at maximum combined items`() {
+        val catalogItems = List(MAX_COMBINED_CATALOG_ITEMS + 50) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val titleText = LayoutSchemaModel.BasicText(BasicTextModel(value = "%^DATA.catalogItem.title^%"))
+        val combined = LayoutSchemaModel.CatalogCombinedCollection(
+            CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                        styles = null,
+                        children = listOf(titleText),
+                    ),
+                ),
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = combined, catalogItems = catalogItems)
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+        val slot = mapped.plugins.first().slots.first()
+
+        assertEquals(MAX_COMBINED_CATALOG_ITEMS + 50, slot.offer?.catalogItems?.size)
+        val mappedCombined = slot.layoutVariant?.layoutVariantSchema
+            as LayoutSchemaUiModel.CatalogCombinedCollectionUiModel
+        assertEquals((0 until MAX_COMBINED_CATALOG_ITEMS).toSet(), mappedCombined.childrenByCatalogItem.keys)
+        listOf(0, MAX_COMBINED_CATALOG_ITEMS - 1).forEach { variantIndex ->
+            val leafColumn = mappedCombined.childrenByCatalogItem[variantIndex]?.single()
+                as LayoutSchemaUiModel.ColumnUiModel
+            assertEquals(
+                BindData.Value("Item $variantIndex"),
+                (leafColumn.children.single() as LayoutSchemaUiModel.BasicTextUiModel).value,
+            )
+        }
+    }
+
+    @Test
+    fun `transformResponse bounds CatalogDropdown catalog items when layout contains CatalogCombinedCollection`() {
+        val totalItems = MAX_COMBINED_CATALOG_ITEMS + 3
+        val catalogItems = List(totalItems) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val group = SelectCatalogItemGroup(
+            groupId = "group-oversized",
+            catalogItemIds = List(totalItems) { "item-$it" },
+            attributes = listOf(
+                SelectCatalogItemGroupAttribute(
+                    attributeId = "size",
+                    label = "Select size",
+                    options = listOf(
+                        SelectCatalogItemGroupOption(label = "First", catalogItemIds = listOf("item-0")),
+                        SelectCatalogItemGroupOption(
+                            label = "Last mapped",
+                            catalogItemIds = listOf("item-${MAX_COMBINED_CATALOG_ITEMS - 1}"),
+                        ),
+                        SelectCatalogItemGroupOption(
+                            label = "Beyond cap",
+                            catalogItemIds = listOf("item-$MAX_COMBINED_CATALOG_ITEMS"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val dropdown = LayoutSchemaModel.CatalogDropdown(
+            CatalogDropdownModel<WhenPredicate>(
+                placeholderValue = "Select an option",
+                unavailableValue = "Unavailable",
+                styles = null,
+                a11yLabel = "Select size",
+            ),
+        )
+        val combined = LayoutSchemaModel.CatalogCombinedCollection(
+            CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+                ),
+            ),
+        )
+        val rootColumn = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                styles = null,
+                children = listOf(dropdown, combined),
+            ),
+        )
+
+        val response = responseWithFirstSlot(
+            schema = rootColumn,
+            catalogItems = catalogItems,
+            catalogItemGroup = group,
+        )
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+        val slot = mapped.plugins.first().slots.first()
+
+        assertEquals(totalItems, slot.offer?.catalogItems?.size)
+        val mappedColumn = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.ColumnUiModel
+        val mappedDropdown = mappedColumn.children[0] as LayoutSchemaUiModel.CatalogDropdownUiModel
+        val mappedCombined = mappedColumn.children[1] as LayoutSchemaUiModel.CatalogCombinedCollectionUiModel
+        assertEquals(MAX_COMBINED_CATALOG_ITEMS, mappedDropdown.catalogItems.size)
+        assertEquals(
+            List(MAX_COMBINED_CATALOG_ITEMS) { "item-$it" },
+            mappedDropdown.catalogItemGroup?.catalogItemIds,
+        )
+        assertEquals((0 until MAX_COMBINED_CATALOG_ITEMS).toSet(), mappedCombined.childrenByCatalogItem.keys)
+    }
+
+    @Test
+    fun `transformResponse keeps full CatalogDropdown catalog items when layout has no CatalogCombinedCollection`() {
+        val totalItems = MAX_COMBINED_CATALOG_ITEMS + 3
+        val catalogItems = List(totalItems) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val group = SelectCatalogItemGroup(
+            groupId = "group-standalone",
+            catalogItemIds = List(totalItems) { "item-$it" },
+            attributes = listOf(
+                SelectCatalogItemGroupAttribute(
+                    attributeId = "size",
+                    label = "Select size",
+                    options = listOf(
+                        SelectCatalogItemGroupOption(
+                            label = "Beyond cap",
+                            catalogItemIds = listOf("item-$MAX_COMBINED_CATALOG_ITEMS"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val dropdown = LayoutSchemaModel.CatalogDropdown(
+            CatalogDropdownModel<WhenPredicate>(
+                placeholderValue = "Select an option",
+                unavailableValue = "Unavailable",
+                styles = null,
+                a11yLabel = "Select size",
+            ),
+        )
+
+        val response = responseWithFirstSlot(
+            schema = dropdown,
+            catalogItems = catalogItems,
+            catalogItemGroup = group,
+        )
+        val mapped = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse().getOrThrow()
+        val slot = mapped.plugins.first().slots.first()
+
+        val mappedDropdown = slot.layoutVariant?.layoutVariantSchema as LayoutSchemaUiModel.CatalogDropdownUiModel
+        assertEquals(totalItems, mappedDropdown.catalogItems.size)
+        assertEquals(totalItems, mappedDropdown.catalogItemGroup?.catalogItemIds?.size)
+        assertTrue(mappedDropdown.catalogItemGroup?.catalogItemIds?.contains("item-$MAX_COMBINED_CATALOG_ITEMS") == true)
+    }
+
+    @Test
+    fun `transformResponse enforces nesting depth limit during combined collection discovery`() {
+        val catalogItems = List(MAX_COMBINED_CATALOG_ITEMS + 2) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val probeValue = "%^DATA.catalogItem.title^%-discovery-depth-probe"
+        var probeBindCalls = 0
+        val delegate = DataBindingImpl()
+        val countingBinding = object : DataBinding {
+            override fun bindValue(
+                value: String,
+                contextKey: String?,
+                offerModel: OfferModel?,
+                itemIndex: Int,
+            ): BindData {
+                if (value == probeValue) {
+                    probeBindCalls++
+                }
+                return delegate.bindValue(value, contextKey, offerModel, itemIndex)
+            }
+        }
+        var deepNode: LayoutSchemaModel = LayoutSchemaModel.BasicText(BasicTextModel(value = "Leaf"))
+        repeat(260) {
+            deepNode = LayoutSchemaModel.Column(
+                ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                    styles = null,
+                    children = listOf(deepNode),
+                ),
+            )
+        }
+        val rootColumn = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                styles = null,
+                children = listOf(
+                    LayoutSchemaModel.BasicText(BasicTextModel(value = probeValue)),
+                    deepNode,
+                ),
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = rootColumn, catalogItems = catalogItems)
+        val result = ExperienceModelMapperImpl(null, response, countingBinding).transformResponse()
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(result.exceptionOrNull()?.message?.contains("nesting depth") == true)
+        assertEquals(0, probeBindCalls)
+    }
+
+    @Test
+    fun `transformResponse rejects sibling CatalogCombinedCollections exceeding aggregate budget`() {
+        val catalogItems = List(MAX_COMBINED_CATALOG_ITEMS) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val sharedCombined = LayoutSchemaModel.CatalogCombinedCollection(
+            CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                styles = null,
+                template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                    ColumnModel<LayoutSchemaModel, WhenPredicate>(styles = null, children = emptyList()),
+                ),
+            ),
+        )
+        val rootColumn = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                styles = null,
+                children = List(40) { sharedCombined },
+            ),
+        )
+
+        val response = responseWithFirstSlot(schema = rootColumn, catalogItems = catalogItems)
+        val result = ExperienceModelMapperImpl(null, response, DataBindingImpl()).transformResponse()
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(result.exceptionOrNull()?.message?.contains("composition budget") == true)
+    }
+
+    @Test
+    fun `transformResponse rejects distinct CatalogCombinedCollections before expanding past budget`() {
+        val catalogItems = List(MAX_COMBINED_CATALOG_ITEMS) { index ->
+            SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
+        }
+        val probeValue = "%^DATA.catalogItem.title^%-budget-probe"
+        val titleText = LayoutSchemaModel.BasicText(BasicTextModel(value = probeValue))
+        val rootColumn = LayoutSchemaModel.Column(
+            ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                styles = null,
+                children = List(40) {
+                    LayoutSchemaModel.CatalogCombinedCollection(
+                        CatalogCombinedCollectionModel<CatalogCombinedCollectionLayoutSchemaTemplateNode, WhenPredicate>(
+                            styles = null,
+                            template = CatalogCombinedCollectionLayoutSchemaTemplateNode.Column(
+                                ColumnModel<LayoutSchemaModel, WhenPredicate>(
+                                    styles = null,
+                                    children = listOf(titleText),
+                                ),
+                            ),
+                        ),
+                    )
+                },
+            ),
+        )
+        var bindCalls = 0
+        val delegate = DataBindingImpl()
+        val countingBinding = object : DataBinding {
+            override fun bindValue(
+                value: String,
+                contextKey: String?,
+                offerModel: OfferModel?,
+                itemIndex: Int,
+            ): BindData {
+                if (value == probeValue) {
+                    bindCalls++
+                }
+                return delegate.bindValue(value, contextKey, offerModel, itemIndex)
+            }
+        }
+
+        val response = responseWithFirstSlot(schema = rootColumn, catalogItems = catalogItems)
+        val result = ExperienceModelMapperImpl(null, response, countingBinding).transformResponse()
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(result.exceptionOrNull()?.message?.contains("composition budget") == true)
+        assertEquals(39 * MAX_COMBINED_CATALOG_ITEMS, bindCalls)
+    }
+
+    @Test
     fun `transformResponse rejects sibling CatalogStackedCollections exceeding aggregate budget`() {
         val catalogItems = List(25) { index ->
             SelectCatalogItem(catalogItemId = "item-$index", title = "Item $index")
@@ -778,6 +1063,7 @@ class ExperienceModelMapperImplTest {
     private fun responseWithFirstSlot(
         schema: LayoutSchemaModel,
         catalogItems: List<SelectCatalogItem>,
+        catalogItemGroup: SelectCatalogItemGroup? = null,
     ): SelectResponse {
         val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
         val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
@@ -787,7 +1073,10 @@ class ExperienceModelMapperImplTest {
             val updatedSlots = config.slots.mapIndexed { index, slot ->
                 if (index == 0) {
                     slot.copy(
-                        offer = slot.offer?.copy(catalogItems = catalogItems),
+                        offer = slot.offer?.copy(
+                            catalogItems = catalogItems,
+                            catalogItemGroup = catalogItemGroup ?: slot.offer.catalogItemGroup,
+                        ),
                         layoutVariant = slot.layoutVariant?.copy(layoutVariantSchema = schema),
                     )
                 } else {

@@ -116,6 +116,40 @@ class MarketingViewModelTest : BaseViewModelTest() {
     }
 
     @Test
+    fun `SetOfferCustomState event for currentOffer should preserve selection across subsequent SetCustomState`() = runTest {
+        val dropdownKey = "CatalogDropdown.0.selectedIndex"
+        val otherKey = "otherKey"
+
+        viewModel.setEvent(
+            LayoutContract.LayoutEvent.SetOfferCustomState(
+                0,
+                mapOf(dropdownKey to 1),
+            ),
+        )
+        val firstEffect = viewModel.effect.first()
+        assertThat(firstEffect).isInstanceOf(MarketingVariantContract.LayoutVariantEffect.PropagateEvent::class.java)
+        assertThat((firstEffect as MarketingVariantContract.LayoutVariantEffect.PropagateEvent).event).isEqualTo(
+            LayoutContract.LayoutEvent.SetOfferCustomState(
+                0,
+                mapOf(dropdownKey to 1),
+            ),
+        )
+
+        viewModel.setEvent(LayoutContract.LayoutEvent.SetCustomState(otherKey, 2))
+        val viewState = viewModel.viewState.value as BaseContract.BaseViewState.Success
+        val secondEffect = viewModel.effect.first()
+        assertThat(viewState.value.customState)
+            .containsEntry(dropdownKey, 1)
+            .containsEntry(otherKey, 2)
+        assertThat((secondEffect as MarketingVariantContract.LayoutVariantEffect.PropagateEvent).event).isEqualTo(
+            LayoutContract.LayoutEvent.SetOfferCustomState(
+                0,
+                mapOf(dropdownKey to 1, otherKey to 2),
+            ),
+        )
+    }
+
+    @Test
     fun `UserInteracted should set the SetSignalViewed effect only once`() = runTest {
         // Given
         val event = LayoutContract.LayoutEvent.UserInteracted

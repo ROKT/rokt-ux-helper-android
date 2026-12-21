@@ -4,6 +4,7 @@ import com.rokt.modelmapper.data.BindData
 import com.rokt.modelmapper.data.DataBinding
 import com.rokt.modelmapper.hmap.HMap
 import com.rokt.modelmapper.hmap.TypedKey
+import com.rokt.modelmapper.hmap.get
 import com.rokt.modelmapper.hmap.set
 import com.rokt.modelmapper.model.txn.SelectAddress
 import com.rokt.modelmapper.model.txn.SelectCatalogItem
@@ -46,6 +47,7 @@ import com.rokt.modelmapper.uimodel.ResponseOptionModel
 import com.rokt.modelmapper.uimodel.SignalType
 import com.rokt.modelmapper.uimodel.SlotModel
 import com.rokt.modelmapper.uimodel.TransactionData
+import com.rokt.modelmapper.utils.MAX_COMBINED_CATALOG_ITEMS
 import com.rokt.modelmapper.utils.MAX_STACKED_CATALOG_ITEMS
 import com.rokt.network.model.LayoutSchemaModel
 import com.rokt.roktux.logging.RoktUXLogger
@@ -444,6 +446,16 @@ class ExperienceModelMapperImpl(
         imageNodeBudget: ImageNodeBudget = ImageNodeBudget(),
     ): MappedNode {
         val collectionCache = HashMap<CatalogCollectionCacheKey, CachedCatalogCollection>()
+        val compositionBudget = CompositionInstanceBudget()
+        val dropdownOfferModel = if (
+            offerModel != null &&
+            offerModel.catalogItems.size > MAX_COMBINED_CATALOG_ITEMS &&
+            containsCatalogCombinedCollection(layoutSchemaModel)
+        ) {
+            offerModel.withBoundedCatalogItems(MAX_COMBINED_CATALOG_ITEMS)
+        } else {
+            offerModel
+        }
         val workStack = ArrayDeque<TransformFrame>()
         val valueStack = ArrayDeque<MappedNode>()
 
@@ -549,7 +561,11 @@ class ExperienceModelMapperImpl(
                         }
 
                         is LayoutSchemaModel.CatalogCombinedCollection -> {
-                            stackedCost = mappedChildren.maxOfOrNull { it.stackedCost } ?: 0
+                            var totalCost = addStackedCost(0, frame.itemCount)
+                            mappedChildren.forEach { child ->
+                                totalCost = addStackedCost(totalCost, child.stackedCost)
+                            }
+                            stackedCost = totalCost
                             val collectionBudget = scope.parentBudget.fork()
                             collectionBudget.consume(scope.maxItemImagesUsed)
                             collectionBudget.consumeCloseButtonReserve(scope.maxItemCloseButtonReserveUsed)
@@ -688,8 +704,10 @@ class ExperienceModelMapperImpl(
                     handleEnterFrame(
                         frame = frame,
                         offerModel = offerModel,
+                        dropdownOfferModel = dropdownOfferModel,
                         allowDistribution = allowDistribution,
                         collectionCache = collectionCache,
+                        compositionBudget = compositionBudget,
                         workStack = workStack,
                         valueStack = valueStack,
                     )
@@ -703,8 +721,10 @@ class ExperienceModelMapperImpl(
     private fun handleEnterFrame(
         frame: TransformFrame.Enter,
         offerModel: OfferModel?,
+        dropdownOfferModel: OfferModel?,
         allowDistribution: Boolean,
         collectionCache: MutableMap<CatalogCollectionCacheKey, CachedCatalogCollection>,
+        compositionBudget: CompositionInstanceBudget,
         workStack: ArrayDeque<TransformFrame>,
         valueStack: ArrayDeque<MappedNode>,
     ) {
@@ -811,7 +831,7 @@ class ExperienceModelMapperImpl(
             is LayoutSchemaModel.CatalogDropdown -> {
                 val mapped = transformCatalogDropdown(
                     node,
-                    offerModel,
+                    dropdownOfferModel,
                     nextCatalogDropdownAttributeIndex++,
                     imageNodeBudget,
                 )
@@ -836,6 +856,7 @@ class ExperienceModelMapperImpl(
                     inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                     scopeDropdowns = false,
                     collectionCache = collectionCache,
+                    compositionBudget = compositionBudget,
                     workStack = workStack,
                     valueStack = valueStack,
                 )
@@ -845,13 +866,14 @@ class ExperienceModelMapperImpl(
                 scheduleCatalogCollection(
                     node = node,
                     template = node.node.template.toLayoutSchemaModel(),
-                    itemCount = offerModel?.catalogItems?.size ?: 0,
+                    itemCount = minOf(offerModel?.catalogItems?.size ?: 0, MAX_COMBINED_CATALOG_ITEMS),
                     responseContextKey = responseContextKey,
                     depth = frame.depth,
                     imageNodeBudget = imageNodeBudget,
                     inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
                     scopeDropdowns = true,
                     collectionCache = collectionCache,
+                    compositionBudget = compositionBudget,
                     workStack = workStack,
                     valueStack = valueStack,
                 )
@@ -999,6 +1021,7 @@ class ExperienceModelMapperImpl(
         inCatalogCollectionTemplate: Boolean,
         scopeDropdowns: Boolean,
         collectionCache: Map<CatalogCollectionCacheKey, CachedCatalogCollection>,
+        compositionBudget: CompositionInstanceBudget,
         workStack: ArrayDeque<TransformFrame>,
         valueStack: ArrayDeque<MappedNode>,
     ) {
@@ -1018,6 +1041,7 @@ class ExperienceModelMapperImpl(
             if (depth + cached.maxRelativeDepth > MAX_LAYOUT_NESTING_DEPTH) {
                 throw PluginLayoutBudgetExceededException("Layout nesting depth exceeds maximum supported depth")
             }
+            compositionBudget.reserve(cached.stackedCost)
             imageNodeBudget.consume(cached.imagesUsed)
             imageNodeBudget.consumeCloseButtonReserve(cached.closeButtonReserveUsed)
             imageNodeBudget.consumeBackground(cached.backgroundImagesUsed)
@@ -1036,6 +1060,7 @@ class ExperienceModelMapperImpl(
             return
         }
 
+        compositionBudget.reserve(itemCount)
         val stackedBudget = if (scopeDropdowns) null else imageNodeBudget.fork()
         val collectionScope = CollectionScope(
             parentBudget = imageNodeBudget,
@@ -1163,9 +1188,140 @@ class ExperienceModelMapperImpl(
 
     private fun addStackedCost(base: Int, delta: Int): Int {
         if (delta > MAX_STACKED_CATALOG_COMPOSITION_INSTANCES - base) {
-            throw PluginLayoutBudgetExceededException("Nested CatalogStackedCollection exceeds composition budget")
+            throw PluginLayoutBudgetExceededException("Catalog collection exceeds composition budget")
         }
         return base + delta
+    }
+
+    private inner class CompositionInstanceBudget {
+        private var scheduled: Int = 0
+
+        fun reserve(delta: Int) {
+            scheduled = addStackedCost(scheduled, delta)
+        }
+    }
+
+    private fun containsCatalogCombinedCollection(root: LayoutSchemaModel): Boolean {
+        val stack = ArrayDeque<DiscoveryFrame>()
+        stack.addLast(DiscoveryFrame(node = root, depth = 0, inCatalogCollectionTemplate = false))
+        while (stack.isNotEmpty()) {
+            val frame = stack.removeLast()
+            if (frame.depth > MAX_LAYOUT_NESTING_DEPTH) {
+                throw PluginLayoutBudgetExceededException("Layout nesting depth exceeds maximum supported depth")
+            }
+            val nextDepth = frame.depth + 1
+            fun pushChildren(children: List<LayoutSchemaModel>) {
+                for (index in children.lastIndex downTo 0) {
+                    stack.addLast(
+                        DiscoveryFrame(
+                            node = children[index],
+                            depth = nextDepth,
+                            inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
+                        ),
+                    )
+                }
+            }
+            when (val node = frame.node) {
+                is LayoutSchemaModel.CatalogCombinedCollection -> {
+                    if (frame.inCatalogCollectionTemplate) {
+                        throw PluginLayoutBudgetExceededException(
+                            "Nested catalog collections inside a collection template are not supported",
+                        )
+                    }
+                    return true
+                }
+
+                is LayoutSchemaModel.CatalogStackedCollection -> {
+                    if (frame.inCatalogCollectionTemplate) {
+                        throw PluginLayoutBudgetExceededException(
+                            "Nested catalog collections inside a collection template are not supported",
+                        )
+                    }
+                    stack.addLast(
+                        DiscoveryFrame(
+                            node = node.node.template.toLayoutSchemaModel(),
+                            depth = nextDepth,
+                            inCatalogCollectionTemplate = true,
+                        ),
+                    )
+                }
+
+                is LayoutSchemaModel.When -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.Column -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.ScrollableColumn -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.Row -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.ScrollableRow -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.ZStack -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.CreativeResponse -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.CloseButton -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.StaticLink -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.ToggleButtonStateTrigger -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.ProgressControl -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.Overlay -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.BottomSheet -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.CatalogResponseButton -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.CatalogDevicePayButton -> pushChildren(node.node.children)
+
+                is LayoutSchemaModel.AccessibilityGrouped -> {
+                    stack.addLast(
+                        DiscoveryFrame(
+                            node = node.node.child.toLayoutSchemaModel(),
+                            depth = nextDepth,
+                            inCatalogCollectionTemplate = frame.inCatalogCollectionTemplate,
+                        ),
+                    )
+                }
+
+                is LayoutSchemaModel.BasicText,
+                is LayoutSchemaModel.RichText,
+                is LayoutSchemaModel.ProgressIndicator,
+                is LayoutSchemaModel.OneByOneDistribution,
+                is LayoutSchemaModel.GroupedDistribution,
+                is LayoutSchemaModel.CarouselDistribution,
+                is LayoutSchemaModel.StaticImage,
+                is LayoutSchemaModel.DataImage,
+                is LayoutSchemaModel.DataIcon,
+                is LayoutSchemaModel.StaticIcon,
+                is LayoutSchemaModel.DataImageCarousel,
+                is LayoutSchemaModel.CatalogDropdown,
+                is LayoutSchemaModel.CatalogImageGallery,
+                is LayoutSchemaModel.SlideStateTrigger,
+                -> Unit
+            }
+        }
+        return false
+    }
+
+    private fun OfferModel.withBoundedCatalogItems(maxItems: Int): OfferModel {
+        val boundedItems = catalogItems.take(maxItems).toImmutableList()
+        val boundedGroup = catalogItemGroup?.let { group ->
+            val allowedCatalogItemIds = boundedItems
+                .mapNotNull { it.properties.get<String>(KEY_CATALOG_ITEM_ID) }
+                .toSet()
+            group.copy(
+                catalogItemIds = group.catalogItemIds
+                    .filter { it in allowedCatalogItemIds }
+                    .toImmutableList(),
+            )
+        }
+        return copy(
+            catalogItems = boundedItems,
+            catalogItemGroup = boundedGroup,
+        )
     }
 
     private fun buildContainerUiModel(
@@ -1432,6 +1588,12 @@ class ExperienceModelMapperImpl(
             val itemCount: Int,
         ) : TransformFrame
     }
+
+    private data class DiscoveryFrame(
+        val node: LayoutSchemaModel,
+        val depth: Int,
+        val inCatalogCollectionTemplate: Boolean,
+    )
 
     companion object {
         private const val MAX_STACKED_CATALOG_COMPOSITION_INSTANCES = 5_000

@@ -14,7 +14,8 @@ import com.rokt.roktux.viewmodel.layout.OfferUiState
 
 internal fun LayoutSchemaUiModel.CatalogCombinedCollectionUiModel.visibleChildren(
     index: Int,
-): List<LayoutSchemaUiModel?> = childrenByCatalogItem[index] ?: childrenByCatalogItem.values.firstOrNull().orEmpty()
+): List<LayoutSchemaUiModel?> = childrenByCatalogItem[index]
+    ?: if (index == 0) childrenByCatalogItem.values.firstOrNull().orEmpty() else emptyList()
 
 internal class CatalogCombinedCollectionComponent(
     private val factory: LayoutUiModelFactory,
@@ -42,7 +43,7 @@ internal class CatalogCombinedCollectionComponent(
         val canUseIntrinsicSize = remember(model, offerLayoutsHostSubcomposition) {
             !model.hostsSubcomposition(offerLayoutsHostSubcomposition)
         }
-        val activeChildren = model.visibleChildren(offerState.activeCatalogItemIndex)
+        val activeChildren = model.visibleChildren(offerState.activeCatalogItemIndexForCurrentOffer())
 
         BoundedScrollColumn(
             arrangement = container.verticalArrangement,

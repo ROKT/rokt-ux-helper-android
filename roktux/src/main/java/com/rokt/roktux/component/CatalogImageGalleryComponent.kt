@@ -162,7 +162,7 @@ internal class CatalogImageGalleryComponent(
                         offerId = offerState.currentOfferIndex,
                         action = action,
                         context = RoktUserInteractionContext.CatalogImageGallery,
-                        catalogItemIndex = offerState.activeCatalogItemIndex,
+                        catalogItemIndex = offerState.activeCatalogItemIndexForCurrentOffer(),
                     ),
                 )
             }

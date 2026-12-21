@@ -66,6 +66,18 @@ internal class MarketingViewModel(
                 }
             }
 
+            is LayoutContract.LayoutEvent.SetOfferCustomState -> {
+                if (event.offerId == currentOffer) {
+                    runtimeState.replaceOfferCustomStates(currentOffer, event.customState)
+                    updateState { currentUiState ->
+                        currentUiState.copy(
+                            customState = runtimeState.offerCustomStates(currentOffer).toImmutableMap(),
+                        )
+                    }
+                }
+                setEffect { MarketingVariantContract.LayoutVariantEffect.PropagateEvent(event) }
+            }
+
             is LayoutContract.LayoutEvent.UserInteracted -> {
                 offerViewedJob?.cancel()
                 if (signalViewedSent.compareAndSet(false, true)) {

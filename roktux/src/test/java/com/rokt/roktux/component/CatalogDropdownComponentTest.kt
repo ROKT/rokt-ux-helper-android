@@ -183,9 +183,9 @@ class CatalogDropdownComponentTest : BaseDcuiEspressoTest() {
 
         composeTestRule.waitUntil(timeoutMillis = 5_000) {
             getCapturedEvents().contains(
-                LayoutContract.LayoutEvent.SetCustomState(
-                    key = "CatalogDropdown.0.selectedIndex",
-                    value = 1,
+                LayoutContract.LayoutEvent.SetOfferCustomState(
+                    offerId = 0,
+                    customState = mapOf("CatalogDropdown.0.selectedIndex" to 1),
                 ),
             ) && getCapturedEvents().contains(LayoutContract.LayoutEvent.SetActiveCatalogItem(index = 1))
         }

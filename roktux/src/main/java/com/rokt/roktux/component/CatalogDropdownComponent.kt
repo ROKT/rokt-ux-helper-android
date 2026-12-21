@@ -69,13 +69,19 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
         val options = attribute.options
         if (options.size < MIN_VISIBLE_OPTIONS) return
 
-        val selectedIndex = offerState.customState[model.customStateKey]
+        val currentOfferCustomState =
+            offerState.offerCustomStates[offerState.currentOfferIndex.toString()].orEmpty()
+        val selectedIndex = currentOfferCustomState[model.customStateKey]
             ?.takeIf { it in options.indices }
         val validationFieldKey = model.validationFieldKey?.takeIf { it.isNotBlank() }
         val validationCoordinator = LocalLayoutComponent.current[ValidationCoordinator::class.java]
         val selectedIndexState = rememberUpdatedState(selectedIndex)
-        var pendingSelectedIndex by remember(model.customStateKey) { mutableStateOf<Int?>(null) }
-        var validationStatus by remember(validationFieldKey) { mutableStateOf(ValidationStatus.VALID) }
+        var pendingSelectedIndex by remember(offerState.currentOfferIndex, model.customStateKey) {
+            mutableStateOf<Int?>(null)
+        }
+        var validationStatus by remember(offerState.currentOfferIndex, validationFieldKey) {
+            mutableStateOf(ValidationStatus.VALID)
+        }
         var isExpanded by remember { mutableStateOf(false) }
         var headSize by remember { mutableStateOf(IntSize.Zero) }
         var boxBounds by remember { mutableStateOf<IntRect?>(null) }
@@ -94,11 +100,12 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
             index = breakpointIndex,
             isPressed = isPressed,
         )
-        LaunchedEffect(selectedIndex) {
+        LaunchedEffect(offerState.currentOfferIndex, selectedIndex) {
             pendingSelectedIndex = null
         }
         RegisterValidator(
             validationCoordinator = validationCoordinator,
+            offerIndex = offerState.currentOfferIndex,
             validationFieldKey = validationFieldKey,
             validation = {
                 if ((pendingSelectedIndex ?: selectedIndexState.value) == null) {
@@ -190,13 +197,19 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
                                     val activeItemIndex = resolveActiveCatalogItemIndex(model, updatedSelections)
                                     pendingSelectedIndex = optionIndex
                                     onEventSent(
-                                        LayoutContract.LayoutEvent.SetCustomState(
-                                            model.customStateKey,
-                                            optionIndex,
+                                        LayoutContract.LayoutEvent.SetOfferCustomState(
+                                            offerId = offerState.currentOfferIndex,
+                                            customState = currentOfferCustomState +
+                                                (model.customStateKey to optionIndex),
                                         ),
                                     )
                                     activeItemIndex?.let {
-                                        onEventSent(LayoutContract.LayoutEvent.SetActiveCatalogItem(activeItemIndex))
+                                        onEventSent(
+                                            LayoutContract.LayoutEvent.SetActiveCatalogItem(
+                                                index = activeItemIndex,
+                                                offerId = offerState.currentOfferIndex,
+                                            ),
+                                        )
                                         onEventSent(
                                             LayoutContract.LayoutEvent.UserInteractionSelected(
                                                 offerId = offerState.currentOfferIndex,
@@ -232,11 +245,12 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
     @Composable
     private fun RegisterValidator(
         validationCoordinator: ValidationCoordinator,
+        offerIndex: Int,
         validationFieldKey: String?,
         validation: () -> ValidationStatus,
         onStatusChange: (ValidationStatus) -> Unit,
     ) {
-        val owner = remember(validationFieldKey) { Any() }
+        val owner = remember(offerIndex, validationFieldKey) { Any() }
         DisposableEffect(validationCoordinator, validationFieldKey, owner) {
             if (validationFieldKey != null) {
                 validationCoordinator.registerField(
@@ -582,8 +596,10 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
         offerState: OfferUiState,
     ): Map<Int, Int> {
         val attributes = model.catalogItemGroup?.attributes ?: return emptyMap()
+        val offerCustomState = offerState.offerCustomStates[offerState.currentOfferIndex.toString()]
+            ?: return emptyMap()
         return attributes.indices.mapNotNull { attributeIndex ->
-            offerState.customState[selectionStateKey(attributeIndex)]?.let { selectedIndex ->
+            offerCustomState[selectionStateKey(attributeIndex)]?.let { selectedIndex ->
                 if (selectedIndex in attributes[attributeIndex].options.indices) {
                     attributeIndex to selectedIndex
                 } else {

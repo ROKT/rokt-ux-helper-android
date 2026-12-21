@@ -33,5 +33,9 @@ internal data class OfferUiState(
     val offerCustomStates: ImmutableMap<String, ImmutableMap<String, Int>> =
         emptyMap<String, ImmutableMap<String, Int>>().toImmutableMap(),
     val activeCatalogItemIndex: Int = 0,
+    val activeCatalogItemIndicesByOffer: ImmutableMap<Int, Int> = persistentMapOf(),
     val preparedRichText: ImmutableMap<String, ParsedRichText> = persistentMapOf(),
-)
+) {
+    fun activeCatalogItemIndexForCurrentOffer(): Int =
+        activeCatalogItemIndicesByOffer[currentOfferIndex] ?: activeCatalogItemIndex
+}

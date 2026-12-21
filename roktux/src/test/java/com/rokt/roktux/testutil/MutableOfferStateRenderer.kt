@@ -3,7 +3,6 @@ package com.rokt.roktux.testutil
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -29,13 +28,19 @@ import kotlinx.coroutines.Dispatchers
 
 internal class MutableOfferStateController {
     private var updateCustomState: ((String, Int) -> Unit)? = null
+    private var updateCurrentOfferIndex: ((Int) -> Unit)? = null
 
     fun setCustomState(key: String, value: Int) {
         updateCustomState?.invoke(key, value) ?: error("Mutable offer state renderer is not ready")
     }
 
-    internal fun bind(updateCustomState: (String, Int) -> Unit) {
+    fun setCurrentOfferIndex(offerIndex: Int) {
+        updateCurrentOfferIndex?.invoke(offerIndex) ?: error("Mutable offer state renderer is not ready")
+    }
+
+    internal fun bind(updateCustomState: (String, Int) -> Unit, updateCurrentOfferIndex: (Int) -> Unit) {
         this.updateCustomState = updateCustomState
+        this.updateCurrentOfferIndex = updateCurrentOfferIndex
     }
 }
 
@@ -43,6 +48,7 @@ internal fun BaseDcuiEspressoTest.renderParsedModelWithMutableOfferState(
     initialCustomState: PersistentMap<String, Int> = persistentMapOf(),
     initialOfferCustomStates: PersistentMap<String, PersistentMap<String, Int>> = persistentMapOf(),
     initialActiveCatalogItemIndex: Int = 0,
+    initialCurrentOfferIndex: Int = 0,
     testTag: String = DCUI_COMPONENT_TAG,
 ): MutableOfferStateController {
     val controller = MutableOfferStateController()
@@ -50,11 +56,19 @@ internal fun BaseDcuiEspressoTest.renderParsedModelWithMutableOfferState(
     composeTestRule.setContent {
         var customState by remember { mutableStateOf(initialCustomState) }
         var offerCustomStates by remember { mutableStateOf(initialOfferCustomStates) }
-        var activeCatalogItemIndex by remember { mutableIntStateOf(initialActiveCatalogItemIndex) }
+        var currentOfferIndex by remember { mutableStateOf(initialCurrentOfferIndex) }
+        var activeCatalogItemIndicesByOffer by remember {
+            mutableStateOf<PersistentMap<Int, Int>>(persistentMapOf())
+        }
         SideEffect {
-            controller.bind { key, value ->
-                customState = customState.put(key, value)
-            }
+            controller.bind(
+                updateCustomState = { key, value ->
+                    customState = customState.put(key, value)
+                },
+                updateCurrentOfferIndex = { offerIndex ->
+                    currentOfferIndex = offerIndex
+                },
+            )
         }
 
         CompositionLocalProvider(
@@ -86,14 +100,15 @@ internal fun BaseDcuiEspressoTest.renderParsedModelWithMutableOfferState(
                 modifier = Modifier.testTag(testTag),
                 isPressed = false,
                 offerState = OfferUiState(
-                    currentOfferIndex = 0,
+                    currentOfferIndex = currentOfferIndex,
                     lastOfferIndex = 0,
                     viewableItems = 1,
                     creativeCopy = persistentMapOf(),
                     breakpoints = persistentMapOf("default" to 0),
                     customState = customState,
                     offerCustomStates = offerCustomStates,
-                    activeCatalogItemIndex = activeCatalogItemIndex,
+                    activeCatalogItemIndex = initialActiveCatalogItemIndex,
+                    activeCatalogItemIndicesByOffer = activeCatalogItemIndicesByOffer,
                 ),
                 isDarkModeEnabled = false,
                 breakpointIndex = 0,
@@ -112,7 +127,10 @@ internal fun BaseDcuiEspressoTest.renderParsedModelWithMutableOfferState(
                     }
 
                     is LayoutContract.LayoutEvent.SetActiveCatalogItem -> {
-                        activeCatalogItemIndex = event.index
+                        activeCatalogItemIndicesByOffer = activeCatalogItemIndicesByOffer.put(
+                            event.offerId,
+                            event.index,
+                        )
                     }
 
                     else -> Unit

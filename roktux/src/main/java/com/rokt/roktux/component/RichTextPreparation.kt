@@ -22,13 +22,14 @@ internal fun prepareInitialRichText(
     nextOffer: LayoutSchemaUiModel? = null,
 ): ImmutableMap<String, ParsedRichText> {
     val prepared = mutableMapOf<String, ParsedRichText>()
-    val nextCatalogIndex = offerState.activeCatalogItemIndex + 1
+    val activeCatalogIndex = offerState.activeCatalogItemIndexForCurrentOffer()
+    val nextCatalogIndex = activeCatalogIndex + 1
     val adjacent = ArrayDeque<LayoutSchemaUiModel>()
     val pending = ArrayDeque<LayoutSchemaUiModel>()
     pending.addLast(layout)
     offer?.let(pending::addLast)
     prepareRichText(pending, offerState, prepared, parseHtml) { node ->
-        val visible = node.visibleChildren(offerState.activeCatalogItemIndex)
+        val visible = node.visibleChildren(activeCatalogIndex)
         val next = node.childrenByCatalogItem[nextCatalogIndex]
         if (next != null && next !== visible) {
             next.take(MAX_ADJACENT_RICH_TEXT_NODES - adjacent.size).forEach { it?.let(adjacent::addLast) }
@@ -51,7 +52,7 @@ internal fun prepareInitialRichText(
             warmOnly = true,
             nodeBudget = remainingNodes,
         ) { node ->
-            node.visibleChildren(nextOfferState.activeCatalogItemIndex)
+            node.visibleChildren(nextOfferState.activeCatalogItemIndexForCurrentOffer())
         }
     }
     return prepared.toImmutableMap()

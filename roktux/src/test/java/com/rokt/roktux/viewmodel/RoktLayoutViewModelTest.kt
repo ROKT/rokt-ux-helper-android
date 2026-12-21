@@ -816,6 +816,22 @@ class RoktLayoutViewModelTest : BaseViewModelTest() {
     }
 
     @Test
+    fun `SetActiveCatalogItem scopes selection to originating offer`() = runTest {
+        // Act
+        layoutViewModel.setEvent(LayoutContract.LayoutEvent.SetActiveCatalogItem(index = 150, offerId = 1))
+
+        // Assert
+        val successState = layoutViewModel.viewState.first {
+            it is BaseContract.BaseViewState.Success &&
+                it.value.offerUiState.activeCatalogItemIndicesByOffer[1] == 150
+        } as BaseContract.BaseViewState.Success
+        val offerUiState = successState.value.offerUiState
+        assertThat(offerUiState.copy(currentOfferIndex = 1).activeCatalogItemIndexForCurrentOffer()).isEqualTo(150)
+        assertThat(offerUiState.copy(currentOfferIndex = 0).activeCatalogItemIndexForCurrentOffer()).isEqualTo(0)
+        assertThat(offerUiState.copy(currentOfferIndex = 2).activeCatalogItemIndexForCurrentOffer()).isEqualTo(0)
+    }
+
+    @Test
     fun `SetOfferCustomState Event should update custom state and propagate the event`() = runTest {
         // Arrange
         val key = "key"
