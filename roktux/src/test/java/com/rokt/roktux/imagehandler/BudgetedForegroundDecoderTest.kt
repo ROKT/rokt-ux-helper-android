@@ -1,8 +1,11 @@
 package com.rokt.roktux.imagehandler
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Gainmap
 import android.util.Base64
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import coil3.BitmapImage
 import coil3.Extras
 import coil3.ImageLoader
 import coil3.asImage
@@ -11,6 +14,7 @@ import coil3.decode.DecodeResult
 import coil3.decode.Decoder
 import coil3.decode.ImageSource
 import coil3.fetch.SourceFetchResult
+import coil3.memory.MemoryCache
 import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.Options
@@ -33,6 +37,8 @@ import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.Charset
@@ -2378,6 +2384,337 @@ class BudgetedForegroundDecoderTest {
             BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
             BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(truncatedGzip)),
         )
+    }
+
+    @Test
+    @Config(sdk = [34])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun stripsTrailingSecondaryGainmapJpegBeforeDelegateDecodes() = runTest {
+        val primaryBitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val primaryOut = ByteArrayOutputStream()
+        assertTrue(primaryBitmap.compress(Bitmap.CompressFormat.JPEG, 85, primaryOut))
+        val rawPrimaryJpeg = primaryOut.toByteArray()
+
+        val gainmapBitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val gainmapOut = ByteArrayOutputStream()
+        assertTrue(gainmapBitmap.compress(Bitmap.CompressFormat.JPEG, 85, gainmapOut))
+        val rawGainmapJpeg = gainmapOut.toByteArray()
+
+        val (primaryWithHeaders, ultraHdrJpeg) = buildUltraHdrJpeg(rawPrimaryJpeg, rawGainmapJpeg)
+
+        val unwrapped = checkNotNull(BitmapFactory.decodeByteArray(ultraHdrJpeg, 0, ultraHdrJpeg.size))
+        assertEquals(16, unwrapped.width)
+        assertEquals(16, unwrapped.height)
+        assertTrue(ultraHdrJpeg.size > primaryWithHeaders.size)
+
+        val budget = DecodedImageBudget(maximumBytes = 10_000L)
+        val owner = ForegroundImageLeaseOwner()
+        var bytesSeenByDelegate: ByteArray? = null
+        val factory = BudgetedForegroundDecoderFactory(
+            budget = budget,
+            leaseOwner = owner,
+            delegateFactory = Decoder.Factory { res, _, _ ->
+                Decoder {
+                    val delegateBytes = res.source.source().readByteArray()
+                    bytesSeenByDelegate = delegateBytes
+                    val decoded = checkNotNull(
+                        BitmapFactory.decodeByteArray(
+                            delegateBytes,
+                            0,
+                            delegateBytes.size,
+                        ),
+                    )
+                    DecodeResult(image = decoded.asImage(), isSampled = false)
+                }
+            },
+        )
+        val decoder = checkNotNull(
+            factory.create(
+                result = sourceResult(ultraHdrJpeg, "image/jpeg"),
+                options = Options(context = context, size = Size.ORIGINAL),
+                imageLoader = ImageLoader(context),
+            ),
+        )
+
+        val result = checkNotNull(decoder.decode())
+        val wrappedBytes = checkNotNull(bytesSeenByDelegate)
+        assertTrue(primaryWithHeaders.contentEquals(wrappedBytes))
+        val decodedBitmap = (result.image as BitmapImage).bitmap
+        assertFalse(decodedBitmap.hasGainmap())
+        assertEquals(16, decodedBitmap.width)
+        assertEquals(16, decodedBitmap.height)
+    }
+
+    private fun buildUltraHdrJpeg(
+        rawPrimaryJpeg: ByteArray,
+        rawGainmapJpeg: ByteArray,
+    ): Pair<ByteArray, ByteArray> {
+        fun buildXmpApp1(xml: String): ByteArray {
+            val header = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
+            val body = xml.toByteArray(Charsets.UTF_8)
+            val segLen = 2 + header.size + body.size
+            require(segLen <= 0xFFFF)
+            val out = ByteArrayOutputStream()
+            out.write(0xFF)
+            out.write(0xE1)
+            out.write((segLen ushr 8) and 0xFF)
+            out.write(segLen and 0xFF)
+            out.write(header)
+            out.write(body)
+            return out.toByteArray()
+        }
+
+        val gainmapXmp = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.1.2">
+              <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about=""
+                  xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+                  hdrgm:Version="1.0"
+                  hdrgm:GainMapMin="0.0"
+                  hdrgm:GainMapMax="1.0"
+                  hdrgm:Gamma="1.0"
+                  hdrgm:OffsetSDR="0.015625"
+                  hdrgm:OffsetHDR="0.015625"
+                  hdrgm:HDRCapacityMin="0.0"
+                  hdrgm:HDRCapacityMax="1.0"
+                  hdrgm:BaseRenditionIsHDR="False"/>
+              </rdf:RDF>
+            </x:xmpmeta>
+        """.trimIndent()
+        val gainmapApp1 = buildXmpApp1(gainmapXmp)
+        val secondaryJpeg = rawGainmapJpeg.copyOfRange(0, 2) +
+            gainmapApp1 +
+            rawGainmapJpeg.copyOfRange(2, rawGainmapJpeg.size)
+
+        val primaryXmp = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.1.2">
+              <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about=""
+                  xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+                  xmlns:Container="http://ns.google.com/photos/1.0/container/"
+                  xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+                  hdrgm:Version="1.0">
+                  <Container:Directory>
+                    <rdf:Seq>
+                      <rdf:li rdf:parseType="Resource">
+                        <Container:Item
+                          Item:Semantic="Primary"
+                          Item:Mime="image/jpeg"/>
+                      </rdf:li>
+                      <rdf:li rdf:parseType="Resource">
+                        <Container:Item
+                          Item:Semantic="GainMap"
+                          Item:Mime="image/jpeg"
+                          Item:Length="${secondaryJpeg.size}"/>
+                      </rdf:li>
+                    </rdf:Seq>
+                  </Container:Directory>
+                </rdf:Description>
+              </rdf:RDF>
+            </x:xmpmeta>
+        """.trimIndent()
+        val primaryApp1 = buildXmpApp1(primaryXmp)
+
+        val mpfTiffSize = 82
+        val mpfSegmentSize = 2 + 2 + 4 + mpfTiffSize
+        val primaryWithHeadersSize = rawPrimaryJpeg.size + primaryApp1.size + mpfSegmentSize
+        val secondaryOffsetFromMpfTiff = rawPrimaryJpeg.size + (mpfTiffSize - 2)
+
+        val mpf = ByteArrayOutputStream()
+        fun writeU16Be(v: Int) {
+            mpf.write((v ushr 8) and 0xFF)
+            mpf.write(v and 0xFF)
+        }
+        fun writeU32Be(v: Int) {
+            mpf.write((v ushr 24) and 0xFF)
+            mpf.write((v ushr 16) and 0xFF)
+            mpf.write((v ushr 8) and 0xFF)
+            mpf.write(v and 0xFF)
+        }
+        mpf.write(0xFF)
+        mpf.write(0xE2)
+        writeU16Be(2 + 4 + mpfTiffSize)
+        mpf.write("MPF\u0000".toByteArray(Charsets.US_ASCII))
+        mpf.write('M'.code)
+        mpf.write('M'.code)
+        writeU16Be(42)
+        writeU32Be(8)
+        writeU16Be(3)
+        writeU16Be(0xB000)
+        writeU16Be(7)
+        writeU32Be(4)
+        mpf.write("0100".toByteArray(Charsets.US_ASCII))
+        writeU16Be(0xB001)
+        writeU16Be(4)
+        writeU32Be(1)
+        writeU32Be(2)
+        writeU16Be(0xB002)
+        writeU16Be(7)
+        writeU32Be(32)
+        writeU32Be(50)
+        writeU32Be(0)
+        writeU32Be(0x20030000)
+        writeU32Be(primaryWithHeadersSize)
+        writeU32Be(0)
+        writeU32Be(0)
+        writeU32Be(0x00000000)
+        writeU32Be(secondaryJpeg.size)
+        writeU32Be(secondaryOffsetFromMpfTiff)
+        writeU32Be(0)
+        val mpfSegment = mpf.toByteArray()
+        require(mpfSegment.size == mpfSegmentSize)
+
+        val primaryWithHeaders = rawPrimaryJpeg.copyOfRange(0, 2) +
+            primaryApp1 +
+            mpfSegment +
+            rawPrimaryJpeg.copyOfRange(2, rawPrimaryJpeg.size)
+        return primaryWithHeaders to (primaryWithHeaders + secondaryJpeg)
+    }
+
+    @Test
+    @Config(sdk = [34])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun preservesEmbeddedExifThumbnailInsideApp1WhileStrippingTrailingBytes() = runTest {
+        val primaryBitmap = Bitmap.createBitmap(16, 8, Bitmap.Config.ARGB_8888)
+        val primaryOut = ByteArrayOutputStream()
+        assertTrue(primaryBitmap.compress(Bitmap.CompressFormat.JPEG, 90, primaryOut))
+        val primaryJpeg = primaryOut.toByteArray()
+
+        val thumbnailBitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val thumbnailOut = ByteArrayOutputStream()
+        assertTrue(thumbnailBitmap.compress(Bitmap.CompressFormat.JPEG, 75, thumbnailOut))
+        val thumbnailJpeg = thumbnailOut.toByteArray()
+        assertEquals(0xFF, thumbnailJpeg[0].toInt() and 0xFF)
+        assertEquals(0xD8, thumbnailJpeg[1].toInt() and 0xFF)
+        assertEquals(0xFF, thumbnailJpeg[thumbnailJpeg.size - 2].toInt() and 0xFF)
+        assertEquals(0xD9, thumbnailJpeg[thumbnailJpeg.size - 1].toInt() and 0xFF)
+
+        val primaryWithThumbnail = embedExifThumbnailInApp1(primaryJpeg, thumbnailJpeg)
+        val trailingPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+        val wrapped = BudgetedForegroundDecoder.wrapWithStreamingJpegPrimaryOnlySource(
+            sourceResult(primaryWithThumbnail + trailingPayload, "image/jpeg"),
+        )
+        val read = wrapped.source.source().readByteArray()
+        assertTrue(primaryWithThumbnail.contentEquals(read))
+        val decoded = checkNotNull(BitmapFactory.decodeByteArray(read, 0, read.size))
+        assertEquals(16, decoded.width)
+        assertEquals(8, decoded.height)
+    }
+
+    private fun embedExifThumbnailInApp1(primaryJpeg: ByteArray, thumbnailJpeg: ByteArray): ByteArray {
+        val tiff = ByteArrayOutputStream()
+        fun writeU16Be(v: Int) {
+            tiff.write((v ushr 8) and 0xFF)
+            tiff.write(v and 0xFF)
+        }
+        fun writeU32Be(v: Int) {
+            tiff.write((v ushr 24) and 0xFF)
+            tiff.write((v ushr 16) and 0xFF)
+            tiff.write((v ushr 8) and 0xFF)
+            tiff.write(v and 0xFF)
+        }
+        tiff.write('M'.code)
+        tiff.write('M'.code)
+        writeU16Be(42)
+        writeU32Be(8)
+        writeU16Be(1)
+        writeU16Be(0x0112)
+        writeU16Be(3)
+        writeU32Be(1)
+        writeU16Be(6)
+        writeU16Be(0)
+        writeU32Be(26)
+        writeU16Be(2)
+        writeU16Be(0x0201)
+        writeU16Be(4)
+        writeU32Be(1)
+        writeU32Be(56)
+        writeU16Be(0x0202)
+        writeU16Be(4)
+        writeU32Be(1)
+        writeU32Be(thumbnailJpeg.size)
+        writeU32Be(0)
+        tiff.write(thumbnailJpeg)
+        val tiffBytes = tiff.toByteArray()
+
+        val app1 = ByteArrayOutputStream()
+        app1.write(0xFF)
+        app1.write(0xE1)
+        val segmentLength = 2 + 6 + tiffBytes.size
+        require(segmentLength <= 0xFFFF)
+        app1.write((segmentLength ushr 8) and 0xFF)
+        app1.write(segmentLength and 0xFF)
+        app1.write("Exif".toByteArray(Charsets.US_ASCII))
+        app1.write(0)
+        app1.write(0)
+        app1.write(tiffBytes)
+        return primaryJpeg.copyOfRange(0, 2) + app1.toByteArray() + primaryJpeg.copyOfRange(2, primaryJpeg.size)
+    }
+
+    @Test
+    @Config(sdk = [34])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun chargesGainmapBitmapBytesInDecodedForegroundBudgetAndRejectsOversizedGainmap() = runTest {
+        val primaryBytes = encodePng(width = 10, height = 10)
+        val smallGainmapBitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).apply {
+            setGainmap(Gainmap(Bitmap.createBitmap(20, 20, Bitmap.Config.ARGB_8888)))
+        }
+        val expectedSmallTotal = (10L * 10L * 4L) + (20L * 20L * 4L)
+        val exactBudget = DecodedImageBudget(maximumBytes = expectedSmallTotal)
+        val exactOwner = ForegroundImageLeaseOwner()
+        val exactDecoder = BudgetedForegroundDecoder(
+            result = sourceResult(primaryBytes, mimeType = "image/png"),
+            options = Options(context = context, size = Size(10, 10)),
+            delegate = Decoder { DecodeResult(image = smallGainmapBitmap.asImage(), isSampled = false) },
+            budget = exactBudget,
+            leaseOwner = exactOwner,
+        )
+
+        assertNotNull(exactDecoder.decode())
+        assertEquals(0L, exactBudget.availableBytes())
+        exactOwner.dispose()
+        assertEquals(expectedSmallTotal, exactBudget.availableBytes())
+
+        val hugeGainmapBitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).apply {
+            setGainmap(Gainmap(Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)))
+        }
+        val expectedHugeTotal = (10L * 10L * 4L) + (100L * 100L * 4L)
+        val tightBudget = DecodedImageBudget(maximumBytes = 10_000L)
+        val tightOwner = ForegroundImageLeaseOwner()
+        val tightDecoder = BudgetedForegroundDecoder(
+            result = sourceResult(primaryBytes, mimeType = "image/png"),
+            options = Options(context = context, size = Size(10, 10)),
+            delegate = Decoder { DecodeResult(image = hugeGainmapBitmap.asImage(), isSampled = false) },
+            budget = tightBudget,
+            leaseOwner = tightOwner,
+        )
+
+        try {
+            tightDecoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (e: DecodedImageBudgetExceededException) {
+            assertEquals(expectedHugeTotal, e.requiredBytes)
+            assertTrue(e.exceedsTotalAllowance)
+        }
+        assertFalse(tightOwner.hasLease())
+        assertEquals(10_000L, tightBudget.availableBytes())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun boundedSdkMemoryCacheSkipsCachingGainmapBitmapsAndEvictsStaleKey() {
+        val cache = checkNotNull(NetworkStrategy().getImageLoader(context).memoryCache)
+        val key = MemoryCache.Key("https://example.com/ultrahdr.jpg")
+        val sdrBitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888)
+        cache[key] = MemoryCache.Value(sdrBitmap.asImage())
+        assertNotNull(cache[key])
+
+        val gainmapBitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).apply {
+            setGainmap(Gainmap(Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)))
+        }
+        cache[key] = MemoryCache.Value(gainmapBitmap.asImage())
+        assertNull(cache[key])
     }
 
     private fun sourceResult(bytes: ByteArray, mimeType: String): SourceFetchResult = SourceFetchResult(

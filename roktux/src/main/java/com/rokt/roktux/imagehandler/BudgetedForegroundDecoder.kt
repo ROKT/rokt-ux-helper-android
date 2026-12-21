@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import coil3.BitmapImage
+import coil3.Image
 import coil3.ImageLoader
 import coil3.annotation.ExperimentalCoilApi
 import coil3.decode.DecodeResult
@@ -116,11 +117,12 @@ internal class BudgetedForegroundDecoderFactory(
         }
         val prologGuarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
         val rootGuarded = BudgetedForegroundDecoder.wrapWithStreamingSingleRootSvgGuard(prologGuarded.fetchResult)
-        val delegate = delegateFactory?.create(rootGuarded.fetchResult, effectiveOptions, imageLoader)
-            ?: imageLoader.components.newDecoder(rootGuarded.fetchResult, effectiveOptions, imageLoader)?.first
+        val jpegGuarded = BudgetedForegroundDecoder.wrapWithStreamingJpegPrimaryOnlySource(rootGuarded.fetchResult)
+        val delegate = delegateFactory?.create(jpegGuarded, effectiveOptions, imageLoader)
+            ?: imageLoader.components.newDecoder(jpegGuarded, effectiveOptions, imageLoader)?.first
             ?: return null
         return BudgetedForegroundDecoder(
-            result = rootGuarded.fetchResult,
+            result = jpegGuarded,
             options = effectiveOptions,
             delegate = delegate,
             budget = budget,
@@ -152,7 +154,7 @@ internal class BudgetedForegroundDecoder(
         val preflight = preflightEstimator(result, options)
         if (preflight is PreflightEstimate.Unbounded) {
             throw DecodedImageBudgetExceededException(
-                message = "Unable to bound decoded foreground SVG size before allocation",
+                message = "Unable to bound decoded foreground image size before allocation",
                 exceedsTotalAllowance = true,
             )
         }
@@ -200,7 +202,15 @@ internal class BudgetedForegroundDecoder(
 
         val image = decoded.image
         val identity: Any = (image as? BitmapImage)?.bitmap ?: image
-        val actualBytes = image.size.coerceAtLeast(1L)
+        val measuredBytes = decodedImageRetainedBytes(image)
+        if (measuredBytes == null) {
+            lease?.close()
+            throw DecodedImageBudgetExceededException(
+                message = "Unable to weigh decoded foreground image allocation",
+                exceedsTotalAllowance = true,
+            )
+        }
+        val actualBytes = measuredBytes.coerceAtLeast(1L)
         if (lease != null && lease.tryRetain(identity, actualBytes)) {
             if (!leaseOwner.attach(lease, identity)) {
                 lease.close()
@@ -236,7 +246,7 @@ internal class BudgetedForegroundDecoder(
         /** Format is not recognized by BitmapFactory or SVG; enforce budget on the decoded result. */
         data object UnknownFormat : PreflightEstimate
 
-        /** Recognized SVG whose dimensions cannot be bounded safely before decoding. */
+        /** Recognized image whose decoded allocation cannot be bounded safely before decoding. */
         data object Unbounded : PreflightEstimate
     }
 
@@ -418,6 +428,147 @@ internal class BudgetedForegroundDecoder(
                 ),
                 guard = guardSource,
             )
+        }
+
+        internal fun wrapWithStreamingJpegPrimaryOnlySource(result: SourceFetchResult): SourceFetchResult {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return result
+            val source = result.source.source()
+            val peek = source.peek()
+            if (!peek.request(2L)) return result
+            val b0 = peek.buffer[0L].toInt() and 0xFF
+            val b1 = peek.buffer[1L].toInt() and 0xFF
+            if (b0 != 0xFF || b1 != 0xD8) return result
+            val guarded = JpegPrimaryOnlySource(source).buffer()
+            return SourceFetchResult(
+                source = ImageSource(source = guarded, fileSystem = result.source.fileSystem),
+                mimeType = result.mimeType,
+                dataSource = result.dataSource,
+            )
+        }
+
+        private class JpegPrimaryOnlySource(delegate: Source) : ForwardingSource(delegate) {
+            private enum class State {
+                START_0,
+                START_1,
+                HEADER_SEEK_FF,
+                HEADER_MARKER,
+                SEG_LEN_HI,
+                SEG_LEN_LO,
+                SEG_PAYLOAD,
+                SCAN_DATA,
+                SCAN_MARKER,
+            }
+
+            private var state = State.START_0
+            private var segLenHi = 0
+            private var skipRemaining = 0
+            private var afterSegmentInScan = false
+            private var eofReached = false
+
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (eofReached) return -1L
+                if (byteCount <= 0L) return 0L
+                val temp = Buffer()
+                val read = super.read(temp, minOf(byteCount, 8192L))
+                if (read == -1L) {
+                    eofReached = true
+                    return -1L
+                }
+                if (read == 0L) return 0L
+                val bytes = temp.readByteArray(read)
+                var emitCount = bytes.size
+                for (i in bytes.indices) {
+                    advance(bytes[i].toInt() and 0xFF)
+                    if (eofReached) {
+                        emitCount = i + 1
+                        break
+                    }
+                }
+                sink.write(bytes, 0, emitCount)
+                return emitCount.toLong()
+            }
+
+            private fun advance(b: Int) {
+                when (state) {
+                    State.START_0 -> {
+                        if (b == 0xFF) state = State.START_1 else eofReached = true
+                    }
+
+                    State.START_1 -> {
+                        if (b == 0xD8) state = State.HEADER_SEEK_FF else eofReached = true
+                    }
+
+                    State.HEADER_SEEK_FF -> {
+                        if (b == 0xFF) state = State.HEADER_MARKER
+                    }
+
+                    State.HEADER_MARKER -> when {
+                        b == 0xFF -> Unit
+
+                        b == 0x00 || b == 0x01 || b in 0xD0..0xD8 -> state = State.HEADER_SEEK_FF
+
+                        b == 0xD9 -> eofReached = true
+
+                        b == 0xDA -> {
+                            afterSegmentInScan = true
+                            state = State.SEG_LEN_HI
+                        }
+
+                        else -> {
+                            afterSegmentInScan = false
+                            state = State.SEG_LEN_HI
+                        }
+                    }
+
+                    State.SEG_LEN_HI -> {
+                        segLenHi = b
+                        state = State.SEG_LEN_LO
+                    }
+
+                    State.SEG_LEN_LO -> {
+                        val segLen = (segLenHi shl 8) or b
+                        if (segLen < 2) {
+                            eofReached = true
+                        } else {
+                            skipRemaining = segLen - 2
+                            state = if (skipRemaining == 0) {
+                                if (afterSegmentInScan) State.SCAN_DATA else State.HEADER_SEEK_FF
+                            } else {
+                                State.SEG_PAYLOAD
+                            }
+                        }
+                    }
+
+                    State.SEG_PAYLOAD -> {
+                        skipRemaining--
+                        if (skipRemaining <= 0) {
+                            state = if (afterSegmentInScan) State.SCAN_DATA else State.HEADER_SEEK_FF
+                        }
+                    }
+
+                    State.SCAN_DATA -> {
+                        if (b == 0xFF) state = State.SCAN_MARKER
+                    }
+
+                    State.SCAN_MARKER -> when {
+                        b == 0xFF -> Unit
+
+                        b == 0x00 || b == 0x01 || b in 0xD0..0xD8 -> state = State.SCAN_DATA
+
+                        b == 0xD9 -> eofReached = true
+
+                        b == 0xDA -> {
+                            afterSegmentInScan = true
+                            state = State.SEG_LEN_HI
+                        }
+
+                        else -> {
+                            afterSegmentInScan = false
+                            state = State.SEG_LEN_HI
+                        }
+                    }
+                }
+            }
         }
 
         internal fun inspectSvgPrologPrefix(mimeType: String?, source: BufferedSource): SvgPrologVerdict {
@@ -3283,10 +3434,48 @@ internal class BudgetedForegroundDecoder(
             else -> 4L
         }
 
-        private fun safeMultiply(a: Long, b: Long): Long? {
+        internal fun safeMultiply(a: Long, b: Long): Long? {
             if (a <= 0L || b <= 0L) return null
             if (a > Long.MAX_VALUE / b) return null
             return a * b
         }
+
+        internal fun safeAdd(a: Long, b: Long): Long? {
+            if (a < 0L || b < 0L) return null
+            if (a > Long.MAX_VALUE - b) return null
+            return a + b
+        }
     }
+}
+
+internal fun decodedImageRetainedBytes(image: Image): Long? {
+    if (image !is BitmapImage) {
+        return image.size
+    }
+    val bitmap = image.bitmap
+    if (bitmap.isRecycled) return null
+    val rowBytes = BudgetedForegroundDecoder.safeMultiply(bitmap.rowBytes.toLong(), bitmap.height.toLong())
+        ?: return null
+    val allocBytes = bitmap.allocationByteCount.toLong()
+    if (allocBytes < 0L) return null
+    val primaryBytes = maxOf(image.size.coerceAtLeast(0L), allocBytes, rowBytes)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && bitmap.hasGainmap()) {
+        val gainmapBitmap = bitmap.gainmap?.gainmapContents ?: return null
+        if (gainmapBitmap.isRecycled) return null
+        val gmRowBytes = BudgetedForegroundDecoder.safeMultiply(
+            gainmapBitmap.rowBytes.toLong(),
+            gainmapBitmap.height.toLong(),
+        ) ?: return null
+        val gmAlloc = gainmapBitmap.allocationByteCount.toLong()
+        if (gmAlloc < 0L) return null
+        val gainmapBytes = maxOf(gmAlloc, gmRowBytes)
+        return BudgetedForegroundDecoder.safeAdd(primaryBytes, gainmapBytes)
+    }
+    return primaryBytes
+}
+
+internal fun hasUnweighedGainmap(image: Image): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+    val bitmap = (image as? BitmapImage)?.bitmap ?: return false
+    return bitmap.isRecycled || bitmap.hasGainmap()
 }

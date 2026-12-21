@@ -144,9 +144,21 @@ private object RejectLayoutImage : Interceptor {
         ErrorResult(null, chain.request, IllegalArgumentException("Unsupported layout image source"))
 }
 
-private fun boundedSdkMemoryCache(): MemoryCache = MemoryCache.Builder()
-    .maxSizeBytes(DecodedImageBudget.DEFAULT_MAX_BYTES)
-    .build()
+private fun boundedSdkMemoryCache(): MemoryCache = GainmapBoundedMemoryCache(
+    MemoryCache.Builder()
+        .maxSizeBytes(DecodedImageBudget.DEFAULT_MAX_BYTES)
+        .build(),
+)
+
+private class GainmapBoundedMemoryCache(private val delegate: MemoryCache) : MemoryCache by delegate {
+    override fun set(key: MemoryCache.Key, value: MemoryCache.Value) {
+        if (hasUnweighedGainmap(value.image)) {
+            delegate.remove(key)
+            return
+        }
+        delegate[key] = value
+    }
+}
 
 @Immutable
 interface ImageHandlingStrategy {

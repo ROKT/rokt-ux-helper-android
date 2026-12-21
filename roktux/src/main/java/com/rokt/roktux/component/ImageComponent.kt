@@ -49,6 +49,7 @@ import com.rokt.roktux.imagehandler.BudgetedForegroundDecoderFactory
 import com.rokt.roktux.imagehandler.DecodedImageBudget
 import com.rokt.roktux.imagehandler.DecodedImageBudgetExceededException
 import com.rokt.roktux.imagehandler.ForegroundImageLeaseOwner
+import com.rokt.roktux.imagehandler.decodedImageRetainedBytes
 import com.rokt.roktux.viewmodel.layout.LayoutContract
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.coroutines.flow.combine
@@ -293,11 +294,16 @@ internal class ImageComponent(private val modifierFactory: ModifierFactory) :
             onSuccess = { state ->
                 sampledDecodeScale = lookupSampledDecodeScale(state.result)
                 val image = state.result.image
-                val actualBytes = image.size
+                val measuredBytes = decodedImageRetainedBytes(image)
                 val identity: Any = (image as? BitmapImage)?.bitmap ?: image
-                if (actualBytes > 0L && !leaseOwner.hasLeaseFor(identity)) {
+                if (measuredBytes == null) {
                     leaseOwner.release()
-                    when (val result = decodedImageBudget.tryAttachRetainedResult(identity, actualBytes)) {
+                    probeBudget?.markOmitted()
+                    onImageError = true
+                    onImageLoadSettled?.invoke(url)
+                } else if (measuredBytes > 0L && !leaseOwner.hasLeaseFor(identity)) {
+                    leaseOwner.release()
+                    when (val result = decodedImageBudget.tryAttachRetainedResult(identity, measuredBytes)) {
                         is DecodedImageBudget.LeaseResult.Acquired -> {
                             if (!leaseOwner.attach(result.lease, identity)) {
                                 result.lease.close()

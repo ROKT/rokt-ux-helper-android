@@ -1,6 +1,8 @@
 package com.rokt.roktux.component
 
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Gainmap
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
@@ -12,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import coil3.ColorImage
 import coil3.ImageLoader
+import coil3.asImage
 import coil3.intercept.Interceptor
 import coil3.request.ErrorResult
 import coil3.request.SuccessResult
@@ -31,6 +34,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -759,6 +764,104 @@ class ImageComponentBudgetTest {
             .assertIsDisplayed()
         assertEquals(5, requestedMaxEdges.size)
         assertEquals(250, requestedMaxEdges[4])
+    }
+
+    @Test
+    @Config(sdk = [34])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun rejectsCachedGainmapBitmapExceedingForegroundBudget() {
+        val budget = DecodedImageBudget(maximumBytes = 20_000L)
+        val imageUrl = "https://example.com/oversized-gainmap.jpg"
+        val settled = CopyOnWriteArrayList<String>()
+        val bitmapWithHugeGainmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).apply {
+            setGainmap(Gainmap(Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)))
+        }
+        val loader = ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components {
+                add(
+                    Interceptor { chain ->
+                        SuccessResult(
+                            image = bitmapWithHugeGainmap.asImage(),
+                            request = chain.request,
+                        )
+                    },
+                )
+            }
+            .build()
+        val layout = createLayoutComponent(loader, budget)
+        val component = ImageComponent(ModifierFactory())
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layout,
+                LocalImageLoadSettled provides { settled.add(it) },
+            ) {
+                component.Render(
+                    model = imageModel(url = imageUrl, alt = "Oversized gainmap photo", scaleType = ContentScale.Fit),
+                    modifier = Modifier.size(50.dp, 50.dp),
+                    isPressed = false,
+                    offerState = emptyOfferState(),
+                    isDarkModeEnabled = false,
+                    breakpointIndex = 0,
+                    onEventSent = {},
+                )
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { settled.contains(imageUrl) }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithContentDescription("Oversized gainmap photo", useUnmergedTree = true)
+            .assertDoesNotExist()
+        assertEquals(20_000L, budget.availableBytes())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun chargesCachedGainmapBitmapBytesAgainstForegroundBudget() {
+        val budget = DecodedImageBudget(maximumBytes = 10_000L)
+        val imageUrl = "https://example.com/in-budget-gainmap.jpg"
+        val settled = CopyOnWriteArrayList<String>()
+        val bitmapWithGainmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).apply {
+            setGainmap(Gainmap(Bitmap.createBitmap(20, 20, Bitmap.Config.ARGB_8888)))
+        }
+        val expectedChargedBytes = (10L * 10L * 4L) + (20L * 20L * 4L)
+        val loader = ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components {
+                add(
+                    Interceptor { chain ->
+                        SuccessResult(
+                            image = bitmapWithGainmap.asImage(),
+                            request = chain.request,
+                        )
+                    },
+                )
+            }
+            .build()
+        val layout = createLayoutComponent(loader, budget)
+        val component = ImageComponent(ModifierFactory())
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layout,
+                LocalImageLoadSettled provides { settled.add(it) },
+            ) {
+                component.Render(
+                    model = imageModel(url = imageUrl, alt = "In-budget gainmap photo", scaleType = ContentScale.Fit),
+                    modifier = Modifier.size(50.dp, 50.dp),
+                    isPressed = false,
+                    offerState = emptyOfferState(),
+                    isDarkModeEnabled = false,
+                    breakpointIndex = 0,
+                    onEventSent = {},
+                )
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) { settled.contains(imageUrl) }
+        composeTestRule.onNodeWithContentDescription("In-budget gainmap photo", useUnmergedTree = true)
+            .assertIsDisplayed()
+        assertEquals(10_000L - expectedChargedBytes, budget.availableBytes())
     }
 
     private fun createLayoutComponent(imageLoader: ImageLoader, budget: DecodedImageBudget): LayoutComponent = LayoutComponent(
