@@ -5,6 +5,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -12,10 +14,14 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.rokt.core.testutils.annotations.DCUI_COMPONENT_TAG
 import com.rokt.core.testutils.annotations.DcuiNodeJson
+import com.rokt.modelmapper.data.BindData
+import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.roktux.testutil.BaseDcuiEspressoTest
 import com.rokt.roktux.testutil.renderParsedModelWithMutableOfferState
 import com.rokt.roktux.viewmodel.layout.LayoutContract
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -103,6 +109,179 @@ class BottomSheetComponentTest : BaseDcuiEspressoTest() {
                 it == LayoutContract.LayoutEvent.SetCustomState(BottomSheetExpandedStateKey, 1)
             },
         )
+    }
+
+    @Test
+    @DcuiNodeJson(jsonFile = "BottomSheetComponent/BottomSheet_with_height.json", loadComponent = false)
+    fun testNestedOverlayAndBottomSheetAreSuppressedInsideBottomSheet() {
+        val nestedOverlay = LayoutSchemaUiModel.OverlayUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Nested overlay")),
+                ),
+            ),
+        )
+        val nestedSheet = LayoutSchemaUiModel.BottomSheetUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Nested sheet")),
+                ),
+            ),
+        )
+        dcuiComponentRule.uiModel = LayoutSchemaUiModel.BottomSheetUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Outer sheet")),
+                    nestedOverlay,
+                    nestedSheet,
+                ),
+            ),
+        )
+
+        renderParsedModelWithMutableOfferState()
+
+        composeTestRule.onNodeWithText("Outer sheet", useUnmergedTree = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Nested overlay", useUnmergedTree = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Nested sheet", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(1, composeTestRule.onAllNodes(isDialog()).fetchSemanticsNodes().size)
+    }
+
+    @Test
+    @DcuiNodeJson(jsonFile = "BottomSheetComponent/BottomSheet_with_height.json", loadComponent = false)
+    fun testNestedOverlayAndBottomSheetAreSuppressedInsideOverlay() {
+        val nestedOverlay = LayoutSchemaUiModel.OverlayUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Nested overlay")),
+                ),
+            ),
+        )
+        val nestedSheet = LayoutSchemaUiModel.BottomSheetUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Nested sheet")),
+                ),
+            ),
+        )
+        dcuiComponentRule.uiModel = LayoutSchemaUiModel.OverlayUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Outer overlay")),
+                    nestedOverlay,
+                    nestedSheet,
+                ),
+            ),
+        )
+
+        renderParsedModelWithMutableOfferState()
+
+        composeTestRule.onNodeWithText("Outer overlay", useUnmergedTree = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Nested overlay", useUnmergedTree = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Nested sheet", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(1, composeTestRule.onAllNodes(isPopup()).fetchSemanticsNodes().size)
+        assertEquals(0, composeTestRule.onAllNodes(isDialog()).fetchSemanticsNodes().size)
+    }
+
+    @Test
+    @DcuiNodeJson(jsonFile = "BottomSheetComponent/BottomSheet_with_height.json", loadComponent = false)
+    fun testNonRootOverlayAndBottomSheetUnderColumnDoNotOpenWindows() {
+        val nestedOverlay = LayoutSchemaUiModel.OverlayUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Column overlay")),
+                ),
+            ),
+        )
+        val nestedSheet = LayoutSchemaUiModel.BottomSheetUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            allowBackdropToClose = false,
+            child = LayoutSchemaUiModel.ColumnUiModel(
+                ownModifiers = null,
+                containerProperties = null,
+                conditionalTransitionModifiers = null,
+                isScrollable = false,
+                children = persistentListOf(
+                    LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Column sheet")),
+                ),
+            ),
+        )
+        dcuiComponentRule.uiModel = LayoutSchemaUiModel.ColumnUiModel(
+            ownModifiers = null,
+            containerProperties = null,
+            conditionalTransitionModifiers = null,
+            isScrollable = false,
+            children = persistentListOf(
+                LayoutSchemaUiModel.BasicTextUiModel(null, null, null, null, null, BindData.Value("Root column")),
+                nestedOverlay,
+                nestedSheet,
+            ),
+        )
+
+        renderParsedModelWithMutableOfferState()
+
+        composeTestRule.onNodeWithText("Root column", useUnmergedTree = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Column overlay", useUnmergedTree = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Column sheet", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(0, composeTestRule.onAllNodes(isPopup()).fetchSemanticsNodes().size)
+        assertEquals(0, composeTestRule.onAllNodes(isDialog()).fetchSemanticsNodes().size)
     }
 
     private fun sheetHeight(): Float {

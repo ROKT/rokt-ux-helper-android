@@ -167,6 +167,207 @@ class ExperienceModelMapperImplTest {
     }
 
     @Test
+    fun `transformResponse allows root Overlay and root BottomSheet in outerLayoutSchema`() {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val rootSchemas = listOf(
+            """{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}]}}""" to LayoutSchemaUiModel.OverlayUiModel::class.java,
+            """{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}]}}""" to LayoutSchemaUiModel.BottomSheetUiModel::class.java,
+        )
+
+        rootSchemas.forEach { (schemaJson, expectedClass) ->
+            val outerLayout = json.decodeFromString<LayoutSchemaModel>(schemaJson)
+            val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+                val plugin = selectPlugin.plugin ?: return@map selectPlugin
+                val config = plugin.config ?: return@map selectPlugin
+                selectPlugin.copy(
+                    plugin = plugin.copy(
+                        config = config.copy(
+                            outerLayoutSchema = config.outerLayoutSchema?.copy(layout = outerLayout),
+                        ),
+                    ),
+                )
+            }
+            val result = ExperienceModelMapperImpl(
+                null,
+                baseResponse.copy(plugins = updatedPlugins),
+                DataBindingImpl(),
+            ).transformResponse()
+
+            assertTrue("Expected success for root schema: $schemaJson", result.isSuccess)
+            assertTrue(
+                "Expected ${expectedClass.simpleName} for schema: $schemaJson",
+                expectedClass.isInstance(result.getOrThrow().plugins.first().outerLayoutSchema),
+            )
+        }
+    }
+
+    @Test
+    fun `transformResponse flattens Overlay and BottomSheet nested inside outerLayoutSchema to inline Column`() {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val distributionChild = """{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}"""
+        val keptText = """{"type":"BasicText","node":{"value":"Kept sibling"}}"""
+        val nestedSchemas = listOf(
+            """{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[$keptText,{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[$distributionChild]}}]}}""",
+            """{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[$keptText,{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[$distributionChild]}}]}}""",
+            """{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[$keptText,{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[$distributionChild]}}]}}""",
+            """{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[$keptText,{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[$distributionChild]}}]}}""",
+            """{"type":"Column","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[$keptText,{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[$distributionChild]}}]}}""",
+            """{"type":"Column","node":{"styles":{"elements":{"own":[{"default":{}}]}},"children":[$keptText,{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[$distributionChild]}}]}}""",
+        )
+
+        nestedSchemas.forEach { schemaJson ->
+            val outerLayout = json.decodeFromString<LayoutSchemaModel>(schemaJson)
+            val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+                val plugin = selectPlugin.plugin ?: return@map selectPlugin
+                val config = plugin.config ?: return@map selectPlugin
+                selectPlugin.copy(
+                    plugin = plugin.copy(
+                        config = config.copy(
+                            outerLayoutSchema = config.outerLayoutSchema?.copy(layout = outerLayout),
+                        ),
+                    ),
+                )
+            }
+            val result = ExperienceModelMapperImpl(
+                null,
+                baseResponse.copy(plugins = updatedPlugins),
+                DataBindingImpl(),
+            ).transformResponse()
+
+            assertTrue("Expected success with nested window flattened: $schemaJson", result.isSuccess)
+            val mappedOuter = requireNotNull(result.getOrThrow().plugins.first().outerLayoutSchema)
+            val children = when (mappedOuter) {
+                is LayoutSchemaUiModel.OverlayUiModel -> mappedOuter.child.children
+                is LayoutSchemaUiModel.BottomSheetUiModel -> mappedOuter.child.children
+                is LayoutSchemaUiModel.ColumnUiModel -> mappedOuter.children
+                else -> error("Unexpected root UI model: $mappedOuter")
+            }
+            assertEquals("Expected kept sibling and flattened inline Column for schema: $schemaJson", 2, children.size)
+            assertTrue(children[0] is LayoutSchemaUiModel.BasicTextUiModel)
+            val flattened = children[1] as LayoutSchemaUiModel.ColumnUiModel
+            assertEquals(1, flattened.children.size)
+            assertTrue(flattened.children.single() is LayoutSchemaUiModel.OneByOneDistributionUiModel)
+        }
+    }
+
+    @Test
+    fun `transformResponse flattens Overlay and BottomSheet inside offer layoutVariantSchema and still validates children`() {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val textChild = """{"type":"BasicText","node":{"value":"Variant window content"}}"""
+
+        val rootVariantSchemas = listOf(
+            """{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[$textChild]}}""",
+            """{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[$textChild]}}""",
+        )
+        rootVariantSchemas.forEach { schemaJson ->
+            val invalidSchema = json.decodeFromString<LayoutSchemaModel>(schemaJson)
+            val updatedPlugins = baseResponse.plugins?.map { selectPlugin ->
+                val plugin = selectPlugin.plugin ?: return@map selectPlugin
+                val config = plugin.config ?: return@map selectPlugin
+                val updatedSlots = config.slots.mapIndexed { index, slot ->
+                    if (index == 0) {
+                        slot.copy(layoutVariant = slot.layoutVariant?.copy(layoutVariantSchema = invalidSchema))
+                    } else {
+                        slot
+                    }
+                }
+                selectPlugin.copy(plugin = plugin.copy(config = config.copy(slots = updatedSlots)))
+            }
+            val result = ExperienceModelMapperImpl(
+                null,
+                baseResponse.copy(plugins = updatedPlugins),
+                DataBindingImpl(),
+            ).transformResponse()
+
+            assertTrue("Expected success with disallowed variant root flattened: $schemaJson", result.isSuccess)
+            val flattened = result.getOrThrow().plugins.first().slots.first().layoutVariant?.layoutVariantSchema
+                as LayoutSchemaUiModel.ColumnUiModel
+            assertEquals(1, flattened.children.size)
+            assertTrue(flattened.children.single() is LayoutSchemaUiModel.BasicTextUiModel)
+        }
+
+        val distributionInsideOverlayVariant = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[{"type":"OneByOneDistribution","node":{"transition":{"type":"FadeInOut","settings":{"duration":0}}}}]}}""",
+        )
+        val invalidPlugins = baseResponse.plugins?.map { selectPlugin ->
+            val plugin = selectPlugin.plugin ?: return@map selectPlugin
+            val config = plugin.config ?: return@map selectPlugin
+            val updatedSlots = config.slots.mapIndexed { index, slot ->
+                if (index == 0) {
+                    slot.copy(
+                        layoutVariant = slot.layoutVariant?.copy(
+                            layoutVariantSchema = distributionInsideOverlayVariant,
+                        ),
+                    )
+                } else {
+                    slot
+                }
+            }
+            selectPlugin.copy(plugin = plugin.copy(config = config.copy(slots = updatedSlots)))
+        }
+        val invalidResult = ExperienceModelMapperImpl(
+            null,
+            baseResponse.copy(plugins = invalidPlugins),
+            DataBindingImpl(),
+        ).transformResponse()
+        assertTrue(invalidResult.isFailure)
+        assertTrue(invalidResult.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun `transformResponse preserves primary and sibling plugins when primary has nested Overlay`() {
+        val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
+        val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)
+        val primaryPlugin = requireNotNull(baseResponse.plugins?.first())
+        val nestedOverlay = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[{"type":"BasicText","node":{"value":"Primary"}},{"type":"Overlay","node":{"allowBackdropToClose":true,"children":[{"type":"BasicText","node":{"value":"Nested"}}]}}]} }""",
+        )
+        val primaryWithNested = primaryPlugin.copy(
+            plugin = primaryPlugin.plugin?.copy(
+                id = "primary-plugin",
+                config = primaryPlugin.plugin?.config?.copy(
+                    outerLayoutSchema = primaryPlugin.plugin?.config?.outerLayoutSchema?.copy(layout = nestedOverlay),
+                ),
+            ),
+        )
+        val secondaryRootSheet = json.decodeFromString<LayoutSchemaModel>(
+            """{"type":"BottomSheet","node":{"allowBackdropToClose":true,"children":[{"type":"BasicText","node":{"value":"Secondary"}}]}}""",
+        )
+        val secondaryPlugin = primaryPlugin.copy(
+            plugin = primaryPlugin.plugin?.copy(
+                id = "secondary-plugin",
+                config = primaryPlugin.plugin?.config?.copy(
+                    outerLayoutSchema = primaryPlugin.plugin?.config?.outerLayoutSchema?.copy(
+                        layout = secondaryRootSheet,
+                    ),
+                ),
+            ),
+        )
+
+        val result = ExperienceModelMapperImpl(
+            null,
+            baseResponse.copy(plugins = listOf(primaryWithNested, secondaryPlugin)),
+            DataBindingImpl(),
+        ).transformResponse()
+
+        assertTrue(result.isSuccess)
+        val plugins = result.getOrThrow().plugins
+        assertEquals(2, plugins.size)
+        assertEquals("primary-plugin", plugins[0].id)
+        assertEquals("secondary-plugin", plugins[1].id)
+        val outerOverlay = plugins[0].outerLayoutSchema as LayoutSchemaUiModel.OverlayUiModel
+        assertEquals(2, outerOverlay.child.children.size)
+        assertTrue(outerOverlay.child.children[0] is LayoutSchemaUiModel.BasicTextUiModel)
+        assertTrue(outerOverlay.child.children[1] is LayoutSchemaUiModel.ColumnUiModel)
+        val secondaryOuterSheet = plugins[1].outerLayoutSchema as LayoutSchemaUiModel.BottomSheetUiModel
+        assertEquals(1, secondaryOuterSheet.child.children.size)
+        assertTrue(secondaryOuterSheet.child.children.single() is LayoutSchemaUiModel.BasicTextUiModel)
+    }
+
+    @Test
     fun `transformResponse rejects distribution nodes inside offer layoutVariantSchema`() {
         val experienceResponse = TestJsonLoader.loadJsonFromAssetsDirectory("Snapshot", "EmbeddedCompact.json")
         val baseResponse = json.decodeFromString<SelectResponse>(experienceResponse)

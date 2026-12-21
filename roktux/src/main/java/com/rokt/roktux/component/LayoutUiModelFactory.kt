@@ -1,7 +1,9 @@
 package com.rokt.roktux.component
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel
 import com.rokt.modelmapper.uimodel.LayoutSchemaUiModel.ToggleButtonStateTriggerUiModel
@@ -18,6 +20,8 @@ import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentMapOf
 import kotlin.reflect.KClass
+
+internal val LocalDisplayWindowActive = compositionLocalOf { false }
 
 @Immutable
 internal class LayoutUiModelFactory(
@@ -103,16 +107,24 @@ internal class LayoutUiModelFactory(
         breakpointIndex: Int,
         onEventSent: (LayoutContract.LayoutEvent) -> Unit,
     ) {
-        composableMap[model::class].tryCast<ComposableComponent<LayoutSchemaUiModel>> {
-            Render(
-                model = model,
-                modifier = modifier,
-                isPressed = isPressed,
-                offerState = offerState,
-                breakpointIndex = breakpointIndex,
-                isDarkModeEnabled = isDarkModeEnabled,
-                onEventSent = onEventSent,
-            )
+        val isNested = LocalDisplayWindowActive.current
+        if (isNested &&
+            (model is LayoutSchemaUiModel.OverlayUiModel || model is LayoutSchemaUiModel.BottomSheetUiModel)
+        ) {
+            return
+        }
+        CompositionLocalProvider(LocalDisplayWindowActive provides true) {
+            composableMap[model::class].tryCast<ComposableComponent<LayoutSchemaUiModel>> {
+                Render(
+                    model = model,
+                    modifier = modifier,
+                    isPressed = isPressed,
+                    offerState = offerState,
+                    breakpointIndex = breakpointIndex,
+                    isDarkModeEnabled = isDarkModeEnabled,
+                    onEventSent = onEventSent,
+                )
+            }
         }
     }
 }

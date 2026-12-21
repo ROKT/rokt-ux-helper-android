@@ -126,10 +126,12 @@ class ExperienceModelMapperImpl(
     private fun SelectPluginLayout.toPluginModel(): PluginModel {
         val outer = config?.outerLayoutSchema
         val pluginImageBudget = ImageNodeBudget()
+        val pluginDisplayWindowBudget = DisplayWindowBudget()
         val outerResult = outer?.layout?.let {
             transformOuterLayoutSchemaModel(
                 layoutSchemaModel = it,
                 imageNodeBudget = pluginImageBudget,
+                displayWindowBudget = pluginDisplayWindowBudget,
             )
         }
         val outerLayoutSchema = outerResult?.uiModel
@@ -434,12 +436,14 @@ class ExperienceModelMapperImpl(
     private fun transformOuterLayoutSchemaModel(
         layoutSchemaModel: LayoutSchemaModel,
         imageNodeBudget: ImageNodeBudget,
+        displayWindowBudget: DisplayWindowBudget,
     ): MappedNode {
         nextCatalogDropdownAttributeIndex = 0
         return transformLayoutSchemaModel(
             layoutSchemaModel = layoutSchemaModel,
             allowDistribution = true,
             imageNodeBudget = imageNodeBudget,
+            displayWindowBudget = displayWindowBudget,
         )
     }
 
@@ -451,6 +455,7 @@ class ExperienceModelMapperImpl(
         module: Module = Module.StandardMarketing,
         allowDistribution: Boolean = false,
         imageNodeBudget: ImageNodeBudget = ImageNodeBudget(),
+        displayWindowBudget: DisplayWindowBudget = DisplayWindowBudget(),
     ): MappedNode {
         val collectionCache = HashMap<CatalogCollectionCacheKey, CachedCatalogCollection>()
         val compositionBudget = CompositionInstanceBudget()
@@ -696,6 +701,7 @@ class ExperienceModelMapperImpl(
                         mappedChildren = mappedChildren,
                         itemIndex = frame.itemIndex,
                         imageNodeBudget = frame.imageNodeBudget,
+                        allowDisplayWindow = frame.allowDisplayWindow,
                     )
                     valueStack.addLast(
                         MappedNode(
@@ -713,6 +719,7 @@ class ExperienceModelMapperImpl(
                         offerModel = offerModel,
                         dropdownOfferModel = dropdownOfferModel,
                         allowDistribution = allowDistribution,
+                        displayWindowBudget = displayWindowBudget,
                         collectionCache = collectionCache,
                         compositionBudget = compositionBudget,
                         workStack = workStack,
@@ -730,6 +737,7 @@ class ExperienceModelMapperImpl(
         offerModel: OfferModel?,
         dropdownOfferModel: OfferModel?,
         allowDistribution: Boolean,
+        displayWindowBudget: DisplayWindowBudget,
         collectionCache: MutableMap<CatalogCollectionCacheKey, CachedCatalogCollection>,
         compositionBudget: CompositionInstanceBudget,
         workStack: ArrayDeque<TransformFrame>,
@@ -996,11 +1004,37 @@ class ExperienceModelMapperImpl(
             }
 
             is LayoutSchemaModel.Overlay -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                val allowWindow = tryAcquireDisplayWindow(
+                    allowDistribution,
+                    frame.depth,
+                    displayWindowBudget,
+                    "Overlay",
+                )
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame,
+                    workStack = workStack,
+                    allowDisplayWindow = allowWindow,
+                )
             }
 
             is LayoutSchemaModel.BottomSheet -> {
-                pushContainerFrames(node, node.node.children, responseContextKey, frame, workStack)
+                val allowWindow = tryAcquireDisplayWindow(
+                    allowDistribution,
+                    frame.depth,
+                    displayWindowBudget,
+                    "BottomSheet",
+                )
+                pushContainerFrames(
+                    node = node,
+                    children = node.node.children,
+                    childResponseContextKey = responseContextKey,
+                    frame = frame,
+                    workStack = workStack,
+                    allowDisplayWindow = allowWindow,
+                )
             }
 
             is LayoutSchemaModel.CatalogResponseButton -> {
@@ -1143,6 +1177,7 @@ class ExperienceModelMapperImpl(
         frame: TransformFrame.Enter,
         workStack: ArrayDeque<TransformFrame>,
         useWhenBudgetScope: Boolean = false,
+        allowDisplayWindow: Boolean = false,
     ) {
         workStack.addLast(
             TransformFrame.BuildContainer(
@@ -1150,6 +1185,7 @@ class ExperienceModelMapperImpl(
                 itemIndex = frame.itemIndex,
                 childCount = children.size,
                 imageNodeBudget = frame.imageNodeBudget,
+                allowDisplayWindow = allowDisplayWindow,
             ),
         )
         if (useWhenBudgetScope) {
@@ -1191,6 +1227,21 @@ class ExperienceModelMapperImpl(
         }
         children.reverse()
         return children
+    }
+
+    private fun tryAcquireDisplayWindow(
+        allowDistribution: Boolean,
+        depth: Int,
+        displayWindowBudget: DisplayWindowBudget,
+        nodeType: String,
+    ): Boolean {
+        if (!allowDistribution || depth != 0 || !displayWindowBudget.tryAcquire()) {
+            RoktUXLogger.warning {
+                "Flattening disallowed $nodeType node (allowDistribution=$allowDistribution, depth=$depth)"
+            }
+            return false
+        }
+        return true
     }
 
     private fun addStackedCost(base: Int, delta: Int): Int {
@@ -1337,6 +1388,7 @@ class ExperienceModelMapperImpl(
         mappedChildren: List<MappedNode>,
         itemIndex: Int,
         imageNodeBudget: ImageNodeBudget,
+        allowDisplayWindow: Boolean,
     ): LayoutSchemaUiModel? {
         var childCursor = 0
         val nextChild: (LayoutSchemaModel) -> LayoutSchemaUiModel? = { mappedChildren[childCursor++].uiModel }
@@ -1372,9 +1424,15 @@ class ExperienceModelMapperImpl(
 
             is LayoutSchemaModel.ProgressControl -> transformProgressControl(node, imageNodeBudget, nextChild)
 
-            is LayoutSchemaModel.Overlay -> transformOverlay(node, imageNodeBudget, nextChild)
+            is LayoutSchemaModel.Overlay -> {
+                val mapped = transformOverlay(node, imageNodeBudget, nextChild)
+                if (allowDisplayWindow) mapped else mapped.child
+            }
 
-            is LayoutSchemaModel.BottomSheet -> transformBottomSheet(node, imageNodeBudget, nextChild)
+            is LayoutSchemaModel.BottomSheet -> {
+                val mapped = transformBottomSheet(node, imageNodeBudget, nextChild)
+                if (allowDisplayWindow) mapped else mapped.child
+            }
 
             is LayoutSchemaModel.CatalogResponseButton -> transformCatalogResponseButton(
                 node,
@@ -1408,6 +1466,16 @@ class ExperienceModelMapperImpl(
     private var nextCatalogDropdownAttributeIndex = 0
 
     private class PluginLayoutBudgetExceededException(message: String) : IllegalArgumentException(message)
+
+    private class DisplayWindowBudget(private val limit: Int = MAX_DISPLAY_WINDOWS_PER_PLUGIN) {
+        private var used: Int = 0
+
+        fun tryAcquire(): Boolean {
+            if (used >= limit) return false
+            used += 1
+            return true
+        }
+    }
 
     private data class DistributionDemand(val simultaneousSlotWindow: Int = 0, val multiplicity: Int = 0) {
         companion object {
@@ -1574,6 +1642,7 @@ class ExperienceModelMapperImpl(
             val itemIndex: Int,
             val childCount: Int,
             val imageNodeBudget: ImageNodeBudget,
+            val allowDisplayWindow: Boolean = false,
         ) : TransformFrame
 
         data class BuildWhen(
@@ -1605,6 +1674,7 @@ class ExperienceModelMapperImpl(
     companion object {
         private const val MAX_STACKED_CATALOG_COMPOSITION_INSTANCES = 5_000
         private const val MAX_LAYOUT_NESTING_DEPTH = 256
+        private const val MAX_DISPLAY_WINDOWS_PER_PLUGIN = 1
         private const val KEY_ID = "id"
         const val KEY_TOKEN = "token"
         private const val KEY_SHORT_LABEL = "shortLabel"
