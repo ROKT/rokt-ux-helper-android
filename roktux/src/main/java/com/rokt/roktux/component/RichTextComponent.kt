@@ -221,7 +221,8 @@ internal class RichTextComponent(private val modifierFactory: ModifierFactory) :
                     )
                     .then(modifier)
                     .semantics(mergeDescendants = mergeDescendants) {}
-                    .then(if (hasReadableContent) offerEntryFocusModifier() else Modifier),
+                    .then(if (hasReadableContent) offerEntryFocusModifier() else Modifier)
+                    .boundedIntrinsicSize(),
                 maxLines = boundedTextMaxLines(
                     requestedLineLimit = textStyleUiState.lineLimit,
                     textStyle = textStyleUiState.textStyle,

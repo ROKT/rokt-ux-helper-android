@@ -51,7 +51,8 @@ internal class BasicTextComponent(private val modifierFactory: ModifierFactory) 
                         offerState = offerState,
                     )
                     .then(modifier)
-                    .then(if (hasReadableContent) offerEntryFocusModifier() else Modifier),
+                    .then(if (hasReadableContent) offerEntryFocusModifier() else Modifier)
+                    .boundedIntrinsicSize(),
                 maxLines = boundedTextMaxLines(
                     requestedLineLimit = textStyleUiState.lineLimit,
                     textStyle = textStyleUiState.textStyle,

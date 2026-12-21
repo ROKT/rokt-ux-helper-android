@@ -69,7 +69,8 @@ internal class IconComponent(private val modifierFactory: ModifierFactory) :
                         } else {
                             Modifier.semantics { applyIconSemantics(model) }
                         },
-                    ),
+                    )
+                    .boundedIntrinsicSize(),
             )
         }
     }

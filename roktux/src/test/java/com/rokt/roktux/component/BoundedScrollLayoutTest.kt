@@ -23,6 +23,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.IntrinsicMeasurable
 import androidx.compose.ui.layout.IntrinsicMeasureScope
@@ -2342,6 +2344,194 @@ class BoundedScrollLayoutTest {
             .getOrThrow()
             .plugins[0]
             .outerLayoutSchema!!
+    }
+
+    @Test
+    fun boundedIntrinsicSizeClampsBeforePassThroughModifiers() {
+        var oversized = MeasuredIntrinsics()
+        var normal = MeasuredIntrinsics()
+
+        composeTestRule.setContent {
+            Column {
+                MeasureIntrinsics(onMeasured = { oversized = it }) {
+                    Layout(
+                        modifier = Modifier
+                            .clip(RectangleShape)
+                            .fillMaxHeight()
+                            .fillMaxWidth()
+                            .boundedIntrinsicSize(),
+                        measurePolicy = intrinsicChildPolicy(
+                            minWidth = 20_000_000,
+                            maxWidth = 20_000_000,
+                            minHeight = 20_000_000,
+                            maxHeight = 20_000_000,
+                        ),
+                    )
+                }
+                MeasureIntrinsics(onMeasured = { normal = it }) {
+                    Layout(
+                        modifier = Modifier
+                            .clip(RectangleShape)
+                            .fillMaxHeight()
+                            .fillMaxWidth()
+                            .boundedIntrinsicSize(),
+                        measurePolicy = intrinsicChildPolicy(
+                            minWidth = 120,
+                            maxWidth = 120,
+                            minHeight = 40,
+                            maxHeight = 40,
+                        ),
+                    )
+                }
+            }
+        }
+
+        composeTestRule.runOnIdle {
+            assertEquals(MAX_SCROLL_CONTENT_PX, oversized.minWidth)
+            assertEquals(MAX_SCROLL_CONTENT_PX, oversized.maxWidth)
+            assertEquals(MAX_SCROLL_CONTENT_PX, oversized.minHeight)
+            assertEquals(MAX_SCROLL_CONTENT_PX, oversized.maxHeight)
+            assertEquals(120, normal.minWidth)
+            assertEquals(120, normal.maxWidth)
+            assertEquals(40, normal.minHeight)
+            assertEquals(40, normal.maxHeight)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiStretchRowWithLongBasicTextAtMaxFontAndLetterSpacingDoesNotCrash() {
+        assertStretchContainerWithLongTextRendersWithinCeiling(
+            containerType = "Row",
+            textType = "BasicText",
+            quotedValue = JSONObject.quote("W".repeat(20_000)),
+            tag = "stretch-long-basic-text-row",
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiStretchColumnWithLongBasicTextAtMaxFontAndLetterSpacingDoesNotCrash() {
+        assertStretchContainerWithLongTextRendersWithinCeiling(
+            containerType = "Column",
+            textType = "BasicText",
+            quotedValue = JSONObject.quote("W".repeat(20_000)),
+            tag = "stretch-long-basic-text-column",
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "xxxhdpi")
+    fun dcuiStretchColumnWithLongRichTextAtMaxFontAndLetterSpacingDoesNotCrash() {
+        assertStretchContainerWithLongTextRendersWithinCeiling(
+            containerType = "Column",
+            textType = "RichText",
+            quotedValue = JSONObject.quote("<b>" + "W".repeat(20_000) + "</b>"),
+            tag = "stretch-long-rich-text-column",
+        )
+    }
+
+    private fun assertStretchContainerWithLongTextRendersWithinCeiling(
+        containerType: String,
+        textType: String,
+        quotedValue: String,
+        tag: String,
+    ) {
+        val node = parseDcuiNode(
+            """
+            {
+              "type": "$containerType",
+              "node": {
+                "styles": {
+                  "elements": {
+                    "own": [
+                      {
+                        "default": {
+                          "container": { "alignItems": "stretch" }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "type": "$textType",
+                    "node": {
+                      "value": $quotedValue,
+                      "styles": {
+                        "elements": {
+                          "own": [
+                            {
+                              "default": {
+                                "text": { "fontSize": 256, "letterSpacing": 128 }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val factory = LayoutUiModelFactory()
+        val offerState = emptyOfferState()
+        val layoutComponent = testLayoutComponent()
+        var intrinsics = MeasuredIntrinsics()
+        var widthPx = 0
+        var heightPx = 0
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(
+                LocalLayoutComponent provides layoutComponent,
+                LocalFontFamilyProvider provides persistentMapOf(),
+            ) {
+                Box {
+                    MeasureIntrinsics(onMeasured = { intrinsics = it }) {
+                        factory.CreateComposable(
+                            model = node,
+                            modifier = Modifier,
+                            isPressed = false,
+                            offerState = offerState,
+                            isDarkModeEnabled = false,
+                            breakpointIndex = 0,
+                        ) {}
+                    }
+                    factory.CreateComposable(
+                        model = node,
+                        modifier = Modifier
+                            .testTag(tag)
+                            .onGloballyPositioned {
+                                widthPx = it.size.width
+                                heightPx = it.size.height
+                            },
+                        isPressed = false,
+                        offerState = offerState,
+                        isDarkModeEnabled = false,
+                        breakpointIndex = 0,
+                    ) {}
+                }
+            }
+        }
+
+        composeTestRule.runOnIdle {
+            assertTrue("Expected $tag min intrinsic width > 0, got ${intrinsics.minWidth}", intrinsics.minWidth > 0)
+            assertTrue("Expected $tag min intrinsic width within ceiling, got ${intrinsics.minWidth}", intrinsics.minWidth <= MAX_SCROLL_CONTENT_PX)
+            assertTrue("Expected $tag max intrinsic width > 0, got ${intrinsics.maxWidth}", intrinsics.maxWidth > 0)
+            assertTrue("Expected $tag max intrinsic width within ceiling, got ${intrinsics.maxWidth}", intrinsics.maxWidth <= MAX_SCROLL_CONTENT_PX)
+            assertTrue("Expected $tag width > 0, got $widthPx", widthPx > 0)
+            assertTrue("Expected $tag width within ceiling, got $widthPx", widthPx <= MAX_SCROLL_CONTENT_PX)
+            assertTrue("Expected $tag height > 0, got $heightPx", heightPx > 0)
+            assertTrue("Expected $tag height within ceiling, got $heightPx", heightPx <= MAX_SCROLL_CONTENT_PX)
+        }
+        val textLayout = textLayoutResultIn(tag)
+        assertTrue(
+            "Expected $tag text height in 1..$MAX_SCROLL_CONTENT_PX, got ${textLayout.size.height}",
+            textLayout.size.height in 1..MAX_SCROLL_CONTENT_PX,
+        )
     }
 
     private data class MeasuredIntrinsics(val minWidth: Int = -1, val maxWidth: Int = -1, val minHeight: Int = -1, val maxHeight: Int = -1)

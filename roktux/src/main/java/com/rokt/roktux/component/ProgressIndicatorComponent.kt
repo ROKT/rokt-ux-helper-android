@@ -186,6 +186,7 @@ internal class ProgressIndicatorComponent(
                 )
                 val renderedText = boundRenderedText(textStyleUiState.value)
                 Text(
+                    modifier = Modifier.boundedIntrinsicSize(),
                     text = renderedText,
                     style = textStyleUiState.textStyle,
                     maxLines = boundedTextMaxLines(

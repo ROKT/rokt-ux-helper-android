@@ -352,7 +352,7 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
             verticalAlignment = BiasAlignment.Vertical(container.alignmentBias),
         ) {
             Text(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).boundedIntrinsicSize(),
                 text = textStyle.value,
                 style = textStyle.textStyle,
                 maxLines = boundedTextMaxLines(
@@ -361,6 +361,7 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
                 ),
             )
             Text(
+                modifier = Modifier.boundedIntrinsicSize(),
                 text = iconTextStyle.value,
                 style = iconTextStyle.textStyle,
                 maxLines = boundedTextMaxLines(
@@ -397,15 +398,17 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
         )
 
         Text(
-            modifier = modifierFactory.createModifier(
-                modifierPropertiesList = style?.ownModifiers,
-                conditionalTransitionModifier = null,
-                breakpointIndex = breakpointIndex,
-                isPressed = false,
-                isDarkModeEnabled = isDarkModeEnabled,
-                offerState = offerState,
-                basePropertiesList = resolvedStyle.baseStyle?.ownModifiers,
-            ),
+            modifier = modifierFactory
+                .createModifier(
+                    modifierPropertiesList = style?.ownModifiers,
+                    conditionalTransitionModifier = null,
+                    breakpointIndex = breakpointIndex,
+                    isPressed = false,
+                    isDarkModeEnabled = isDarkModeEnabled,
+                    offerState = offerState,
+                    basePropertiesList = resolvedStyle.baseStyle?.ownModifiers,
+                )
+                .boundedIntrinsicSize(),
             text = textStyle.value,
             style = textStyle.textStyle,
             maxLines = boundedTextMaxLines(
@@ -534,7 +537,7 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
                 ),
         ) {
             Text(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).boundedIntrinsicSize(),
                 text = textStyle.value,
                 style = textStyle.textStyle,
                 maxLines = boundedTextMaxLines(
@@ -545,6 +548,7 @@ internal class CatalogDropdownComponent(private val modifierFactory: ModifierFac
             if (isSelected) {
                 Spacer(modifier = Modifier.weight(0.05f))
                 Text(
+                    modifier = Modifier.boundedIntrinsicSize(),
                     text = selectedIconTextStyle.value,
                     style = selectedIconTextStyle.textStyle,
                     maxLines = boundedTextMaxLines(

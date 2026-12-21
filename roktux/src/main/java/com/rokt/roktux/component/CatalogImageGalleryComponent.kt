@@ -392,6 +392,7 @@ internal class CatalogImageGalleryComponent(
             contentAlignment = BiasAlignment(container.arrangementBias, container.alignmentBias),
         ) {
             Text(
+                modifier = Modifier.boundedIntrinsicSize(),
                 text = textStyleUiState.value,
                 style = textStyleUiState.textStyle,
                 maxLines = boundedTextMaxLines(

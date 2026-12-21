@@ -116,6 +116,31 @@ internal fun Modifier.boundedMinIntrinsicWidth(): Modifier = this.then(BoundedMi
 // otherwise cap at MAX_INTRINSIC_DIMENSION_DP within Compose's representable Constraints range.
 internal fun Modifier.boundedMinIntrinsicHeight(): Modifier = this.then(BoundedMinIntrinsicHeightModifier)
 
+// Clamps intrinsic dimensions reported by a child (such as Text) before outer pass-through
+// modifiers (clip, fillMaxWidth, fillMaxHeight) feed them into MeasureScope.layout().
+internal fun Modifier.boundedIntrinsicSize(): Modifier = this.then(BoundedIntrinsicSizeModifier)
+
+private data object BoundedIntrinsicSizeModifier : LayoutModifier {
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.minIntrinsicWidth(height).coerceIn(0, MAX_SCROLL_CONTENT_PX)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int): Int =
+        measurable.maxIntrinsicWidth(height).coerceIn(0, MAX_SCROLL_CONTENT_PX)
+
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.minIntrinsicHeight(width).coerceIn(0, MAX_SCROLL_CONTENT_PX)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int): Int =
+        measurable.maxIntrinsicHeight(width).coerceIn(0, MAX_SCROLL_CONTENT_PX)
+}
+
 private data object BoundedMinIntrinsicWidthModifier : LayoutModifier {
     override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
         val maxWidth = if (constraints.hasBoundedWidth) {
