@@ -21,6 +21,7 @@ import coil3.request.Options
 import coil3.request.SuccessResult
 import coil3.request.maxBitmapSize
 import coil3.size.Dimension
+import coil3.size.Precision
 import coil3.size.Scale
 import coil3.size.Size
 import coil3.svg.SvgDecoder
@@ -250,7 +251,13 @@ class BudgetedForegroundDecoderTest {
 
         val estimate = BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(pngBytes, "image/png"), options)
 
-        assertEquals(BudgetedForegroundDecoder.PreflightEstimate.Known(240L * 180L * 4L, maxEdgePx = 240), estimate)
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(
+                400L * 300L * 4L + 240L * 180L * 4L,
+                maxEdgePx = 240,
+            ),
+            estimate,
+        )
     }
 
     @Test
@@ -279,12 +286,212 @@ class BudgetedForegroundDecoderTest {
         )
 
         assertEquals(
-            BudgetedForegroundDecoder.PreflightEstimate.Known(108L * 72L * 4L, maxEdgePx = 72),
+            BudgetedForegroundDecoder.PreflightEstimate.Known(
+                600L * 400L * 4L + 108L * 72L * 4L,
+                maxEdgePx = 72,
+            ),
             heightUndefinedEstimate,
         )
         assertEquals(
-            BudgetedForegroundDecoder.PreflightEstimate.Known(162L * 108L * 4L, maxEdgePx = 108),
+            BudgetedForegroundDecoder.PreflightEstimate.Known(
+                600L * 400L * 4L + 162L * 108L * 4L,
+                maxEdgePx = 108,
+            ),
             widthUndefinedEstimate,
+        )
+    }
+
+    @Test
+    fun rejectsScaledRasterDecodeWhenSampledPlusOutputExceedsBudget() = runTest {
+        val pngBytes = encodePng(width = 400, height = 300)
+        val budget = DecodedImageBudget(maximumBytes = 500_000L)
+        val owner = ForegroundImageLeaseOwner()
+        var delegateCalls = 0
+        val decoder = BudgetedForegroundDecoder(
+            result = sourceResult(pngBytes, mimeType = "image/png"),
+            options = Options(
+                context = context,
+                size = Size(240, 240),
+                scale = Scale.FIT,
+                extras = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(240, 240)).build(),
+            ),
+            delegate = Decoder {
+                delegateCalls++
+                DecodeResult(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).asImage(), isSampled = true)
+            },
+            budget = budget,
+            leaseOwner = owner,
+        )
+
+        try {
+            decoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (e: DecodedImageBudgetExceededException) {
+            assertEquals(400L * 300L * 4L + 240L * 180L * 4L, e.requiredBytes)
+            assertTrue(e.exceedsTotalAllowance)
+        }
+        assertEquals(0, delegateCalls)
+        assertNotNull(budget.tryReserve(500_000L))
+    }
+
+    @Test
+    fun reservesSubsampledPlusOutputBytesForFitScaledRasterDecode() = runTest {
+        val pngBytes = encodePng(width = 800, height = 600)
+        val expectedPeakBytes = 400L * 300L * 4L + 300L * 225L * 4L
+        val options = Options(
+            context = context,
+            size = Size(300, 225),
+            scale = Scale.FIT,
+            extras = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build(),
+        )
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(expectedPeakBytes, maxEdgePx = 300),
+            BudgetedForegroundDecoder.estimatePeakBytes(sourceResult(pngBytes, "image/png"), options),
+        )
+
+        val exactBudget = DecodedImageBudget(maximumBytes = expectedPeakBytes)
+        val exactOwner = ForegroundImageLeaseOwner()
+        var availableDuringDecode = -1L
+        val exactDecoder = BudgetedForegroundDecoder(
+            result = sourceResult(pngBytes, mimeType = "image/png"),
+            options = options,
+            delegate = Decoder {
+                availableDuringDecode = exactBudget.availableBytes()
+                DecodeResult(Bitmap.createBitmap(300, 225, Bitmap.Config.ARGB_8888).asImage(), isSampled = true)
+            },
+            budget = exactBudget,
+            leaseOwner = exactOwner,
+        )
+
+        assertNotNull(exactDecoder.decode())
+        assertEquals(0L, availableDuringDecode)
+        assertEquals(400L * 300L * 4L, exactBudget.availableBytes())
+        assertTrue(exactOwner.hasLease())
+
+        val underBudget = DecodedImageBudget(maximumBytes = expectedPeakBytes - 1L)
+        val underOwner = ForegroundImageLeaseOwner()
+        var rejectedDelegateCalls = 0
+        val rejectedDecoder = BudgetedForegroundDecoder(
+            result = sourceResult(pngBytes, mimeType = "image/png"),
+            options = options,
+            delegate = Decoder {
+                rejectedDelegateCalls++
+                DecodeResult(Bitmap.createBitmap(300, 225, Bitmap.Config.ARGB_8888).asImage(), isSampled = true)
+            },
+            budget = underBudget,
+            leaseOwner = underOwner,
+        )
+
+        try {
+            rejectedDecoder.decode()
+            fail("Expected DecodedImageBudgetExceededException")
+        } catch (e: DecodedImageBudgetExceededException) {
+            assertEquals(expectedPeakBytes, e.requiredBytes)
+            assertTrue(e.exceedsTotalAllowance)
+        }
+        assertEquals(0, rejectedDelegateCalls)
+        assertEquals(expectedPeakBytes - 1L, underBudget.availableBytes())
+    }
+
+    @Test
+    fun rejectsScaledRasterEstimateAgainst32MiBBudgetWhenOnlySampledPlusOutputExceedsIt() {
+        val budget32MiB = 32L * 1024L * 1024L
+        val options = Options(
+            context = context,
+            size = Size(1600, 1600),
+            scale = Scale.FIT,
+            extras = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(2400, 2400)).build(),
+        )
+        val estimate = checkNotNull(
+            BudgetedForegroundDecoder.estimateRasterBytes(
+                srcWidth = 2800,
+                srcHeight = 2800,
+                options = options,
+                bytesPerPixel = 4L,
+                hasExifTransform = false,
+            ),
+        )
+        val sampledBytes = 2800L * 2800L * 4L
+        val outputBytes = 1600L * 1600L * 4L
+
+        assertTrue(sampledBytes < budget32MiB)
+        assertTrue(outputBytes < budget32MiB)
+        assertEquals(sampledBytes + outputBytes, estimate.peakBytes)
+        assertNull(DecodedImageBudget(maximumBytes = budget32MiB).tryReserve(estimate.peakBytes))
+    }
+
+    @Test
+    fun estimatesExifTransformPeakAsMaxOfDecodePeakAndExifCopyPeak() {
+        val max240 = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(240, 240)).build()
+        val downscaledJpeg = encodeJpegWithExifOrientation(width = 400, height = 300, orientation = 3)
+        val downscaleOptions = Options(context = context, size = Size(240, 240), extras = max240)
+        val upscaledJpeg = encodeJpegWithExifOrientation(width = 100, height = 100, orientation = 3)
+        val upscaleOptions = Options(
+            context = context,
+            size = Size(200, 200),
+            precision = Precision.EXACT,
+            extras = max240,
+        )
+
+        val downscaleEstimate = BudgetedForegroundDecoder.estimatePeakBytes(
+            sourceResult(downscaledJpeg, "image/jpeg"),
+            downscaleOptions,
+        )
+        val upscaleEstimate = BudgetedForegroundDecoder.estimatePeakBytes(
+            sourceResult(upscaledJpeg, "image/jpeg"),
+            upscaleOptions,
+        )
+
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(
+                400L * 300L * 4L + 240L * 180L * 4L,
+                maxEdgePx = 240,
+            ),
+            downscaleEstimate,
+        )
+        assertEquals(
+            BudgetedForegroundDecoder.PreflightEstimate.Known(
+                200L * 200L * 4L * 2L,
+                maxEdgePx = 200,
+            ),
+            upscaleEstimate,
+        )
+    }
+
+    @Test
+    fun estimateRasterBytesReturnsNullOnArithmeticOverflow() {
+        val unboundedMax = Extras.Builder().set(Extras.Key.maxBitmapSize, Size(Int.MAX_VALUE, Int.MAX_VALUE)).build()
+        val sumOverflowOptions = Options(
+            context = context,
+            size = Size(1_000_000_000, 1_000_000_000),
+            scale = Scale.FIT,
+            extras = unboundedMax,
+        )
+        val multiplyOverflowOptions = Options(
+            context = context,
+            size = Size(2_000_000_000, 2_000_000_000),
+            scale = Scale.FIT,
+            extras = unboundedMax,
+        )
+
+        assertNull(
+            BudgetedForegroundDecoder.estimateRasterBytes(
+                srcWidth = 1_400_000_000,
+                srcHeight = 1_400_000_000,
+                options = sumOverflowOptions,
+                bytesPerPixel = 4L,
+                hasExifTransform = false,
+            ),
+        )
+        assertNull(
+            BudgetedForegroundDecoder.estimateRasterBytes(
+                srcWidth = 2_000_000_000,
+                srcHeight = 2_000_000_000,
+                options = multiplyOverflowOptions,
+                bytesPerPixel = 4L,
+                hasExifTransform = false,
+            ),
         )
     }
 

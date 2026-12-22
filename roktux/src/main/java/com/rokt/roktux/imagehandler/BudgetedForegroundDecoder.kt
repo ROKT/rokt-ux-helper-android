@@ -2467,7 +2467,7 @@ internal class BudgetedForegroundDecoder(
         }
 
         @OptIn(ExperimentalCoilApi::class)
-        private fun estimateRasterBytes(
+        internal fun estimateRasterBytes(
             srcWidth: Int,
             srcHeight: Int,
             options: Options,
@@ -2497,14 +2497,29 @@ internal class BudgetedForegroundDecoder(
                 dstHeight = dstHeight.toDouble(),
                 scale = options.scale,
             ).let { if (options.precision == Precision.EXACT) it else it.coerceAtMost(1.0) }
-            val outputWidth = ceil(sampledWidth * multiplier).toLong().coerceAtLeast(1L)
-            val outputHeight = ceil(sampledHeight * multiplier).toLong().coerceAtLeast(1L)
-            val pixels = safeMultiply(outputWidth, outputHeight) ?: return null
-            val outputBytes = safeMultiply(pixels, bytesPerPixel) ?: return null
-            val peakBytes = if (hasExifTransform) {
-                safeMultiply(outputBytes, 2L) ?: return null
+            val scaledWidth = sampledWidth * multiplier
+            val scaledHeight = sampledHeight * multiplier
+            if (!scaledWidth.isFinite() || !scaledHeight.isFinite()) return null
+            val ceilWidth = ceil(scaledWidth)
+            val ceilHeight = ceil(scaledHeight)
+            if (ceilWidth >= Long.MAX_VALUE.toDouble() || ceilHeight >= Long.MAX_VALUE.toDouble()) return null
+            val outputWidth = ceilWidth.toLong().coerceAtLeast(1L)
+            val outputHeight = ceilHeight.toLong().coerceAtLeast(1L)
+            val sampledPixels = safeMultiply(sampledWidth, sampledHeight) ?: return null
+            val sampledBytes = safeMultiply(sampledPixels, bytesPerPixel) ?: return null
+            val outputPixels = safeMultiply(outputWidth, outputHeight) ?: return null
+            val outputBytes = safeMultiply(outputPixels, bytesPerPixel) ?: return null
+            val requiresScalingCopy = outputWidth != sampledWidth || outputHeight != sampledHeight
+            val decodePeakBytes = if (requiresScalingCopy) {
+                safeAdd(sampledBytes, outputBytes) ?: return null
             } else {
                 outputBytes
+            }
+            val peakBytes = if (hasExifTransform) {
+                val exifPeakBytes = safeMultiply(outputBytes, 2L) ?: return null
+                maxOf(decodePeakBytes, exifPeakBytes)
+            } else {
+                decodePeakBytes
             }
             val maxEdge = controllingEdgePx(outputWidth, outputHeight, options.scale)
             return PreflightEstimate.Known(peakBytes = peakBytes, maxEdgePx = maxEdge)
