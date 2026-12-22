@@ -40,11 +40,6 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
-    sourceSets {
-        getByName("androidTest") {
-            assets.srcDir("src/test/assets/Snapshot")
-        }
-    }
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
@@ -93,7 +88,6 @@ dependencies {
     testImplementation(libs.coil.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.test.espresso.core)
-    androidTestImplementation(libs.coil.test)
     lintChecks(libs.compose.lint.checks)
     dokkaPlugin(libs.dokka.android)
 }

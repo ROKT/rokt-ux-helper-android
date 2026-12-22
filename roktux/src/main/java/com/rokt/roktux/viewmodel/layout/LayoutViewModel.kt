@@ -1,5 +1,6 @@
 package com.rokt.roktux.viewmodel.layout
 
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -47,6 +48,7 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -101,12 +103,15 @@ internal class LayoutViewModel(
         Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private var pendingDevicePayCatalogItem: PendingDevicePayCatalogItem? = null
 
+    @VisibleForTesting
+    internal val eventCollectorJob: Job
+
     init {
         RoktUXLogger.sessionId = null
         // The buffer is a queue with max capacity of 20 and interval 25ms.
         // It queues the request in a chunk of 25ms and max buffer as 20 and sends
         // them together.
-        viewModelScope.launch(Dispatchers.IO) {
+        eventCollectorJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 _eventsQueue.chunk(EVENT_REQUEST_BUFFER_MILLIS, QUEUE_CAPACITY).collect { events ->
                     events.distinct().filterNot { _sentEvents.contains(it) }.takeIf { it.isNotEmpty() }?.let {

@@ -1,5 +1,6 @@
 package com.rokt.core.composablescoped
 
+import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
@@ -43,6 +44,10 @@ internal class ComposableScopedViewModelStoreOwnerHolder : ViewModel() {
     fun releaseComposableScopedViewModelStoreOwner(composableKey: String) {
         heldComposableScopedViewModelStoreOwners[composableKey]?.setComposablePresent(false)
     }
+
+    @VisibleForTesting
+    internal fun heldViewModelStores(): List<ViewModelStore> =
+        heldComposableScopedViewModelStoreOwners.values.map { it.viewModelStoreOwner.viewModelStore }
 
     override fun onCleared() {
         heldComposableScopedViewModelStoreOwners.keys.forEach {
