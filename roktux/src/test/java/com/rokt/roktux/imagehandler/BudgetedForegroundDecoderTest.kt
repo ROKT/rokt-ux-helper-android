@@ -1509,7 +1509,7 @@ class BudgetedForegroundDecoderTest {
         )
         val downgradedDecoder = checkNotNull(
             factory.create(
-                result = sourceResult(iso2022Svg, "image/svg+xml"),
+                result = sourceResult(leadingSpaceDeclSvg, "image/svg+xml"),
                 options = fillOptions,
                 imageLoader = ImageLoader(context),
             ),
@@ -1519,7 +1519,7 @@ class BudgetedForegroundDecoderTest {
 
         var delegateCalls = 0
         val directFillDecoder = BudgetedForegroundDecoder(
-            result = sourceResult(iso2022Svg, "image/svg+xml"),
+            result = sourceResult(leadingSpaceDeclSvg, "image/svg+xml"),
             options = fillOptions,
             delegate = Decoder {
                 delegateCalls++
@@ -2608,6 +2608,980 @@ class BudgetedForegroundDecoderTest {
     }
 
     @Test
+    fun rejectsEmbeddedImageElementsInForegroundBudgetedDecoderAndAllowsVectorSvg() = runTest {
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val realSvgFactory = SvgDecoder.Factory()
+        val tinyPngBase64 = Base64.encodeToString(encodePng(width = 4, height = 4), Base64.NO_WRAP)
+
+        val embeddedImageSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+        val namespacedImageSvg =
+            """<svg:svg xmlns:svg="http://www.w3.org/2000/svg" width="24" height="24"><svg:image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg:svg>"""
+        val streamingEmbeddedImageSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><!-- ${"a".repeat(270_000)} --><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+
+        for (payload in listOf(embeddedImageSvg, namespacedImageSvg)) {
+            val budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+            val owner = ForegroundImageLeaseOwner()
+            var delegateCalls = 0
+            val factory = BudgetedForegroundDecoderFactory(
+                budget = budget,
+                leaseOwner = owner,
+                delegateFactory = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        delegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val decoder = checkNotNull(
+                factory.create(
+                    result = sourceResult(payload.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                decoder.decode()
+                fail("Expected IOException for foreground SVG with embedded image element")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+                assertEquals(0, delegateCalls)
+                assertFalse(owner.hasLease())
+                assertEquals(budget.maximumBytes, budget.availableBytes())
+            }
+        }
+
+        val streamingBudget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+        val streamingOwner = ForegroundImageLeaseOwner()
+        var streamingBytesDelivered = ""
+        var streamingDelegateCompleted = false
+        val streamingFactory = BudgetedForegroundDecoderFactory(
+            budget = streamingBudget,
+            leaseOwner = streamingOwner,
+            delegateFactory = Decoder.Factory { result, _, _ ->
+                Decoder {
+                    val out = Buffer()
+                    try {
+                        val src = result.source.source()
+                        while (src.read(out, 8192L) != -1L) {
+                            // Drain until the streaming guard rejects mid-stream.
+                        }
+                        streamingDelegateCompleted = true
+                        DecodeResult(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                    } finally {
+                        streamingBytesDelivered = out.readUtf8()
+                    }
+                }
+            },
+        )
+        val streamingDecoder = checkNotNull(
+            streamingFactory.create(
+                result = sourceResult(streamingEmbeddedImageSvg.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            streamingDecoder.decode()
+            fail("Expected IOException for streaming foreground SVG with embedded image element")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+            assertFalse(streamingDelegateCompleted)
+            assertFalse(streamingBytesDelivered.contains("<image"))
+            assertFalse(streamingOwner.hasLease())
+            assertEquals(streamingBudget.maximumBytes, streamingBudget.availableBytes())
+        }
+
+        val safeVectorSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><!-- <image href="data:image/png;base64,$tinyPngBase64"/> --><style><![CDATA[/* <image/> */]]></style><metadata><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><xmp:image>thumb</xmp:image><image xmlns="http://example.com/custom">meta</image></rdf:RDF><imageInfo/></metadata><rect title="a > b" width="24" height="24" fill="#000000"/></svg>"""
+        val cleanBudget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+        val cleanOwner = ForegroundImageLeaseOwner()
+        val cleanFactory = BudgetedForegroundDecoderFactory(
+            budget = cleanBudget,
+            leaseOwner = cleanOwner,
+            delegateFactory = realSvgFactory,
+        )
+        val cleanDecoder = checkNotNull(
+            cleanFactory.create(
+                result = sourceResult(safeVectorSvg.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(cleanDecoder.decode())
+        assertTrue(cleanOwner.hasLease())
+        cleanOwner.dispose()
+    }
+
+    @Test
+    fun rejectsEmbeddedImageElementsInSafeSvgDecoderFactoryAndBackgroundLayoutImageLoader() = runTest {
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val realSvgFactory = SvgDecoder.Factory()
+        var delegateCalls = 0
+        val factory = SafeSvgDecoderFactory(
+            delegate = Decoder.Factory { result, opts, loader ->
+                val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                Decoder {
+                    delegateCalls++
+                    real.decode()
+                }
+            },
+        )
+
+        fun gzipBytes(bytes: ByteArray): ByteArray = ByteArrayOutputStream().use { out ->
+            GZIPOutputStream(out).use { gzip -> gzip.write(bytes) }
+            out.toByteArray()
+        }
+
+        val tinyPngBase64 = Base64.encodeToString(encodePng(width = 4, height = 4), Base64.NO_WRAP)
+        val embeddedImageSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+        val utf16LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + embeddedImageSvg.toByteArray(Charsets.UTF_16LE)
+        val utf16BeBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + embeddedImageSvg.toByteArray(Charsets.UTF_16BE)
+        val gzippedImageSvg = gzipBytes(embeddedImageSvg.toByteArray(Charsets.UTF_8))
+        val overlongGzipImageSvg =
+            gzipBytes(("""<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><!-- """ + "a".repeat(270_000) + " -->").toByteArray(Charsets.UTF_8)) +
+                gzipBytes("""<image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>""".toByteArray(Charsets.UTF_8))
+
+        for (payload in listOf(
+            embeddedImageSvg.toByteArray(Charsets.UTF_8),
+            utf16LeBom,
+            utf16BeBom,
+            gzippedImageSvg,
+        )) {
+            val decoder = checkNotNull(
+                factory.create(
+                    result = sourceResult(payload, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                decoder.decode()
+                fail("Expected IOException for SafeSvgDecoderFactory embedded image SVG")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+                assertEquals(0, delegateCalls)
+            }
+        }
+
+        var streamingGzipDelegateCompleted = false
+        val streamingGzipFactory = SafeSvgDecoderFactory(
+            delegate = Decoder.Factory { result, _, _ ->
+                Decoder {
+                    val out = Buffer()
+                    val src = result.source.source()
+                    while (src.read(out, 8192L) != -1L) {
+                        // Drain until the streaming guard rejects member 2 mid-stream.
+                    }
+                    streamingGzipDelegateCompleted = true
+                    DecodeResult(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                }
+            },
+        )
+        val streamingGzipDecoder = checkNotNull(
+            streamingGzipFactory.create(
+                result = sourceResult(overlongGzipImageSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            streamingGzipDecoder.decode()
+            fail("Expected IOException for streaming concatenated gzip SVG with embedded image")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+            assertFalse(streamingGzipDelegateCompleted)
+        }
+
+        var hostSvgDecodeCalls = 0
+        val hostLoader = ImageLoader.Builder(context)
+            .components {
+                add(
+                    Decoder.Factory { result, opts, loader ->
+                        val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                        Decoder {
+                            hostSvgDecodeCalls++
+                            real.decode()
+                        }
+                    },
+                )
+            }
+            .build()
+        val layoutLoader = ImageLoaderStrategy(hostLoader).getImageLoader(context).forLayoutImages(context)
+
+        val embeddedDataUri = "data:image/svg+xml;base64," +
+            Base64.encodeToString(embeddedImageSvg.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val embeddedResult = layoutLoader.execute(
+            ImageRequest.Builder(context)
+                .data(embeddedDataUri)
+                .size(24, 24)
+                .build(),
+        )
+        assertTrue(embeddedResult is ErrorResult)
+        val error = (embeddedResult as ErrorResult).throwable
+        assertTrue(error is IOException)
+        assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, error.message)
+        assertEquals(0, hostSvgDecodeCalls)
+
+        val cleanVectorSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#000000"/></svg>"""
+        val cleanDataUri = "data:image/svg+xml;base64," +
+            Base64.encodeToString(cleanVectorSvg.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val cleanResult = layoutLoader.execute(
+            ImageRequest.Builder(context)
+                .data(cleanDataUri)
+                .size(24, 24)
+                .build(),
+        )
+        assertTrue(cleanResult is SuccessResult)
+        assertEquals(1, hostSvgDecodeCalls)
+    }
+
+    @Test
+    fun enforcesCharsetMatchingXmlnsReferencesNamespaceStateAllowanceXmlPrefixAndLaterGzipHeaders() = runTest {
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val realSvgFactory = SvgDecoder.Factory()
+        val tinyPngBase64 = Base64.encodeToString(encodePng(width = 4, height = 4), Base64.NO_WRAP)
+
+        fun gzipBytes(bytes: ByteArray): ByteArray = ByteArrayOutputStream().use { out ->
+            GZIPOutputStream(out).use { gzip -> gzip.write(bytes) }
+            out.toByteArray()
+        }
+
+        fun gzipBytesWithComment(bytes: ByteArray, commentLength: Int): ByteArray {
+            val base = gzipBytes(bytes)
+            return ByteArrayOutputStream().apply {
+                write(base, 0, 3)
+                write(0x10) // FCOMMENT
+                write(base, 4, 6)
+                write(ByteArray(commentLength) { 'c'.code.toByte() })
+                write(0)
+                write(base, 10, base.size - 10)
+            }.toByteArray()
+        }
+
+        // 1. Conflicting UTF-16BE MIME hint on whitespace-prefixed UTF-8 SVG (plain and gzipped)
+        //    must still be rejected before delegation in both factories.
+        val whitespacePrefixedImageSvg =
+            "\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">" +
+                "<image width=\"24\" height=\"24\" href=\"data:image/png;base64,$tinyPngBase64\"/></svg>"
+        val conflictingMime = "image/svg+xml; charset=utf-16be"
+        for (payload in listOf(
+            whitespacePrefixedImageSvg.toByteArray(Charsets.UTF_8),
+            gzipBytes(whitespacePrefixedImageSvg.toByteArray(Charsets.UTF_8)),
+        )) {
+            val budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+            val owner = ForegroundImageLeaseOwner()
+            var fgDelegateCalls = 0
+            val fgFactory = BudgetedForegroundDecoderFactory(
+                budget = budget,
+                leaseOwner = owner,
+                delegateFactory = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader)
+                    Decoder {
+                        fgDelegateCalls++
+                        real?.decode()
+                            ?: DecodeResult(
+                                Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(),
+                                isSampled = false,
+                            )
+                    }
+                },
+            )
+            val fgDecoder = checkNotNull(
+                fgFactory.create(
+                    result = sourceResult(payload, conflictingMime),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                fgDecoder.decode()
+                fail("Expected IOException for conflicting UTF-16BE MIME hint in BudgetedForegroundDecoderFactory")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+                assertEquals(0, fgDelegateCalls)
+                assertFalse(owner.hasLease())
+                assertEquals(budget.maximumBytes, budget.availableBytes())
+            }
+
+            var safeDelegateCalls = 0
+            val safeFactory = SafeSvgDecoderFactory(
+                delegate = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader)
+                    Decoder {
+                        safeDelegateCalls++
+                        real?.decode()
+                            ?: DecodeResult(
+                                Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(),
+                                isSampled = false,
+                            )
+                    }
+                },
+            )
+            val safeDecoder = checkNotNull(
+                safeFactory.create(
+                    result = sourceResult(payload, conflictingMime),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                safeDecoder.decode()
+                fail("Expected IOException for conflicting UTF-16BE MIME hint in SafeSvgDecoderFactory")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+                assertEquals(0, safeDelegateCalls)
+            }
+        }
+
+        // Unsafe XML declaration encodings (e.g. UTF-7, stateful ISO-2022-JP with an ASCII-reset escape
+        // inside the SVG namespace) must fail closed before delegation in both factories.
+        val utf7DeclaredImageSvg =
+            """<?xml version="1.0" encoding="UTF-7"?><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+        val iso2022EscapeNsImageSvg =
+            "<?xml version=\"1.0\" encoding=\"ISO-2022-JP\"?>" +
+                "<svg xmlns=\"http://www.w3.org/2000/\u001B(Bsvg\" width=\"24\" height=\"24\">" +
+                "<image width=\"24\" height=\"24\" href=\"data:image/png;base64,$tinyPngBase64\"/></svg>"
+        for (unsafeEncodingSvg in listOf(
+            utf7DeclaredImageSvg.toByteArray(Charsets.UTF_8),
+            iso2022EscapeNsImageSvg.toByteArray(Charsets.ISO_8859_1),
+        )) {
+            var safeEncodingDelegateCalls = 0
+            val safeEncodingFactory = SafeSvgDecoderFactory(
+                delegate = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        safeEncodingDelegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val safeEncodingDecoder = checkNotNull(
+                safeEncodingFactory.create(
+                    result = sourceResult(unsafeEncodingSvg, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                safeEncodingDecoder.decode()
+                fail("Expected IOException for unsafe XML declaration encoding in SafeSvgDecoderFactory")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_DOCTYPE_ERROR_MESSAGE, e.message)
+                assertEquals(0, safeEncodingDelegateCalls)
+            }
+
+            var fgEncodingDelegateCalls = 0
+            val fgEncodingFactory = BudgetedForegroundDecoderFactory(
+                budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+                leaseOwner = ForegroundImageLeaseOwner(),
+                delegateFactory = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        fgEncodingDelegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val fgEncodingDecoder = checkNotNull(
+                fgEncodingFactory.create(
+                    result = sourceResult(unsafeEncodingSvg, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                fgEncodingDecoder.decode()
+                fail("Expected IOException for unsafe XML declaration encoding in BudgetedForegroundDecoderFactory")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_DOCTYPE_ERROR_MESSAGE, e.message)
+                assertEquals(0, fgEncodingDelegateCalls)
+            }
+        }
+
+        // Stateless ASCII-compatible legacy and multi-byte XML declarations must still decode clean
+        // vector SVGs in both factories, while embedded <image> elements inside them remain rejected.
+        for ((encoding, sampleText) in listOf(
+            "Shift_JIS" to "日",
+            "EUC-JP" to "日",
+            "EUC-KR" to "日",
+            "GBK" to "日",
+            "GB18030" to "日",
+            "Big5" to "日",
+            "KOI8-R" to "А",
+        )) {
+            val cleanStatelessSvg =
+                """<?xml version="1.0" encoding="$encoding"?><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><title>$sampleText</title><rect width="24" height="24" fill="#000000"/></svg>"""
+                    .toByteArray(Charset.forName(encoding))
+
+            var safeCleanDelegateCalls = 0
+            val safeCleanFactory = SafeSvgDecoderFactory(
+                delegate = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        safeCleanDelegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val safeCleanDecoder = checkNotNull(
+                safeCleanFactory.create(
+                    result = sourceResult(cleanStatelessSvg, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            assertNotNull(safeCleanDecoder.decode())
+            assertEquals(1, safeCleanDelegateCalls)
+
+            var fgCleanDelegateCalls = 0
+            val fgCleanFactory = BudgetedForegroundDecoderFactory(
+                budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+                leaseOwner = ForegroundImageLeaseOwner(),
+                delegateFactory = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        fgCleanDelegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val fgCleanDecoder = checkNotNull(
+                fgCleanFactory.create(
+                    result = sourceResult(cleanStatelessSvg, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            assertNotNull(fgCleanDecoder.decode())
+            assertEquals(1, fgCleanDelegateCalls)
+        }
+
+        val shiftJisImageSvg =
+            """<?xml version="1.0" encoding="Shift_JIS"?><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+                .toByteArray(Charsets.UTF_8)
+        var shiftJisImageDelegateCalls = 0
+        val shiftJisImageFactory = SafeSvgDecoderFactory(
+            delegate = Decoder.Factory { result, opts, loader ->
+                val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                Decoder {
+                    shiftJisImageDelegateCalls++
+                    real.decode()
+                }
+            },
+        )
+        val shiftJisImageDecoder = checkNotNull(
+            shiftJisImageFactory.create(
+                result = sourceResult(shiftJisImageSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            shiftJisImageDecoder.decode()
+            fail("Expected IOException for embedded image in Shift_JIS SVG")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+            assertEquals(0, shiftJisImageDelegateCalls)
+        }
+
+        // Shift_JIS character ending in trail byte 0x5D (ゾ = 0x83 0x5D) followed by "]>" inside CDATA
+        // must not terminate CDATA early in the guard and hide a subsequent SVG <image>, for plain,
+        // gzipped, and split-chunk streaming inputs.
+        val shiftJisCharset = Charset.forName("Shift_JIS")
+        val shiftJisCdataBypassSvg = (
+            """<?xml version="1.0" encoding="Shift_JIS"?>""" +
+                """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">""" +
+                """<desc><![CDATA[ゾ]><g xmlns="http://example.com/foreign">]]></desc>""" +
+                """<image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/>""" +
+                """</svg>"""
+            ).toByteArray(shiftJisCharset)
+        for (payload in listOf(shiftJisCdataBypassSvg, gzipBytes(shiftJisCdataBypassSvg))) {
+            var cdataDelegateCalls = 0
+            val cdataFactory = SafeSvgDecoderFactory(
+                delegate = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        cdataDelegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val cdataDecoder = checkNotNull(
+                cdataFactory.create(
+                    result = sourceResult(payload, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                cdataDecoder.decode()
+                fail("Expected IOException for Shift_JIS 0x5D CDATA bypass with embedded image")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+                assertEquals(0, cdataDelegateCalls)
+            }
+        }
+        val streamingShiftJisGuarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(
+            result = sourceResult(shiftJisCdataBypassSvg, "image/svg+xml"),
+        )
+        val streamingShiftJisGuard = checkNotNull(streamingShiftJisGuarded.guard)
+        streamingShiftJisGuard.arm()
+        try {
+            val streamSource = streamingShiftJisGuarded.fetchResult.source.source()
+            val sink = Buffer()
+            while (streamSource.read(sink, 1L) != -1L) {
+                sink.clear()
+            }
+            fail("Expected IOException for 1-byte streaming Shift_JIS 0x5D CDATA bypass")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+            assertTrue(streamingShiftJisGuard.rejected)
+        }
+        val shiftJisCdataCleanSvg = (
+            """<?xml version="1.0" encoding="Shift_JIS"?>""" +
+                """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">""" +
+                """<desc><![CDATA[ゾ]>vector]]></desc>""" +
+                """<rect width="24" height="24" fill="#000000"/></svg>"""
+            ).toByteArray(shiftJisCharset)
+        val shiftJisCleanCdataDecoder = checkNotNull(
+            SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                result = sourceResult(shiftJisCdataCleanSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(shiftJisCleanCdataDecoder.decode())
+
+        // UTF-8 BOM overrides declared XML encoding in Android's KXmlParser: clean vector SVGs declaring
+        // ISO-8859-1, US-ASCII, or windows-1252 decode cleanly, while embedded images are still rejected.
+        val utf8Bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        for (declaredEncoding in listOf("ISO-8859-1", "US-ASCII", "windows-1252")) {
+            val bomCleanSvg = utf8Bom + (
+                """<?xml version="1.0" encoding="$declaredEncoding"?>""" +
+                    """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">""" +
+                    """<rect width="24" height="24" fill="#000000"/></svg>"""
+                ).toByteArray(Charsets.UTF_8)
+            for (payload in listOf(bomCleanSvg, gzipBytes(bomCleanSvg))) {
+                val bomCleanDecoder = checkNotNull(
+                    SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                        result = sourceResult(payload, "image/svg+xml"),
+                        options = options,
+                        imageLoader = imageLoader,
+                    ),
+                )
+                assertNotNull(bomCleanDecoder.decode())
+            }
+        }
+        val bomEmbeddedImageSvg = utf8Bom + (
+            """<?xml version="1.0" encoding="ISO-8859-1"?>""" +
+                """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">""" +
+                """<image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+            ).toByteArray(Charsets.UTF_8)
+        for (payload in listOf(bomEmbeddedImageSvg, gzipBytes(bomEmbeddedImageSvg))) {
+            var bomDelegateCalls = 0
+            val bomRejectFactory = SafeSvgDecoderFactory(
+                delegate = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        bomDelegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val bomRejectDecoder = checkNotNull(
+                bomRejectFactory.create(
+                    result = sourceResult(payload, "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                bomRejectDecoder.decode()
+                fail("Expected IOException for UTF-8 BOM SVG with embedded image")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+                assertEquals(0, bomDelegateCalls)
+            }
+        }
+
+        // 2. Character references in default and prefixed xmlns declarations must resolve to SVG namespace.
+        val encodedDefaultNsSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><g xmlns="http://www.w3.org/2000/sv&#103;"><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></g></svg>"""
+        val encodedPrefixedNsSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><x:image xmlns:x="http://www.w3.org/2000/sv&#x67;" width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+        val unknownEntityNsSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><g xmlns="http://example.com/&unknown;"><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></g></svg>"""
+
+        for ((payload, expectedMessage) in listOf(
+            encodedDefaultNsSvg to BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE,
+            encodedPrefixedNsSvg to BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE,
+            unknownEntityNsSvg to BudgetedForegroundDecoder.SVG_INVALID_MARKUP_ERROR_MESSAGE,
+        )) {
+            var nsDelegateCalls = 0
+            val nsFactory = SafeSvgDecoderFactory(
+                delegate = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        nsDelegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val nsDecoder = checkNotNull(
+                nsFactory.create(
+                    result = sourceResult(payload.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                nsDecoder.decode()
+                fail("Expected IOException for SVG with character/entity reference in xmlns")
+            } catch (e: IOException) {
+                assertEquals(expectedMessage, e.message)
+                assertEquals(0, nsDelegateCalls)
+            }
+        }
+
+        // 3. Aggregate retained-state allowance rejects deeply nested namespace declarations,
+        //    while reclaiming allowance when sibling scopes close.
+        val nestedNsSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><g xmlns:a="http://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><g xmlns:b="http://example.com/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"><g xmlns:c="http://example.com/cccccccccccccccccccccccccccccccc"/></g></g></svg>"""
+        assertEquals(
+            BudgetedForegroundDecoder.SvgGuardVerdict.DISALLOWED_MARKUP,
+            BudgetedForegroundDecoder.inspectSvgGuardPrefix(
+                mimeType = "image/svg+xml",
+                source = Buffer().writeUtf8(nestedNsSvg),
+                maxRetainedNamespaceChars = 128,
+            ),
+        )
+        val streamingNestedGuarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(
+            result = sourceResult(nestedNsSvg.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+            maxRetainedNamespaceChars = 128,
+        )
+        val streamingGuard = checkNotNull(streamingNestedGuarded.guard)
+        streamingGuard.arm()
+        try {
+            streamingNestedGuarded.fetchResult.source.source().readUtf8()
+            fail("Expected IOException when nested namespace bindings exceed retained-state allowance")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_INVALID_MARKUP_ERROR_MESSAGE, e.message)
+            assertTrue(streamingGuard.rejected)
+        }
+
+        val siblingNsSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><g xmlns:a="http://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"></g><g xmlns:b="http://example.com/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"></g><g xmlns:c="http://example.com/cccccccccccccccccccccccccccccccc"></g></svg>"""
+        assertEquals(
+            BudgetedForegroundDecoder.SvgGuardVerdict.CLEAN,
+            BudgetedForegroundDecoder.inspectSvgGuardPrefix(
+                mimeType = "image/svg+xml",
+                source = Buffer().writeUtf8(siblingNsSvg),
+                maxRetainedNamespaceChars = 128,
+            ),
+        )
+
+        // 4. Reserved xml prefix binding allows valid metadata containing xml:image through real decoders.
+        val xmlMetadataSvg =
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><metadata><xml:image>meta</xml:image></metadata><rect width="24" height="24" fill="#000000"/></svg>"""
+        val xmlBudget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+        val xmlOwner = ForegroundImageLeaseOwner()
+        val xmlFgDecoder = checkNotNull(
+            BudgetedForegroundDecoderFactory(
+                budget = xmlBudget,
+                leaseOwner = xmlOwner,
+                delegateFactory = realSvgFactory,
+            ).create(
+                result = sourceResult(xmlMetadataSvg.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(xmlFgDecoder.decode())
+        xmlOwner.dispose()
+
+        val xmlSafeDecoder = checkNotNull(
+            SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                result = sourceResult(xmlMetadataSvg.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(xmlSafeDecoder.decode())
+
+        // 5. Two-member gzipped valid vector SVG whose second member has a >256 KiB FCOMMENT decodes cleanly,
+        //    while an embedded <image> in that second member is still rejected.
+        val member1 = gzipBytes("""<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">""".toByteArray(Charsets.UTF_8))
+        val cleanMember2LargeComment = gzipBytesWithComment(
+            bytes = """<rect width="24" height="24" fill="#000000"/></svg>""".toByteArray(Charsets.UTF_8),
+            commentLength = 300_000,
+        )
+        val twoMemberLargeCommentCleanSvg = member1 + cleanMember2LargeComment
+
+        val gzipBudget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+        val gzipOwner = ForegroundImageLeaseOwner()
+        val gzipFgDecoder = checkNotNull(
+            BudgetedForegroundDecoderFactory(
+                budget = gzipBudget,
+                leaseOwner = gzipOwner,
+                delegateFactory = realSvgFactory,
+            ).create(
+                result = sourceResult(twoMemberLargeCommentCleanSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(gzipFgDecoder.decode())
+        gzipOwner.dispose()
+
+        val gzipSafeDecoder = checkNotNull(
+            SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                result = sourceResult(twoMemberLargeCommentCleanSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(gzipSafeDecoder.decode())
+
+        val imageMember2LargeComment = gzipBytesWithComment(
+            bytes = """<image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>""".toByteArray(Charsets.UTF_8),
+            commentLength = 300_000,
+        )
+        val twoMemberLargeCommentImageSvg = member1 + imageMember2LargeComment
+        val gzipRejectDecoder = checkNotNull(
+            SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                result = sourceResult(twoMemberLargeCommentImageSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            gzipRejectDecoder.decode()
+            fail("Expected IOException for embedded image after oversized later gzip member comment")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun rejectsEmbeddedImagesAcrossParserWhitespacePrologSniffAndRasterPrefixedSvg() = runTest {
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val realSvgFactory = SvgDecoder.Factory()
+        val tinyPngBase64 = Base64.encodeToString(encodePng(width = 4, height = 4), Base64.NO_WRAP)
+
+        // 1. KXmlParser treats control chars <= 0x20 as tag whitespace and "/ >" as self-closing.
+        val verticalTabImageSvg =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">" +
+                "<image\u000B width=\"24\" height=\"24\" href=\"data:image/png;base64,$tinyPngBase64\"/></svg>"
+        val spacedSelfCloseNamespaceSvg =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">" +
+                "<g xmlns=\"urn:x\" / >" +
+                "<image width=\"24\" height=\"24\" href=\"data:image/png;base64,$tinyPngBase64\"/></svg>"
+
+        for (payload in listOf(verticalTabImageSvg, spacedSelfCloseNamespaceSvg)) {
+            val budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+            val owner = ForegroundImageLeaseOwner()
+            var delegateCalls = 0
+            val factory = BudgetedForegroundDecoderFactory(
+                budget = budget,
+                leaseOwner = owner,
+                delegateFactory = Decoder.Factory { result, opts, loader ->
+                    val real = realSvgFactory.create(result, opts, loader) ?: return@Factory null
+                    Decoder {
+                        delegateCalls++
+                        real.decode()
+                    }
+                },
+            )
+            val decoder = checkNotNull(
+                factory.create(
+                    result = sourceResult(payload.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                decoder.decode()
+                fail("Expected IOException for parser-whitespace or spaced self-close embedded image")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+                assertEquals(0, delegateCalls)
+                assertFalse(owner.hasLease())
+            }
+        }
+
+        // 2. Prolog charset sniffing matches KXmlParser's exact offset-0 "<?xm" rule:
+        //    uppercase "<?XML" is decoded as UTF-8, "<?xml-stylesheet ... encoding=ISO-2022-JP?>" and
+        //    embedded encoding-without-'=' tricks are rejected.
+        val uppercaseXmlShiftJisTrickBytes =
+            "<?XML version=\"1.0\" encoding=\"Shift_JIS\"?>"
+                .toByteArray(Charsets.ISO_8859_1) +
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><desc><![CDATA["
+                    .toByteArray(Charsets.ISO_8859_1) +
+                byteArrayOf(0x83.toByte()) +
+                "]]></desc><image width=\"24\" height=\"24\" href=\"data:image/png;base64,$tinyPngBase64\"/><desc><![CDATA[]]></desc></svg>"
+                    .toByteArray(Charsets.ISO_8859_1)
+        val uppercaseXmlDecoder = checkNotNull(
+            SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                result = sourceResult(uppercaseXmlShiftJisTrickBytes, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            uppercaseXmlDecoder.decode()
+            fail("Expected IOException for uppercase <?XML Shift_JIS CDATA bypass")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+        }
+
+        val xmlStylesheetIso2022Svg =
+            """<?xml-stylesheet href="a" encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#000000"/></svg>"""
+        val spoofedEncodingAttrSvg =
+            """<?xml version='encoding"ISO-2022-JP"' encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#000000"/></svg>"""
+        for (unsafeDeclSvg in listOf(xmlStylesheetIso2022Svg, spoofedEncodingAttrSvg)) {
+            val unsafeDeclDecoder = checkNotNull(
+                SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                    result = sourceResult(unsafeDeclSvg.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                    options = options,
+                    imageLoader = imageLoader,
+                ),
+            )
+            try {
+                unsafeDeclDecoder.decode()
+                fail("Expected IOException for disallowed KXmlParser-sniffed encoding")
+            } catch (e: IOException) {
+                assertEquals(BudgetedForegroundDecoder.SVG_DOCTYPE_ERROR_MESSAGE, e.message)
+            }
+        }
+
+        val cleanStylesheetSvg =
+            """<?xml-stylesheet type="text/css" href="style.css"?><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#000000"/></svg>"""
+        val cleanStylesheetDecoder = checkNotNull(
+            SafeSvgDecoderFactory(delegate = realSvgFactory).create(
+                result = sourceResult(cleanStylesheetSvg.toByteArray(Charsets.UTF_8), "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(cleanStylesheetDecoder.decode())
+
+        // 3. Genuine raster payloads are not drained by SafeSvgDecoderFactory and decode via raster delegates,
+        //    while an image/svg+xml payload starting with a NUL-free GIF header and >256 KiB of text
+        //    before <svg> is guarded whenever an SVG decoder runs and rejected for its embedded <image>.
+        val mislabelledPng = encodePng(width = 8, height = 8)
+        val pngResult = sourceResult(mislabelledPng, "image/png")
+        assertEquals(null, SafeSvgDecoderFactory(delegate = realSvgFactory).create(pngResult, options, imageLoader))
+        val decodedPng = BitmapFactory.decodeStream(pngResult.source.source().inputStream())
+        assertNotNull(decodedPng)
+        assertEquals(8, decodedPng.width)
+        assertFalse(BudgetedForegroundDecoder.isSvgSource("image/svg+xml", Buffer().write(mislabelledPng)))
+        val pngBudget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+        val pngOwner = ForegroundImageLeaseOwner()
+        val pngDecoder = checkNotNull(
+            BudgetedForegroundDecoderFactory(
+                budget = pngBudget,
+                leaseOwner = pngOwner,
+                delegateFactory = Decoder.Factory { _, _, _ ->
+                    Decoder {
+                        DecodeResult(Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                    }
+                },
+            ).create(
+                result = sourceResult(mislabelledPng, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        assertNotNull(pngDecoder.decode())
+        pngOwner.dispose()
+
+        val gifHeaderPrefix = byteArrayOf(
+            'G'.code.toByte(),
+            'I'.code.toByte(),
+            'F'.code.toByte(),
+            '8'.code.toByte(),
+            '9'.code.toByte(),
+            'a'.code.toByte(),
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x2C,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+            0x01,
+        )
+        val gifPrefixedSvg = gifHeaderPrefix +
+            "a".repeat(270_000).toByteArray(Charsets.UTF_8) +
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><image width="24" height="24" href="data:image/png;base64,$tinyPngBase64"/></svg>"""
+                .toByteArray(Charsets.UTF_8)
+        val gifPrefixedSafeDecoder = checkNotNull(
+            SafeSvgDecoderFactory(
+                delegate = Decoder.Factory { result, _, _ ->
+                    Decoder {
+                        val out = Buffer()
+                        val src = result.source.source()
+                        while (src.read(out, 8192L) != -1L) {
+                            // Drain until the streaming guard rejects.
+                        }
+                        DecodeResult(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                    }
+                },
+            ).create(
+                result = sourceResult(gifPrefixedSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            gifPrefixedSafeDecoder.decode()
+            fail("Expected IOException for GIF-prefixed image/svg+xml payload with embedded image")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+        }
+
+        val gifFgBudget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L)
+        val gifFgOwner = ForegroundImageLeaseOwner()
+        val gifFgDecoder = checkNotNull(
+            BudgetedForegroundDecoderFactory(
+                budget = gifFgBudget,
+                leaseOwner = gifFgOwner,
+                delegateFactory = realSvgFactory,
+            ).create(
+                result = sourceResult(gifPrefixedSvg, "image/svg+xml"),
+                options = options,
+                imageLoader = imageLoader,
+            ),
+        )
+        try {
+            gifFgDecoder.decode()
+            fail("Expected IOException for GIF-prefixed image/svg+xml payload via BudgetedForegroundDecoderFactory")
+        } catch (e: IOException) {
+            assertEquals(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE, e.message)
+            assertFalse(gifFgOwner.hasLease())
+        }
+    }
+
+    @Test
     fun `preflight rejects oversized and truncated gzip headers as disallowed`() {
         val entitySvg = """<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg"/>"""
         val oversizedHeaderGzip = ByteArrayOutputStream().apply {
@@ -2652,6 +3626,7 @@ class BudgetedForegroundDecoderTest {
             sourceResult(payload, "image/svg+xml"),
         )
         val guard = checkNotNull(guarded.guard)
+        guard.arm()
         val source = guarded.fetchResult.source.source()
         val sink = Buffer()
         var threw = false
@@ -2688,6 +3663,7 @@ class BudgetedForegroundDecoderTest {
             sourceResult(overlongCommentMember + truncatedSecondHeader, "image/svg+xml"),
         )
         val guard = checkNotNull(guarded.guard)
+        guard.arm()
         val source = guarded.fetchResult.source.source()
         val sink = Buffer()
         var threw = false
@@ -2761,6 +3737,7 @@ class BudgetedForegroundDecoderTest {
             sourceResult(payload, "image/svg+xml"),
         )
         val guard = checkNotNull(guarded.guard)
+        guard.arm()
         val source = guarded.fetchResult.source.source()
         val sink = Buffer()
         val forwarded = Buffer()

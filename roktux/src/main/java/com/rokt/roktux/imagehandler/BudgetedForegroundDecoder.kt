@@ -18,6 +18,7 @@ import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Precision
 import coil3.size.Scale
+import coil3.svg.SvgDecoder
 import coil3.util.component1
 import coil3.util.component2
 import okio.Buffer
@@ -30,13 +31,18 @@ import okio.buffer
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.Charset
+import java.nio.charset.CharsetDecoder
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
 import kotlin.math.abs
 import kotlin.math.ceil
+import java.nio.Buffer as NioBuffer
 
 /** Thrown when a foreground image exceeds the experience decoded-byte allowance. */
 internal class DecodedImageBudgetExceededException(
@@ -115,12 +121,19 @@ internal class BudgetedForegroundDecoderFactory(
         } else {
             options
         }
-        val prologGuarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
+        var prologGuarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
         val rootGuarded = BudgetedForegroundDecoder.wrapWithStreamingSingleRootSvgGuard(prologGuarded.fetchResult)
-        val jpegGuarded = BudgetedForegroundDecoder.wrapWithStreamingJpegPrimaryOnlySource(rootGuarded.fetchResult)
-        val delegate = delegateFactory?.create(jpegGuarded, effectiveOptions, imageLoader)
+        var jpegGuarded = BudgetedForegroundDecoder.wrapWithStreamingJpegPrimaryOnlySource(rootGuarded.fetchResult)
+        var delegate = delegateFactory?.create(jpegGuarded, effectiveOptions, imageLoader)
             ?: imageLoader.components.newDecoder(jpegGuarded, effectiveOptions, imageLoader)?.first
             ?: return null
+        if (prologGuarded.guard == null && delegate is SvgDecoder) {
+            prologGuarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result, forceGuard = true)
+            jpegGuarded = prologGuarded.fetchResult
+            delegate = delegateFactory?.create(jpegGuarded, effectiveOptions, imageLoader)
+                ?: imageLoader.components.newDecoder(jpegGuarded, effectiveOptions, imageLoader)?.first
+                ?: return null
+        }
         return BudgetedForegroundDecoder(
             result = jpegGuarded,
             options = effectiveOptions,
@@ -144,10 +157,24 @@ internal class BudgetedForegroundDecoder(
     private val svgRootGuard: SvgPrologGuard? = null,
 ) : Decoder {
     override suspend fun decode(): DecodeResult? {
+        if (svgPrologGuard?.rejected == true) {
+            throw IOException(svgPrologGuard.rejectionMessage)
+        }
+        svgPrologGuard?.arm()
         val source = result.source.source()
-        if (isSvgSource(result.mimeType, source)) {
-            if (inspectSvgPrologPrefix(result.mimeType, source) == SvgPrologVerdict.DISALLOWED) {
-                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+        if (svgPrologGuard != null || isSvgSource(result.mimeType, source)) {
+            if (svgPrologGuard != null) {
+                source.peek().request(SVG_HEADER_PEEK_BYTES)
+                if (svgPrologGuard.rejected) {
+                    throw IOException(svgPrologGuard.rejectionMessage)
+                }
+            } else {
+                when (inspectSvgGuardPrefix(result.mimeType, source)) {
+                    SvgGuardVerdict.DISALLOWED_PROLOG -> throw IOException(SVG_DOCTYPE_ERROR_MESSAGE)
+                    SvgGuardVerdict.DISALLOWED_EMBEDDED_IMAGE -> throw IOException(SVG_EMBEDDED_IMAGE_ERROR_MESSAGE)
+                    SvgGuardVerdict.DISALLOWED_MARKUP -> throw IOException(SVG_INVALID_MARKUP_ERROR_MESSAGE)
+                    SvgGuardVerdict.CLEAN, SvgGuardVerdict.INCOMPLETE -> Unit
+                }
             }
         }
 
@@ -180,7 +207,7 @@ internal class BudgetedForegroundDecoder(
         } catch (t: Throwable) {
             lease?.close()
             if (svgPrologGuard?.rejected == true && t !is IOException) {
-                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported", t)
+                throw IOException(svgPrologGuard.rejectionMessage, t)
             }
             if (svgRootGuard?.rejected == true && t !is IOException) {
                 throw IOException("Multiple root SVG elements are not supported", t)
@@ -189,7 +216,7 @@ internal class BudgetedForegroundDecoder(
         }
         if (svgPrologGuard?.rejected == true) {
             lease?.close()
-            throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            throw IOException(svgPrologGuard.rejectionMessage)
         }
         if (svgRootGuard?.rejected == true) {
             lease?.close()
@@ -256,8 +283,20 @@ internal class BudgetedForegroundDecoder(
         INCOMPLETE,
     }
 
+    internal enum class SvgGuardVerdict {
+        CLEAN,
+        INCOMPLETE,
+        DISALLOWED_PROLOG,
+        DISALLOWED_EMBEDDED_IMAGE,
+        DISALLOWED_MARKUP,
+    }
+
     internal interface SvgPrologGuard {
         val rejected: Boolean
+        val rejectionMessage: String
+            get() = SVG_DOCTYPE_ERROR_MESSAGE
+
+        fun arm() {}
     }
 
     internal data class GuardedSvgResult(val fetchResult: SourceFetchResult, val guard: SvgPrologGuard? = null)
@@ -299,6 +338,8 @@ internal class BudgetedForegroundDecoder(
     internal companion object {
         private const val SVG_MIME_TYPE = "image/svg+xml"
         private const val SVG_NAMESPACE_URI = "http://www.w3.org/2000/svg"
+        private const val XML_RESERVED_PREFIX = "xml"
+        private const val XML_NAMESPACE_URI = "http://www.w3.org/XML/1998/namespace"
         private val SAFE_SINGLE_BYTE_SVG_CHARSETS = setOf(
             "iso-8859-1",
             "iso-8859-2",
@@ -327,6 +368,23 @@ internal class BudgetedForegroundDecoder(
             "windows-1257",
             "windows-1258",
         )
+        private val SAFE_STATELESS_PROLOG_SVG_CHARSETS = setOf(
+            "koi8-r",
+            "koi8-u",
+            "ibm866",
+            "macintosh",
+            "x-macroman",
+            "x-mac-cyrillic",
+            "shift_jis",
+            "windows-31j",
+            "euc-jp",
+            "euc-kr",
+            "gb2312",
+            "gbk",
+            "gb18030",
+            "big5",
+            "big5-hkscs",
+        )
         private val XML_PREDEFINED_ENTITIES = setOf("amp", "lt", "gt", "quot", "apos")
         private const val EXIF_HEADER_PEEK_BYTES = 131_072L
         private const val WEBP_EXIF_MAX_SCAN_BYTES = 4L * 1024L * 1024L
@@ -348,9 +406,23 @@ internal class BudgetedForegroundDecoder(
         private const val EXIF_ORIENTATION_NORMAL = 1
         private const val EXIF_TAG_ORIENTATION = 0x0112
         private const val EXIF_TYPE_SHORT = 3
-        private const val SVG_HEADER_PEEK_BYTES = 8192L
+        internal const val SVG_DOCTYPE_ERROR_MESSAGE = "SVG DOCTYPE and ENTITY declarations are not supported"
+        internal const val SVG_EMBEDDED_IMAGE_ERROR_MESSAGE = "SVG embedded image elements are not supported"
+        internal const val SVG_INVALID_MARKUP_ERROR_MESSAGE = "Invalid SVG markup"
+        private const val SVG_INVALID_GZIP_ERROR_MESSAGE = "Invalid compressed SVG stream"
+        internal const val SVG_HEADER_PEEK_BYTES = 8192L
         private const val SVG_ROOT_TAG_MAX_SCAN_BYTES = 262_144L
         private const val SVG_DOCTYPE_KEYWORD = "DOCTYPE"
+        private const val SVG_IMAGE_TAG_NAME = "image"
+        private const val SVG_CDATA_PREFIX = "[CDATA["
+        private const val SVG_XMLNS_ATTR = "xmlns"
+        private const val SVG_XMLNS_PREFIX = "xmlns:"
+        private const val SVG_MAX_ELEMENT_DEPTH = 8192
+        private const val SVG_MAX_QNAME_CHARS = 1024
+        private const val SVG_MAX_NS_ATTR_CHARS = 1024
+        private const val SVG_MAX_PENDING_NS_BINDINGS = 256
+        internal const val SVG_MAX_RETAINED_NS_CHARS = 65_536
+        private const val SVG_MAX_XML_DECL_CHARS = 1024
         private const val SVG_BYTES_PER_PIXEL = 4L
         private const val SVG_DEFAULT_SIZE_PX = 512L
         private const val SVG_CONSERVATIVE_FALLBACK_PX = 4096L
@@ -369,7 +441,7 @@ internal class BudgetedForegroundDecoder(
             if (isSvgMimeType(mimeType)) return true
             if (isSvg(mimeType, source)) return true
             val peek = source.peek()
-            val normalized = normalizeSvgPrefixForSniff(mimeType, peek) ?: return false
+            val normalized = normalizeSvgPrefixForSniff(peek) ?: return false
             return normalized !== peek && isSvg(null, normalized)
         }
 
@@ -395,12 +467,14 @@ internal class BudgetedForegroundDecoder(
             return maxOf(width, height)
         }
 
-        internal fun wrapWithStreamingSvgPrologGuard(result: SourceFetchResult): GuardedSvgResult {
+        internal fun wrapWithStreamingSvgPrologGuard(
+            result: SourceFetchResult,
+            maxRetainedNamespaceChars: Int = SVG_MAX_RETAINED_NS_CHARS,
+            forceGuard: Boolean = false,
+        ): GuardedSvgResult {
             val source = result.source.source()
-            if (!isSvgSource(result.mimeType, source)) return GuardedSvgResult(result)
-            val verdict = inspectSvgPrologPrefix(result.mimeType, source)
-            if (verdict != SvgPrologVerdict.INCOMPLETE) return GuardedSvgResult(result)
-            val guardSource = SvgPrologGuardSource(source, result.mimeType)
+            if (!forceGuard && !isSvgSource(result.mimeType, source)) return GuardedSvgResult(result)
+            val guardSource = SvgPrologGuardSource(source, maxRetainedNamespaceChars)
             val guarded = guardSource.buffer()
             return GuardedSvgResult(
                 fetchResult = SourceFetchResult(
@@ -571,28 +645,93 @@ internal class BudgetedForegroundDecoder(
             }
         }
 
+        @Suppress("UNUSED_PARAMETER")
         internal fun inspectSvgPrologPrefix(mimeType: String?, source: BufferedSource): SvgPrologVerdict {
-            val peek = source.peek()
-            if (isGzipPrefix(peek)) {
-                return inspectGzipSvgPrologPrefix(mimeType, peek)
-            }
-            if (hasUtf32Bom(peek)) return SvgPrologVerdict.DISALLOWED
-            val utf16Charset = detectUtf16Charset(peek, mimeType)
-            return if (utf16Charset != null) {
-                inspectUtf16SvgPrologPrefix(peek, utf16Charset)
-            } else {
-                inspectUtf8SvgPrologPrefix(peek)
+            val scanner = SvgPrologScanner()
+            return when (
+                scanSvgPrefix(
+                    source = source,
+                    feed = { ch ->
+                        when (scanner.feed(ch)) {
+                            SvgPrologVerdict.CLEAN -> SvgGuardVerdict.CLEAN
+                            SvgPrologVerdict.DISALLOWED -> SvgGuardVerdict.DISALLOWED_PROLOG
+                            SvgPrologVerdict.INCOMPLETE -> SvgGuardVerdict.INCOMPLETE
+                        }
+                    },
+                    onEof = {
+                        when (scanner.finishOnEof()) {
+                            SvgPrologVerdict.CLEAN -> SvgGuardVerdict.CLEAN
+                            SvgPrologVerdict.DISALLOWED -> SvgGuardVerdict.DISALLOWED_PROLOG
+                            SvgPrologVerdict.INCOMPLETE -> SvgGuardVerdict.INCOMPLETE
+                        }
+                    },
+                    onUtf16Detected = { scanner.isUtf16 = it },
+                    onUtf8BomDetected = { scanner.hasUtf8Bom = it },
+                    declaredCharset = { scanner.declaredCharset },
+                    isPrologDone = { false },
+                )
+            ) {
+                SvgGuardVerdict.CLEAN -> SvgPrologVerdict.CLEAN
+
+                SvgGuardVerdict.INCOMPLETE -> SvgPrologVerdict.INCOMPLETE
+
+                SvgGuardVerdict.DISALLOWED_PROLOG,
+                SvgGuardVerdict.DISALLOWED_EMBEDDED_IMAGE,
+                SvgGuardVerdict.DISALLOWED_MARKUP,
+                -> SvgPrologVerdict.DISALLOWED
             }
         }
 
-        private fun normalizeSvgPrefixForSniff(mimeType: String?, peek: BufferedSource): BufferedSource? {
+        @Suppress("UNUSED_PARAMETER")
+        internal fun inspectSvgGuardPrefix(
+            mimeType: String?,
+            source: BufferedSource,
+            maxRetainedNamespaceChars: Int = SVG_MAX_RETAINED_NS_CHARS,
+        ): SvgGuardVerdict {
+            val scanner = SvgStreamGuardScanner(maxRetainedNamespaceChars)
+            return scanSvgPrefix(
+                source = source,
+                feed = scanner::feed,
+                onEof = scanner::finishOnEof,
+                onUtf16Detected = scanner::setUtf16,
+                onUtf8BomDetected = scanner::setUtf8Bom,
+                declaredCharset = { scanner.declaredCharset },
+                isPrologDone = { scanner.prologDone },
+            )
+        }
+
+        private fun scanSvgPrefix(
+            source: BufferedSource,
+            feed: (Char) -> SvgGuardVerdict,
+            onEof: () -> SvgGuardVerdict,
+            onUtf16Detected: (Boolean) -> Unit,
+            onUtf8BomDetected: (Boolean) -> Unit,
+            declaredCharset: () -> Charset?,
+            isPrologDone: () -> Boolean,
+        ): SvgGuardVerdict {
+            val peek = source.peek()
+            val byteDecoder = SvgNonUtf16ByteDecoder(feed, declaredCharset, isPrologDone)
+            if (isGzipPrefix(peek)) {
+                return inspectGzipSvgPrefix(peek, feed, onEof, onUtf16Detected, onUtf8BomDetected, byteDecoder)
+            }
+            if (hasUnsupportedXmlEncodingPrefix(peek)) return SvgGuardVerdict.DISALLOWED_PROLOG
+            val utf16Charset = detectUtf16Charset(peek)
+            onUtf16Detected(utf16Charset != null)
+            return if (utf16Charset != null) {
+                inspectUtf16SvgPrefix(peek, utf16Charset, feed, onEof)
+            } else {
+                inspectUtf8SvgPrefix(peek, onEof, onUtf8BomDetected, byteDecoder)
+            }
+        }
+
+        private fun normalizeSvgPrefixForSniff(peek: BufferedSource): BufferedSource? {
             val decompressed = if (isGzipPrefix(peek)) {
                 readSmallGzipPrefixForSniff(peek) ?: return null
             } else {
                 peek
             }
-            if (hasUtf32Bom(decompressed)) return null
-            val utf16Charset = detectUtf16Charset(decompressed, mimeType) ?: return decompressed
+            if (hasUnsupportedXmlEncodingPrefix(decompressed)) return null
+            val utf16Charset = detectUtf16Charset(decompressed) ?: return decompressed
             val bytes = readPrefixBytes(decompressed, SVG_HEADER_PEEK_BYTES.toInt())
             val offset = utf16BomLength(bytes)
             return Buffer().writeUtf8(String(bytes, offset, bytes.size - offset, utf16Charset))
@@ -632,8 +771,14 @@ internal class BudgetedForegroundDecoder(
             return out
         }
 
-        private fun inspectGzipSvgPrologPrefix(mimeType: String?, peek: BufferedSource): SvgPrologVerdict {
-            val scanner = SvgPrologScanner()
+        private fun inspectGzipSvgPrefix(
+            peek: BufferedSource,
+            feed: (Char) -> SvgGuardVerdict,
+            onEof: () -> SvgGuardVerdict,
+            onUtf16Detected: (Boolean) -> Unit,
+            onUtf8BomDetected: (Boolean) -> Unit,
+            byteDecoder: SvgNonUtf16ByteDecoder,
+        ): SvgGuardVerdict {
             val input = peek.inputStream()
             val chunk = ByteArray(4096)
             var totalCompressed = 0L
@@ -643,36 +788,40 @@ internal class BudgetedForegroundDecoder(
             var headerChecked = false
             var utf16Charset: Charset? = null
             var utf16PendingByte = -1
-            var decidedVerdict = SvgPrologVerdict.INCOMPLETE
+            var decidedVerdict = SvgGuardVerdict.INCOMPLETE
 
-            fun checkHeaderAndFeedInit(): SvgPrologVerdict {
+            fun checkHeaderAndFeedInit(): SvgGuardVerdict {
                 headerChecked = true
                 val probe = Buffer().write(initBuf, 0, initLen)
-                if (hasUtf32Bom(probe)) return SvgPrologVerdict.DISALLOWED
-                utf16Charset = detectUtf16Charset(probe, mimeType)
+                if (hasUnsupportedXmlEncodingPrefix(probe)) return SvgGuardVerdict.DISALLOWED_PROLOG
+                utf16Charset = detectUtf16Charset(probe)
+                onUtf16Detected(utf16Charset != null)
                 val start = if (utf16Charset != null) {
                     utf16BomLength(initBuf, initLen)
                 } else if (hasUtf8BomBytes(initBuf, initLen)) {
+                    onUtf8BomDetected(true)
                     3
                 } else {
                     0
                 }
                 val charset = utf16Charset
                 return if (charset != null) {
-                    val (v, pending) = feedUtf16Bytes(scanner, initBuf, start, initLen, charset, utf16PendingByte)
+                    val (v, pending) = feedUtf16Bytes(feed, initBuf, start, initLen, charset, utf16PendingByte)
                     utf16PendingByte = pending
                     v
                 } else {
-                    feedUtf8Bytes(scanner, initBuf, start, initLen)
+                    byteDecoder.feed(initBuf, start, initLen)
                 }
             }
 
-            fun finishCleanGzipEof(): SvgPrologVerdict {
+            fun finishCleanGzipEof(): SvgGuardVerdict {
                 if (!headerChecked && initLen > 0) {
                     val initVerdict = checkHeaderAndFeedInit()
-                    if (initVerdict != SvgPrologVerdict.INCOMPLETE) return initVerdict
+                    if (initVerdict != SvgGuardVerdict.INCOMPLETE) return initVerdict
                 }
-                return scanner.finishOnEof()
+                val flushVerdict = byteDecoder.finishOnEof()
+                if (flushVerdict != SvgGuardVerdict.INCOMPLETE) return flushVerdict
+                return onEof()
             }
 
             IncrementalGzipDecoder(maxHeaderBytes = SVG_ROOT_TAG_MAX_SCAN_BYTES).use { decoder ->
@@ -682,8 +831,8 @@ internal class BudgetedForegroundDecoder(
                     if (read <= 0) {
                         return when {
                             decoder.isAtCleanMemberBoundary() -> finishCleanGzipEof()
-                            decoder.isInHeader() -> SvgPrologVerdict.DISALLOWED
-                            else -> SvgPrologVerdict.INCOMPLETE
+                            decoder.isInHeader() -> SvgGuardVerdict.DISALLOWED_PROLOG
+                            else -> SvgGuardVerdict.INCOMPLETE
                         }
                     }
                     totalCompressed += read.toLong()
@@ -698,7 +847,7 @@ internal class BudgetedForegroundDecoder(
                             initLen += take
                             if (initLen < initBuf.size) return@feed totalOut < SVG_ROOT_TAG_MAX_SCAN_BYTES
                             val initVerdict = checkHeaderAndFeedInit()
-                            if (initVerdict != SvgPrologVerdict.INCOMPLETE) {
+                            if (initVerdict != SvgGuardVerdict.INCOMPLETE) {
                                 decidedVerdict = initVerdict
                                 return@feed false
                             }
@@ -710,7 +859,7 @@ internal class BudgetedForegroundDecoder(
                             val charset = utf16Charset
                             val verdict = if (charset != null) {
                                 val (v, pending) = feedUtf16Bytes(
-                                    scanner,
+                                    feed,
                                     inflated,
                                     feedStart,
                                     usable,
@@ -720,9 +869,9 @@ internal class BudgetedForegroundDecoder(
                                 utf16PendingByte = pending
                                 v
                             } else {
-                                feedUtf8Bytes(scanner, inflated, feedStart, usable)
+                                byteDecoder.feed(inflated, feedStart, usable)
                             }
-                            if (verdict != SvgPrologVerdict.INCOMPLETE) {
+                            if (verdict != SvgGuardVerdict.INCOMPLETE) {
                                 decidedVerdict = verdict
                                 return@feed false
                             }
@@ -732,16 +881,20 @@ internal class BudgetedForegroundDecoder(
                     when (status) {
                         IncrementalGzipDecoder.FeedStatus.CONTINUE -> Unit
                         IncrementalGzipDecoder.FeedStatus.STOPPED -> return decidedVerdict
-                        IncrementalGzipDecoder.FeedStatus.INVALID -> return SvgPrologVerdict.DISALLOWED
+                        IncrementalGzipDecoder.FeedStatus.INVALID -> return SvgGuardVerdict.DISALLOWED_PROLOG
                         IncrementalGzipDecoder.FeedStatus.ENDED -> return finishCleanGzipEof()
                     }
                 }
             }
-            return SvgPrologVerdict.INCOMPLETE
+            return SvgGuardVerdict.INCOMPLETE
         }
 
-        private fun inspectUtf16SvgPrologPrefix(peek: BufferedSource, charset: Charset): SvgPrologVerdict {
-            val scanner = SvgPrologScanner()
+        private fun inspectUtf16SvgPrefix(
+            peek: BufferedSource,
+            charset: Charset,
+            feed: (Char) -> SvgGuardVerdict,
+            onEof: () -> SvgGuardVerdict,
+        ): SvgGuardVerdict {
             val input = peek.inputStream()
             val chunk = ByteArray(4096)
             var total = 0L
@@ -750,7 +903,7 @@ internal class BudgetedForegroundDecoder(
             while (total < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
                 val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - total).toInt()
                 val read = input.read(chunk, 0, toRead)
-                if (read <= 0) return scanner.finishOnEof()
+                if (read <= 0) return onEof()
                 total += read.toLong()
                 val start = if (firstChunk) {
                     firstChunk = false
@@ -758,17 +911,22 @@ internal class BudgetedForegroundDecoder(
                 } else {
                     0
                 }
-                val (verdict, pending) = feedUtf16Bytes(scanner, chunk, start, read, charset, pendingByte)
+                val (verdict, pending) = feedUtf16Bytes(feed, chunk, start, read, charset, pendingByte)
                 pendingByte = pending
-                if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+                if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
             }
-            return SvgPrologVerdict.INCOMPLETE
+            return SvgGuardVerdict.INCOMPLETE
         }
 
-        private fun inspectUtf8SvgPrologPrefix(peek: BufferedSource): SvgPrologVerdict {
-            val scanner = SvgPrologScanner()
+        private fun inspectUtf8SvgPrefix(
+            peek: BufferedSource,
+            onEof: () -> SvgGuardVerdict,
+            onUtf8BomDetected: (Boolean) -> Unit,
+            byteDecoder: SvgNonUtf16ByteDecoder,
+        ): SvgGuardVerdict {
             var scanned = 0L
             if (hasUtf8Bom(peek)) {
+                onUtf8BomDetected(true)
                 peek.skip(3L)
                 scanned += 3L
             }
@@ -777,30 +935,116 @@ internal class BudgetedForegroundDecoder(
             while (scanned < SVG_ROOT_TAG_MAX_SCAN_BYTES) {
                 val toRead = minOf(chunk.size.toLong(), SVG_ROOT_TAG_MAX_SCAN_BYTES - scanned).toInt()
                 val read = input.read(chunk, 0, toRead)
-                if (read <= 0) return scanner.finishOnEof()
+                if (read <= 0) {
+                    val flushVerdict = byteDecoder.finishOnEof()
+                    if (flushVerdict != SvgGuardVerdict.INCOMPLETE) return flushVerdict
+                    return onEof()
+                }
                 scanned += read.toLong()
-                val verdict = feedUtf8Bytes(scanner, chunk, 0, read)
-                if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+                val verdict = byteDecoder.feed(chunk, 0, read)
+                if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
             }
-            return SvgPrologVerdict.INCOMPLETE
+            return SvgGuardVerdict.INCOMPLETE
         }
 
-        private fun feedUtf8Bytes(scanner: SvgPrologScanner, bytes: ByteArray, start: Int, end: Int): SvgPrologVerdict {
-            for (i in start until end) {
-                val verdict = scanner.feed((bytes[i].toInt() and 0xFF).toChar())
-                if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict
+        private class SvgNonUtf16ByteDecoder(
+            private val feedChar: (Char) -> SvgGuardVerdict,
+            private val declaredCharset: () -> Charset?,
+            private val isPrologDone: () -> Boolean,
+        ) {
+            private var decoder: CharsetDecoder? = null
+            private var inBuf: ByteBuffer? = null
+            private var outBuf: CharBuffer? = null
+            private var ended = false
+
+            fun feed(bytes: ByteArray, start: Int, end: Int): SvgGuardVerdict {
+                var pos = start
+                if (decoder == null) {
+                    initDecoderIfReady()
+                }
+                while (pos < end && decoder == null) {
+                    val verdict = feedChar((bytes[pos].toInt() and 0xFF).toChar())
+                    pos++
+                    if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
+                    initDecoderIfReady()
+                }
+                val activeDecoder = decoder ?: return SvgGuardVerdict.INCOMPLETE
+                val input = inBuf ?: return SvgGuardVerdict.INCOMPLETE
+                val output = outBuf ?: return SvgGuardVerdict.INCOMPLETE
+                while (pos < end) {
+                    val toCopy = minOf(input.remaining(), end - pos)
+                    input.put(bytes, pos, toCopy)
+                    pos += toCopy
+                    (input as NioBuffer).flip()
+                    val verdict = drain(activeDecoder, input, output, endOfInput = false)
+                    input.compact()
+                    if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
+                }
+                return SvgGuardVerdict.INCOMPLETE
             }
-            return SvgPrologVerdict.INCOMPLETE
+
+            fun finishOnEof(): SvgGuardVerdict {
+                if (ended) return SvgGuardVerdict.INCOMPLETE
+                ended = true
+                val activeDecoder = decoder ?: return SvgGuardVerdict.INCOMPLETE
+                val input = inBuf ?: return SvgGuardVerdict.INCOMPLETE
+                val output = outBuf ?: return SvgGuardVerdict.INCOMPLETE
+                (input as NioBuffer).flip()
+                val decodeVerdict = drain(activeDecoder, input, output, endOfInput = true)
+                if (decodeVerdict != SvgGuardVerdict.INCOMPLETE) return decodeVerdict
+                while (true) {
+                    (output as NioBuffer).clear()
+                    val flushResult = activeDecoder.flush(output)
+                    (output as NioBuffer).flip()
+                    while (output.hasRemaining()) {
+                        val verdict = feedChar(output.get())
+                        if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
+                    }
+                    if (flushResult.isOverflow) continue
+                    break
+                }
+                return SvgGuardVerdict.INCOMPLETE
+            }
+
+            private fun initDecoderIfReady() {
+                val targetCharset = declaredCharset() ?: if (isPrologDone()) Charsets.UTF_8 else null
+                if (targetCharset != null) {
+                    decoder = targetCharset.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPLACE)
+                        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+                    inBuf = ByteBuffer.allocate(1024)
+                    outBuf = CharBuffer.allocate(1024)
+                }
+            }
+
+            private fun drain(
+                activeDecoder: CharsetDecoder,
+                input: ByteBuffer,
+                output: CharBuffer,
+                endOfInput: Boolean,
+            ): SvgGuardVerdict {
+                while (true) {
+                    (output as NioBuffer).clear()
+                    val result = activeDecoder.decode(input, output, endOfInput)
+                    (output as NioBuffer).flip()
+                    while (output.hasRemaining()) {
+                        val verdict = feedChar(output.get())
+                        if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
+                    }
+                    if (result.isOverflow) continue
+                    return SvgGuardVerdict.INCOMPLETE
+                }
+            }
         }
 
         private fun feedUtf16Bytes(
-            scanner: SvgPrologScanner,
+            feed: (Char) -> SvgGuardVerdict,
             bytes: ByteArray,
             start: Int,
             end: Int,
             charset: Charset,
             initialPending: Int,
-        ): Pair<SvgPrologVerdict, Int> {
+        ): Pair<SvgGuardVerdict, Int> {
             val littleEndian = charset == Charsets.UTF_16LE
             var pending = initialPending
             for (i in start until end) {
@@ -810,11 +1054,11 @@ internal class BudgetedForegroundDecoder(
                 } else {
                     val codeUnit = if (littleEndian) (pending or (b shl 8)) else ((pending shl 8) or b)
                     pending = -1
-                    val verdict = scanner.feed(codeUnit.toChar())
-                    if (verdict != SvgPrologVerdict.INCOMPLETE) return verdict to -1
+                    val verdict = feed(codeUnit.toChar())
+                    if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict to -1
                 }
             }
-            return SvgPrologVerdict.INCOMPLETE to pending
+            return SvgGuardVerdict.INCOMPLETE to pending
         }
 
         private fun readPrefixBytes(peek: BufferedSource, maxBytes: Int): ByteArray {
@@ -849,7 +1093,10 @@ internal class BudgetedForegroundDecoder(
                 (peek.buffer[1L].toInt() and 0xFF) == 0x8B
         }
 
-        private class IncrementalGzipDecoder(private val maxHeaderBytes: Long) : Closeable {
+        private class IncrementalGzipDecoder(
+            private val maxHeaderBytes: Long,
+            private val enforceHeaderCap: () -> Boolean = { true },
+        ) : Closeable {
             enum class FeedStatus {
                 CONTINUE,
                 STOPPED,
@@ -977,7 +1224,9 @@ internal class BudgetedForegroundDecoder(
                                 }
                             } else if (b == 0x8B) {
                                 headerBytesRead = 2L
-                                if (headerBytesRead > maxHeaderBytes) return FeedStatus.INVALID
+                                if (enforceHeaderCap() && headerBytesRead > maxHeaderBytes) {
+                                    return FeedStatus.INVALID
+                                }
                                 headerCrc.reset()
                                 headerCrc.update(0x1F)
                                 headerCrc.update(0x8B)
@@ -1010,8 +1259,10 @@ internal class BudgetedForegroundDecoder(
             private fun advanceHeader(chunk: ByteArray, startOffset: Int, endOffset: Int): Int {
                 var i = startOffset
                 while (i < endOffset && state != State.PAYLOAD) {
-                    headerBytesRead++
-                    if (headerBytesRead > maxHeaderBytes) return -1
+                    if (enforceHeaderCap()) {
+                        headerBytesRead++
+                        if (headerBytesRead > maxHeaderBytes) return -1
+                    }
                     val b = chunk[i].toInt() and 0xFF
                     i++
                     when (state) {
@@ -1089,7 +1340,7 @@ internal class BudgetedForegroundDecoder(
                         State.ENDED,
                         -> Unit
                     }
-                    if (state != State.PAYLOAD && headerBytesRead >= maxHeaderBytes) return -1
+                    if (enforceHeaderCap() && state != State.PAYLOAD && headerBytesRead >= maxHeaderBytes) return -1
                 }
                 return i
             }
@@ -1140,9 +1391,24 @@ internal class BudgetedForegroundDecoder(
             private var commentDashes = 0
             private var prevQuestion = false
             private var sawAnyChar = false
+            private var atDocumentStart = true
+            private var ltAtDocumentStart = false
+            private var piAtDocumentStart = false
             private var sawDoctype = false
             private var doctypeKeywordIndex = 0
             private var doctypeQuoteChar = '\u0000'
+            private val piBuf = StringBuilder()
+            private var piOverflow = false
+            var isUtf16: Boolean = false
+            var hasUtf8Bom: Boolean = false
+                set(value) {
+                    field = value
+                    if (value && !isUtf16) {
+                        declaredCharset = Charsets.UTF_8
+                    }
+                }
+            var declaredCharset: Charset? = null
+                private set
 
             fun feed(ch: Char): SvgPrologVerdict {
                 if (!sawAnyChar) {
@@ -1152,22 +1418,48 @@ internal class BudgetedForegroundDecoder(
                 when (state) {
                     State.START -> when {
                         ch == '\u0000' -> return SvgPrologVerdict.DISALLOWED
-                        isXmlWhitespaceChar(ch) -> return SvgPrologVerdict.INCOMPLETE
-                        ch == '<' -> state = State.AFTER_LT
-                        else -> return SvgPrologVerdict.CLEAN
+
+                        isXmlWhitespaceChar(ch) -> {
+                            atDocumentStart = false
+                            return SvgPrologVerdict.INCOMPLETE
+                        }
+
+                        ch == '<' -> {
+                            ltAtDocumentStart = atDocumentStart
+                            atDocumentStart = false
+                            state = State.AFTER_LT
+                        }
+
+                        else -> {
+                            atDocumentStart = false
+                            return SvgPrologVerdict.CLEAN
+                        }
                     }
 
                     State.AFTER_LT -> when (ch) {
                         '?' -> {
+                            piAtDocumentStart = ltAtDocumentStart
+                            ltAtDocumentStart = false
                             prevQuestion = false
+                            piBuf.setLength(0)
+                            piOverflow = false
                             state = State.IN_PI
                         }
 
-                        '!' -> state = State.AFTER_LT_BANG
+                        '!' -> {
+                            ltAtDocumentStart = false
+                            state = State.AFTER_LT_BANG
+                        }
 
-                        '\u0000' -> return SvgPrologVerdict.DISALLOWED
+                        '\u0000' -> {
+                            ltAtDocumentStart = false
+                            return SvgPrologVerdict.DISALLOWED
+                        }
 
-                        else -> return SvgPrologVerdict.CLEAN
+                        else -> {
+                            ltAtDocumentStart = false
+                            return SvgPrologVerdict.CLEAN
+                        }
                     }
 
                     State.AFTER_LT_BANG -> when (ch) {
@@ -1200,11 +1492,25 @@ internal class BudgetedForegroundDecoder(
                         else -> commentDashes = 0
                     }
 
-                    State.IN_PI -> if (prevQuestion && ch == '>') {
+                    State.IN_PI -> if (ch == '\u0000') {
+                        return SvgPrologVerdict.DISALLOWED
+                    } else if (prevQuestion && ch == '>') {
                         prevQuestion = false
+                        val piVerdict = validatePrologPi()
+                        piBuf.setLength(0)
+                        piOverflow = false
+                        if (piVerdict != SvgPrologVerdict.INCOMPLETE) return piVerdict
                         state = State.START
                     } else {
-                        prevQuestion = ch == '?'
+                        if (prevQuestion) {
+                            appendPiChar('?')
+                        }
+                        if (ch == '?') {
+                            prevQuestion = true
+                        } else {
+                            prevQuestion = false
+                            appendPiChar(ch)
+                        }
                     }
 
                     State.IN_DOCTYPE_KEYWORD -> if (doctypeKeywordIndex < SVG_DOCTYPE_KEYWORD.length) {
@@ -1239,22 +1545,541 @@ internal class BudgetedForegroundDecoder(
                 return SvgPrologVerdict.INCOMPLETE
             }
 
+            val isAfterLt: Boolean
+                get() = state == State.AFTER_LT
+
             fun finishOnEof(): SvgPrologVerdict = if (state == State.START) {
                 SvgPrologVerdict.CLEAN
             } else {
                 SvgPrologVerdict.DISALLOWED
             }
+
+            private fun appendPiChar(ch: Char) {
+                if (piBuf.length < SVG_MAX_XML_DECL_CHARS) {
+                    piBuf.append(ch)
+                } else {
+                    piOverflow = true
+                }
+            }
+
+            private fun validatePrologPi(): SvgPrologVerdict {
+                // KXmlParser sniffs an encoding declaration only when the stream begins at offset 0 with "<?xm".
+                if (!piAtDocumentStart) return SvgPrologVerdict.INCOMPLETE
+                val startsWithXm = piBuf.length >= 2 && piBuf[0] == 'x' && piBuf[1] == 'm'
+                if (!startsWithXm) return SvgPrologVerdict.INCOMPLETE
+                // Android's KXmlParser lets a UTF-8 BOM override the XML declaration's encoding label.
+                if (hasUtf8Bom && !isUtf16) {
+                    declaredCharset = Charsets.UTF_8
+                    return SvgPrologVerdict.INCOMPLETE
+                }
+                val firstGt = piBuf.indexOf('>')
+                if (piOverflow && firstGt < 0) return SvgPrologVerdict.DISALLOWED
+                val sniffSlice = if (firstGt >= 0) piBuf.substring(2, firstGt) else piBuf.substring(2)
+                val declaredEncoding = extractPiEncodingAttribute(sniffSlice)
+                    ?: return SvgPrologVerdict.INCOMPLETE
+                val resolved = resolveSafePrologCharset(declaredEncoding, isUtf16)
+                    ?: return SvgPrologVerdict.DISALLOWED
+                if (!isUtf16 && declaredCharset == null) {
+                    declaredCharset = resolved
+                }
+                return SvgPrologVerdict.INCOMPLETE
+            }
         }
 
-        private class SvgPrologGuardSource(delegate: Source, private val mimeType: String?) :
-            ForwardingSource(delegate),
+        private class SvgEmbeddedImageScanner(private val maxRetainedNsChars: Int = SVG_MAX_RETAINED_NS_CHARS) {
+            private enum class State {
+                IN_TEXT,
+                AFTER_LT,
+                AFTER_LT_BANG,
+                AFTER_LT_BANG_DASH,
+                IN_CDATA_PREFIX,
+                IN_COMMENT,
+                IN_PI,
+                IN_CDATA,
+                IN_START_TAG_NAME,
+                IN_START_TAG_WS,
+                IN_ATTR_NAME,
+                IN_ATTR_AFTER_NAME,
+                IN_ATTR_AFTER_EQ,
+                IN_ATTR_VALUE,
+                IN_END_TAG,
+            }
+
+            private data class NamespaceScope(
+                val depth: Int,
+                val defaultNs: String?,
+                val hasDefaultNs: Boolean,
+                val prefixes: Map<String, String>,
+                val retainedChars: Int,
+            )
+
+            private var state = State.IN_TEXT
+            private var commentDashes = 0
+            private var cdataBrackets = 0
+            private var cdataIndex = 0
+            private var prevQuestion = false
+            private var quoteChar = '\u0000'
+            private var prevWasSlash = false
+            private var elementDepth = 0
+            private val namespaceStack = ArrayDeque<NamespaceScope>()
+            private var retainedNamespaceChars = 0
+
+            private val tagNameBuf = StringBuilder()
+            private var tagNameOverflow = false
+            private val attrNameBuf = StringBuilder()
+            private var attrNameOverflow = false
+            private val attrValueBuf = StringBuilder()
+            private var attrValueOverflow = false
+            private var pendingHasDefaultNs = false
+            private var pendingDefaultNs: String? = null
+            private var pendingPrefixes: MutableMap<String, String>? = null
+            private var pendingNamespaceChars = 0
+
+            fun feed(ch: Char): SvgGuardVerdict {
+                if (ch == '\u0000') return SvgGuardVerdict.DISALLOWED_MARKUP
+                when (state) {
+                    State.IN_TEXT -> if (ch == '<') state = State.AFTER_LT
+
+                    State.AFTER_LT -> when {
+                        ch == '!' -> state = State.AFTER_LT_BANG
+
+                        ch == '?' -> {
+                            prevQuestion = false
+                            state = State.IN_PI
+                        }
+
+                        ch == '/' -> state = State.IN_END_TAG
+
+                        isParserWhitespaceChar(ch) ||
+                            ch == '>' ||
+                            ch == '<' ||
+                            ch == '"' ||
+                            ch == '\'' ||
+                            ch == '=' -> {
+                            return SvgGuardVerdict.DISALLOWED_MARKUP
+                        }
+
+                        else -> {
+                            resetPendingStartTag()
+                            appendTagNameChar(ch)
+                            state = State.IN_START_TAG_NAME
+                        }
+                    }
+
+                    State.AFTER_LT_BANG -> when (ch) {
+                        '-' -> state = State.AFTER_LT_BANG_DASH
+
+                        '[' -> {
+                            cdataIndex = 1
+                            state = State.IN_CDATA_PREFIX
+                        }
+
+                        else -> return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+
+                    State.AFTER_LT_BANG_DASH -> if (ch == '-') {
+                        commentDashes = 0
+                        state = State.IN_COMMENT
+                    } else {
+                        return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+
+                    State.IN_CDATA_PREFIX -> if (ch == SVG_CDATA_PREFIX[cdataIndex]) {
+                        cdataIndex++
+                        if (cdataIndex == SVG_CDATA_PREFIX.length) {
+                            cdataBrackets = 0
+                            state = State.IN_CDATA
+                        }
+                    } else {
+                        return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+
+                    State.IN_COMMENT -> when {
+                        ch == '-' -> commentDashes++
+
+                        ch == '>' && commentDashes >= 2 -> {
+                            commentDashes = 0
+                            state = State.IN_TEXT
+                        }
+
+                        else -> commentDashes = 0
+                    }
+
+                    State.IN_PI -> if (prevQuestion && ch == '>') {
+                        prevQuestion = false
+                        state = State.IN_TEXT
+                    } else {
+                        prevQuestion = ch == '?'
+                    }
+
+                    State.IN_CDATA -> when {
+                        ch == ']' -> cdataBrackets++
+
+                        ch == '>' && cdataBrackets >= 2 -> {
+                            cdataBrackets = 0
+                            state = State.IN_TEXT
+                        }
+
+                        else -> cdataBrackets = 0
+                    }
+
+                    State.IN_START_TAG_NAME -> when {
+                        isParserWhitespaceChar(ch) -> {
+                            prevWasSlash = false
+                            state = State.IN_START_TAG_WS
+                        }
+
+                        ch == '/' -> {
+                            prevWasSlash = true
+                            state = State.IN_START_TAG_WS
+                        }
+
+                        ch == '>' -> {
+                            prevWasSlash = false
+                            val verdict = completeStartTag()
+                            if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
+                            state = State.IN_TEXT
+                        }
+
+                        ch == '<' || ch == '"' || ch == '\'' || ch == '=' -> {
+                            return SvgGuardVerdict.DISALLOWED_MARKUP
+                        }
+
+                        else -> appendTagNameChar(ch)
+                    }
+
+                    State.IN_START_TAG_WS -> when {
+                        isParserWhitespaceChar(ch) -> Unit
+
+                        ch == '/' -> {
+                            if (prevWasSlash) return SvgGuardVerdict.DISALLOWED_MARKUP
+                            prevWasSlash = true
+                        }
+
+                        ch == '>' -> {
+                            val verdict = completeStartTag()
+                            if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
+                            state = State.IN_TEXT
+                        }
+
+                        ch == '<' || ch == '"' || ch == '\'' || ch == '=' -> {
+                            return SvgGuardVerdict.DISALLOWED_MARKUP
+                        }
+
+                        else -> {
+                            if (prevWasSlash) return SvgGuardVerdict.DISALLOWED_MARKUP
+                            attrNameBuf.setLength(0)
+                            attrNameOverflow = false
+                            appendAttrNameChar(ch)
+                            state = State.IN_ATTR_NAME
+                        }
+                    }
+
+                    State.IN_ATTR_NAME -> when {
+                        ch == '=' -> state = State.IN_ATTR_AFTER_EQ
+
+                        isParserWhitespaceChar(ch) -> state = State.IN_ATTR_AFTER_NAME
+
+                        ch == '<' || ch == '>' || ch == '/' || ch == '"' || ch == '\'' -> {
+                            return SvgGuardVerdict.DISALLOWED_MARKUP
+                        }
+
+                        else -> appendAttrNameChar(ch)
+                    }
+
+                    State.IN_ATTR_AFTER_NAME -> when {
+                        isParserWhitespaceChar(ch) -> Unit
+                        ch == '=' -> state = State.IN_ATTR_AFTER_EQ
+                        else -> return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+
+                    State.IN_ATTR_AFTER_EQ -> when {
+                        isParserWhitespaceChar(ch) -> Unit
+
+                        ch == '"' || ch == '\'' -> {
+                            quoteChar = ch
+                            attrValueBuf.setLength(0)
+                            attrValueOverflow = false
+                            state = State.IN_ATTR_VALUE
+                        }
+
+                        else -> return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+
+                    State.IN_ATTR_VALUE -> if (ch == quoteChar) {
+                        quoteChar = '\u0000'
+                        val verdict = recordAttributeIfXmlns()
+                        if (verdict != SvgGuardVerdict.INCOMPLETE) return verdict
+                        prevWasSlash = false
+                        state = State.IN_START_TAG_WS
+                    } else if (ch == '<') {
+                        return SvgGuardVerdict.DISALLOWED_MARKUP
+                    } else if (isCurrentAttrXmlns()) {
+                        appendAttrValueChar(ch)
+                    }
+
+                    State.IN_END_TAG -> when (ch) {
+                        '<' -> return SvgGuardVerdict.DISALLOWED_MARKUP
+
+                        '>' -> {
+                            while (namespaceStack.isNotEmpty() && namespaceStack.last().depth == elementDepth) {
+                                val removed = namespaceStack.removeLast()
+                                retainedNamespaceChars =
+                                    (retainedNamespaceChars - removed.retainedChars).coerceAtLeast(0)
+                            }
+                            if (elementDepth > 0) elementDepth--
+                            state = State.IN_TEXT
+                        }
+                    }
+                }
+                return SvgGuardVerdict.INCOMPLETE
+            }
+
+            fun finishOnEof(): SvgGuardVerdict {
+                if (state == State.IN_START_TAG_NAME && !tagNameOverflow) {
+                    val raw = tagNameBuf.toString()
+                    val colon = raw.indexOf(':')
+                    val localName = if (colon >= 0) raw.substring(colon + 1) else raw
+                    if (localName == SVG_IMAGE_TAG_NAME) return SvgGuardVerdict.DISALLOWED_EMBEDDED_IMAGE
+                }
+                return SvgGuardVerdict.CLEAN
+            }
+
+            private fun resetPendingStartTag() {
+                tagNameBuf.setLength(0)
+                tagNameOverflow = false
+                attrNameBuf.setLength(0)
+                attrNameOverflow = false
+                attrValueBuf.setLength(0)
+                attrValueOverflow = false
+                pendingHasDefaultNs = false
+                pendingDefaultNs = null
+                pendingPrefixes = null
+                pendingNamespaceChars = 0
+                prevWasSlash = false
+            }
+
+            private fun appendTagNameChar(ch: Char) {
+                if (tagNameBuf.length < SVG_MAX_QNAME_CHARS) {
+                    tagNameBuf.append(ch)
+                } else {
+                    tagNameOverflow = true
+                }
+            }
+
+            private fun appendAttrNameChar(ch: Char) {
+                if (attrNameBuf.length < SVG_MAX_NS_ATTR_CHARS) {
+                    attrNameBuf.append(ch)
+                } else {
+                    attrNameOverflow = true
+                }
+            }
+
+            private fun appendAttrValueChar(ch: Char) {
+                if (attrValueBuf.length < SVG_MAX_NS_ATTR_CHARS) {
+                    attrValueBuf.append(ch)
+                } else {
+                    attrValueOverflow = true
+                }
+            }
+
+            private fun isCurrentAttrXmlns(): Boolean {
+                if (attrNameOverflow) return false
+                val len = attrNameBuf.length
+                if (len == SVG_XMLNS_ATTR.length) {
+                    return attrNameBuf.contentEquals(SVG_XMLNS_ATTR)
+                }
+                if (len > SVG_XMLNS_PREFIX.length) {
+                    for (i in 0 until SVG_XMLNS_PREFIX.length) {
+                        if (attrNameBuf[i] != SVG_XMLNS_PREFIX[i]) return false
+                    }
+                    return true
+                }
+                return false
+            }
+
+            private fun recordAttributeIfXmlns(): SvgGuardVerdict {
+                if (!isCurrentAttrXmlns()) return SvgGuardVerdict.INCOMPLETE
+                if (attrValueOverflow) return SvgGuardVerdict.DISALLOWED_MARKUP
+                val name = attrNameBuf.toString()
+                val decoded = decodeXmlAttributeReferences(attrValueBuf.toString())
+                    ?: return SvgGuardVerdict.DISALLOWED_MARKUP
+                val value = decoded.trim()
+                if (name == SVG_XMLNS_ATTR) {
+                    val oldCost = if (pendingHasDefaultNs) (pendingDefaultNs?.length ?: 0) + 1 else 0
+                    val newCost = value.length + 1
+                    val delta = newCost - oldCost
+                    if (retainedNamespaceChars + pendingNamespaceChars + delta > maxRetainedNsChars) {
+                        return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+                    pendingHasDefaultNs = true
+                    pendingDefaultNs = value
+                    pendingNamespaceChars += delta
+                } else if (name.startsWith(SVG_XMLNS_PREFIX)) {
+                    val prefix = name.substring(SVG_XMLNS_PREFIX.length)
+                    if (prefix.isEmpty()) return SvgGuardVerdict.DISALLOWED_MARKUP
+                    val map = pendingPrefixes ?: LinkedHashMap<String, String>().also { pendingPrefixes = it }
+                    val existing = map[prefix]
+                    if (map.size >= SVG_MAX_PENDING_NS_BINDINGS && existing == null) {
+                        return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+                    val oldCost = existing?.let { prefix.length + it.length + 1 } ?: 0
+                    val newCost = prefix.length + value.length + 1
+                    val delta = newCost - oldCost
+                    if (retainedNamespaceChars + pendingNamespaceChars + delta > maxRetainedNsChars) {
+                        return SvgGuardVerdict.DISALLOWED_MARKUP
+                    }
+                    map[prefix] = value
+                    pendingNamespaceChars += delta
+                }
+                return SvgGuardVerdict.INCOMPLETE
+            }
+
+            private fun completeStartTag(): SvgGuardVerdict {
+                if (tagNameOverflow) return SvgGuardVerdict.DISALLOWED_MARKUP
+                val raw = tagNameBuf.toString()
+                val firstColon = raw.indexOf(':')
+                val prefix: String?
+                val localName: String
+                if (firstColon >= 0) {
+                    if (raw.indexOf(':', firstColon + 1) >= 0) return SvgGuardVerdict.DISALLOWED_MARKUP
+                    prefix = raw.substring(0, firstColon)
+                    localName = raw.substring(firstColon + 1)
+                    if (prefix.isEmpty() || localName.isEmpty()) return SvgGuardVerdict.DISALLOWED_MARKUP
+                } else {
+                    prefix = null
+                    localName = raw
+                }
+
+                if (localName == SVG_IMAGE_TAG_NAME && isSvgNamespace(prefix)) {
+                    return SvgGuardVerdict.DISALLOWED_EMBEDDED_IMAGE
+                }
+
+                if (!prevWasSlash) {
+                    if (elementDepth >= SVG_MAX_ELEMENT_DEPTH) return SvgGuardVerdict.DISALLOWED_MARKUP
+                    elementDepth++
+                    val prefixes = pendingPrefixes
+                    if (pendingHasDefaultNs || !prefixes.isNullOrEmpty()) {
+                        if (retainedNamespaceChars + pendingNamespaceChars > maxRetainedNsChars) {
+                            return SvgGuardVerdict.DISALLOWED_MARKUP
+                        }
+                        namespaceStack.addLast(
+                            NamespaceScope(
+                                depth = elementDepth,
+                                defaultNs = pendingDefaultNs,
+                                hasDefaultNs = pendingHasDefaultNs,
+                                prefixes = prefixes?.toMap().orEmpty(),
+                                retainedChars = pendingNamespaceChars,
+                            ),
+                        )
+                        retainedNamespaceChars += pendingNamespaceChars
+                    }
+                }
+                resetPendingStartTag()
+                return SvgGuardVerdict.INCOMPLETE
+            }
+
+            private fun isSvgNamespace(prefix: String?): Boolean = if (prefix == null) {
+                val resolved = if (pendingHasDefaultNs) {
+                    pendingDefaultNs
+                } else {
+                    var found: String? = null
+                    for (i in namespaceStack.lastIndex downTo 0) {
+                        val scope = namespaceStack[i]
+                        if (scope.hasDefaultNs) {
+                            found = scope.defaultNs
+                            break
+                        }
+                    }
+                    found
+                }
+                resolved.isNullOrEmpty() || resolved == SVG_NAMESPACE_URI
+            } else {
+                val resolved = pendingPrefixes?.get(prefix) ?: run {
+                    var found: String? = null
+                    for (i in namespaceStack.lastIndex downTo 0) {
+                        val uri = namespaceStack[i].prefixes[prefix]
+                        if (uri != null) {
+                            found = uri
+                            break
+                        }
+                    }
+                    found
+                } ?: if (prefix == XML_RESERVED_PREFIX) XML_NAMESPACE_URI else null
+                resolved == null || resolved == SVG_NAMESPACE_URI
+            }
+        }
+
+        private class SvgStreamGuardScanner(maxRetainedNamespaceChars: Int = SVG_MAX_RETAINED_NS_CHARS) {
+            private val prologScanner = SvgPrologScanner()
+            private val embeddedImageScanner = SvgEmbeddedImageScanner(maxRetainedNamespaceChars)
+            var prologDone: Boolean = false
+                private set
+
+            val declaredCharset: Charset?
+                get() = prologScanner.declaredCharset
+
+            fun setUtf16(utf16: Boolean) {
+                prologScanner.isUtf16 = utf16
+            }
+
+            fun setUtf8Bom(utf8Bom: Boolean) {
+                prologScanner.hasUtf8Bom = utf8Bom
+            }
+
+            fun feed(ch: Char): SvgGuardVerdict {
+                if (!prologDone) {
+                    when (prologScanner.feed(ch)) {
+                        SvgPrologVerdict.INCOMPLETE -> return SvgGuardVerdict.INCOMPLETE
+
+                        SvgPrologVerdict.DISALLOWED -> return SvgGuardVerdict.DISALLOWED_PROLOG
+
+                        SvgPrologVerdict.CLEAN -> {
+                            prologDone = true
+                            if (prologScanner.isAfterLt) {
+                                val ltVerdict = embeddedImageScanner.feed('<')
+                                if (ltVerdict != SvgGuardVerdict.INCOMPLETE) return ltVerdict
+                            }
+                            return embeddedImageScanner.feed(ch)
+                        }
+                    }
+                }
+                return embeddedImageScanner.feed(ch)
+            }
+
+            fun finishOnEof(): SvgGuardVerdict = if (!prologDone) {
+                if (prologScanner.finishOnEof() == SvgPrologVerdict.DISALLOWED) {
+                    SvgGuardVerdict.DISALLOWED_PROLOG
+                } else {
+                    SvgGuardVerdict.CLEAN
+                }
+            } else {
+                embeddedImageScanner.finishOnEof()
+            }
+        }
+
+        private class SvgPrologGuardSource(
+            delegate: Source,
+            maxRetainedNamespaceChars: Int = SVG_MAX_RETAINED_NS_CHARS,
+        ) : ForwardingSource(delegate),
             SvgPrologGuard {
             @Volatile
             override var rejected: Boolean = false
                 private set
 
-            private val scanner = SvgPrologScanner()
-            private var prologDone = false
+            @Volatile
+            override var rejectionMessage: String = SVG_DOCTYPE_ERROR_MESSAGE
+                private set
+
+            @Volatile
+            private var armed: Boolean = false
+
+            private val scanner = SvgStreamGuardScanner(maxRetainedNamespaceChars)
+            private val byteDecoder = SvgNonUtf16ByteDecoder(
+                feedChar = scanner::feed,
+                declaredCharset = { scanner.declaredCharset },
+                isPrologDone = { scanner.prologDone },
+            )
             private var initialized = false
             private val rawInitBuf = ByteArray(4)
             private var rawInitLen = 0
@@ -1266,36 +2091,42 @@ internal class BudgetedForegroundDecoder(
             private var utf16Charset: Charset? = null
             private var utf16PendingByte = -1
 
+            override fun arm() {
+                armed = true
+            }
+
             override fun read(sink: Buffer, byteCount: Long): Long {
-                if (rejected) throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
-                if (prologDone) return super.read(sink, byteCount)
+                if (rejected && armed) throw IOException(rejectionMessage)
                 val staging = Buffer()
                 val read = super.read(staging, byteCount)
                 if (read == -1L) {
-                    if (!initialized && rawInitLen > 0) {
-                        flushRawInit()
-                    }
-                    if (!prologDone && isGzip) {
-                        val inHeaderAtEof = gzipDecoder?.isInHeader() == true
-                        if (!gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
-                            flushGzipPayloadInit()
+                    if (!rejected) {
+                        if (!initialized && rawInitLen > 0) {
+                            flushRawInit()
                         }
-                        if (inHeaderAtEof) {
-                            reject()
+                        if (!rejected && isGzip) {
+                            val inHeaderAtEof = !scanner.prologDone && gzipDecoder?.isInHeader() == true
+                            if (!gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
+                                flushGzipPayloadInit()
+                            }
+                            if (!rejected && inHeaderAtEof) {
+                                reject(SVG_DOCTYPE_ERROR_MESSAGE)
+                            }
+                        }
+                        closeDecoder()
+                        if (!rejected) {
+                            finishStreamOnEof()
                         }
                     }
-                    closeDecoder()
-                    if (!prologDone && scanner.finishOnEof() == SvgPrologVerdict.DISALLOWED) {
-                        reject()
-                    }
-                    prologDone = true
                     return -1L
                 }
-                val chunk = ByteArray(read.toInt())
-                val copy = Buffer()
-                staging.copyTo(copy, 0L, read)
-                copy.readFully(chunk)
-                processChunk(chunk)
+                if (!rejected) {
+                    val chunk = ByteArray(read.toInt())
+                    val copy = Buffer()
+                    staging.copyTo(copy, 0L, read)
+                    copy.readFully(chunk)
+                    processChunk(chunk)
+                }
                 sink.write(staging, read)
                 return read
             }
@@ -1305,10 +2136,24 @@ internal class BudgetedForegroundDecoder(
                 super.close()
             }
 
-            private fun reject(): Nothing {
-                rejected = true
+            private fun handleVerdict(verdict: SvgGuardVerdict) {
+                when (verdict) {
+                    SvgGuardVerdict.DISALLOWED_PROLOG -> reject(SVG_DOCTYPE_ERROR_MESSAGE)
+                    SvgGuardVerdict.DISALLOWED_EMBEDDED_IMAGE -> reject(SVG_EMBEDDED_IMAGE_ERROR_MESSAGE)
+                    SvgGuardVerdict.DISALLOWED_MARKUP -> reject(SVG_INVALID_MARKUP_ERROR_MESSAGE)
+                    SvgGuardVerdict.CLEAN, SvgGuardVerdict.INCOMPLETE -> Unit
+                }
+            }
+
+            private fun reject(message: String) {
+                if (!rejected) {
+                    rejectionMessage = message
+                    rejected = true
+                }
                 closeDecoder()
-                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+                if (armed) {
+                    throw IOException(rejectionMessage)
+                }
             }
 
             private fun closeDecoder() {
@@ -1317,14 +2162,20 @@ internal class BudgetedForegroundDecoder(
             }
 
             private fun finishGzipStream() {
-                if (!prologDone && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
+                if (!rejected && !gzipPayloadHeaderChecked && gzipPayloadInitLen > 0) {
                     flushGzipPayloadInit()
                 }
                 closeDecoder()
-                if (!prologDone && scanner.finishOnEof() == SvgPrologVerdict.DISALLOWED) {
-                    reject()
+                if (!rejected) {
+                    finishStreamOnEof()
                 }
-                prologDone = true
+            }
+
+            private fun finishStreamOnEof() {
+                handleVerdict(byteDecoder.finishOnEof())
+                if (!rejected) {
+                    handleVerdict(scanner.finishOnEof())
+                }
             }
 
             private fun processChunk(chunk: ByteArray) {
@@ -1336,7 +2187,7 @@ internal class BudgetedForegroundDecoder(
                     if (rawInitLen < rawInitBuf.size) return
                     flushRawInit()
                     offset = take
-                    if (prologDone || offset >= chunk.size) return
+                    if (rejected || offset >= chunk.size) return
                 }
                 if (isGzip) {
                     feedGzipChunk(chunk, offset, chunk.size)
@@ -1352,15 +2203,23 @@ internal class BudgetedForegroundDecoder(
                     (rawInitBuf[1].toInt() and 0xFF) == 0x8B
                 ) {
                     isGzip = true
-                    gzipDecoder = IncrementalGzipDecoder(maxHeaderBytes = SVG_ROOT_TAG_MAX_SCAN_BYTES)
+                    gzipDecoder = IncrementalGzipDecoder(
+                        maxHeaderBytes = SVG_ROOT_TAG_MAX_SCAN_BYTES,
+                        enforceHeaderCap = { !scanner.prologDone },
+                    )
                     feedGzipChunk(rawInitBuf, 0, rawInitLen)
                 } else {
                     val probe = Buffer().write(rawInitBuf, 0, rawInitLen)
-                    if (hasUtf32Bom(probe)) reject()
-                    utf16Charset = detectUtf16Charset(probe, mimeType)
+                    if (hasUnsupportedXmlEncodingPrefix(probe)) {
+                        reject(SVG_DOCTYPE_ERROR_MESSAGE)
+                        return
+                    }
+                    utf16Charset = detectUtf16Charset(probe)
+                    scanner.setUtf16(utf16Charset != null)
                     val start = if (utf16Charset != null) {
                         utf16BomLength(rawInitBuf, rawInitLen)
                     } else if (hasUtf8BomBytes(rawInitBuf, rawInitLen)) {
+                        scanner.setUtf8Bom(true)
                         3
                     } else {
                         0
@@ -1372,11 +2231,16 @@ internal class BudgetedForegroundDecoder(
             private fun flushGzipPayloadInit() {
                 gzipPayloadHeaderChecked = true
                 val probe = Buffer().write(gzipPayloadInitBuf, 0, gzipPayloadInitLen)
-                if (hasUtf32Bom(probe)) reject()
-                utf16Charset = detectUtf16Charset(probe, mimeType)
+                if (hasUnsupportedXmlEncodingPrefix(probe)) {
+                    reject(SVG_DOCTYPE_ERROR_MESSAGE)
+                    return
+                }
+                utf16Charset = detectUtf16Charset(probe)
+                scanner.setUtf16(utf16Charset != null)
                 val start = if (utf16Charset != null) {
                     utf16BomLength(gzipPayloadInitBuf, gzipPayloadInitLen)
                 } else if (hasUtf8BomBytes(gzipPayloadInitBuf, gzipPayloadInitLen)) {
+                    scanner.setUtf8Bom(true)
                     3
                 } else {
                     0
@@ -1387,17 +2251,13 @@ internal class BudgetedForegroundDecoder(
             private fun feedPlain(bytes: ByteArray, start: Int, end: Int) {
                 val charset = utf16Charset
                 val verdict = if (charset != null) {
-                    val (v, pending) = feedUtf16Bytes(scanner, bytes, start, end, charset, utf16PendingByte)
+                    val (v, pending) = feedUtf16Bytes(scanner::feed, bytes, start, end, charset, utf16PendingByte)
                     utf16PendingByte = pending
                     v
                 } else {
-                    feedUtf8Bytes(scanner, bytes, start, end)
+                    byteDecoder.feed(bytes, start, end)
                 }
-                if (verdict == SvgPrologVerdict.DISALLOWED) reject()
-                if (verdict == SvgPrologVerdict.CLEAN) {
-                    closeDecoder()
-                    prologDone = true
-                }
+                handleVerdict(verdict)
             }
 
             private fun feedGzipChunk(chunk: ByteArray, startOffset: Int, endOffset: Int) {
@@ -1414,34 +2274,37 @@ internal class BudgetedForegroundDecoder(
                     } else {
                         feedStart = 0
                     }
-                    if (!prologDone && feedStart < length) {
+                    if (!rejected && feedStart < length) {
                         feedPlain(inflated, feedStart, length)
                     }
-                    !prologDone
+                    !rejected
                 }
                 when (status) {
                     IncrementalGzipDecoder.FeedStatus.CONTINUE,
                     IncrementalGzipDecoder.FeedStatus.STOPPED,
                     -> Unit
 
-                    IncrementalGzipDecoder.FeedStatus.INVALID -> reject()
+                    IncrementalGzipDecoder.FeedStatus.INVALID -> reject(
+                        if (scanner.prologDone) SVG_INVALID_GZIP_ERROR_MESSAGE else SVG_DOCTYPE_ERROR_MESSAGE,
+                    )
 
                     IncrementalGzipDecoder.FeedStatus.ENDED -> finishGzipStream()
                 }
             }
         }
 
-        private fun hasUtf32Bom(peek: BufferedSource): Boolean {
+        private fun hasUnsupportedXmlEncodingPrefix(peek: BufferedSource): Boolean {
             if (!peek.request(4L)) return false
             val b0 = peek.buffer[0L].toInt() and 0xFF
             val b1 = peek.buffer[1L].toInt() and 0xFF
             val b2 = peek.buffer[2L].toInt() and 0xFF
             val b3 = peek.buffer[3L].toInt() and 0xFF
             return (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF) ||
-                (b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00)
+                (b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00) ||
+                (b0 == 0x4C && b1 == 0x6F && b2 == 0xA7 && b3 == 0x94)
         }
 
-        private fun detectUtf16Charset(peek: BufferedSource, mimeType: String?): Charset? {
+        private fun detectUtf16Charset(peek: BufferedSource): Charset? {
             if (hasUtf8Bom(peek)) return null
             if (peek.request(2L)) {
                 val b0 = peek.buffer[0L].toInt() and 0xFF
@@ -1450,70 +2313,72 @@ internal class BudgetedForegroundDecoder(
                 if (b0 == 0xFE && b1 == 0xFF) return Charsets.UTF_16BE
                 if (b0 == 0x00 && b1 == '<'.code) return Charsets.UTF_16BE
                 if (b0 == '<'.code && b1 == 0x00) return Charsets.UTF_16LE
-                if (b0 == '<'.code && b1 != 0x00) return null
-            }
-            val charsetParam = extractSvgMimeCharset(mimeType)?.lowercase(Locale.ROOT) ?: return null
-            return when (charsetParam) {
-                "utf-16le", "utf16le" -> Charsets.UTF_16LE
-                "utf-16be", "utf16be" -> Charsets.UTF_16BE
-                "utf-16", "utf16" -> Charsets.UTF_16BE
-                else -> null
-            }
-        }
-
-        private fun extractSvgMimeCharset(mimeType: String?): String? {
-            if (mimeType == null) return null
-            val firstSemicolon = mimeType.indexOf(';')
-            if (firstSemicolon < 0) return null
-            var i = firstSemicolon + 1
-            val len = mimeType.length
-            while (i < len) {
-                while (i < len && (isHttpWhitespace(mimeType[i]) || mimeType[i] == ';')) {
-                    i++
-                }
-                if (i >= len) break
-                val nameStart = i
-                while (i < len && mimeType[i] != '=' && mimeType[i] != ';') {
-                    i++
-                }
-                val key = mimeType.substring(nameStart, i).trim { isHttpWhitespace(it) }
-                if (i >= len || mimeType[i] == ';') {
-                    i++
-                    continue
-                }
-                i++
-                while (i < len && isHttpWhitespace(mimeType[i])) {
-                    i++
-                }
-                val value = if (i < len && mimeType[i] == '"') {
-                    i++
-                    val sb = StringBuilder()
-                    while (i < len) {
-                        val ch = mimeType[i++]
-                        if (ch == '\\' && i < len) {
-                            sb.append(mimeType[i++])
-                        } else if (ch == '"') {
-                            break
-                        } else {
-                            sb.append(ch)
-                        }
-                    }
-                    while (i < len && mimeType[i] != ';') {
-                        i++
-                    }
-                    sb.toString()
-                } else {
-                    val valueStart = i
-                    while (i < len && mimeType[i] != ';') {
-                        i++
-                    }
-                    mimeType.substring(valueStart, i).trim { isHttpWhitespace(it) }
-                }
-                if (key.equals("charset", ignoreCase = true)) return value
-                if (i < len && mimeType[i] == ';') i++
             }
             return null
         }
+
+        private fun decodeXmlAttributeReferences(raw: String): String? {
+            if ('&' !in raw) return raw
+            val sb = StringBuilder(raw.length)
+            var i = 0
+            val len = raw.length
+            while (i < len) {
+                val ch = raw[i]
+                if (ch != '&') {
+                    sb.append(ch)
+                    i++
+                    continue
+                }
+                val semi = raw.indexOf(';', i + 1)
+                if (semi < 0 || semi == i + 1) return null
+                val ref = raw.substring(i + 1, semi)
+                if (ref[0] == '#') {
+                    val codePoint = parseXmlCharRefCodePoint(ref) ?: return null
+                    if (!isValidXmlCodePoint(codePoint)) return null
+                    sb.append(Character.toChars(codePoint))
+                } else {
+                    val entityChar = when (ref) {
+                        "amp" -> '&'
+                        "lt" -> '<'
+                        "gt" -> '>'
+                        "quot" -> '"'
+                        "apos" -> '\''
+                        else -> return null
+                    }
+                    sb.append(entityChar)
+                }
+                i = semi + 1
+            }
+            return sb.toString()
+        }
+
+        private fun parseXmlCharRefCodePoint(ref: String): Int? {
+            if (ref.length < 2) return null
+            val isHex = ref[1] == 'x' || ref[1] == 'X'
+            val start = if (isHex) 2 else 1
+            if (start >= ref.length) return null
+            val base = if (isHex) 16 else 10
+            var codePoint = 0
+            for (i in start until ref.length) {
+                val ch = ref[i]
+                val digit = when {
+                    ch in '0'..'9' -> ch - '0'
+                    isHex && ch in 'a'..'f' -> ch - 'a' + 10
+                    isHex && ch in 'A'..'F' -> ch - 'A' + 10
+                    else -> return null
+                }
+                codePoint = codePoint * base + digit
+                if (codePoint > 0x10FFFF) return null
+            }
+            return codePoint
+        }
+
+        private fun isValidXmlCodePoint(cp: Int): Boolean = cp == 0x9 ||
+            cp == 0xA ||
+            cp == 0xD ||
+            cp in 0x20..0xD7FF ||
+            cp in 0xE000..0xFFFD ||
+            cp in 0x10000..0x10FFFF
 
         @OptIn(ExperimentalCoilApi::class)
         internal fun isUnboundedFillSvg(result: SourceFetchResult, options: Options): Boolean {
@@ -2343,6 +3208,62 @@ internal class BudgetedForegroundDecoder(
             if (stage < 1) return false
             val declaredEncoding = encoding ?: return true
             return isSafeSvgEncoding(declaredEncoding)
+        }
+
+        // Matches KXmlParser's encoding sniff: find the first "encoding" and read the next quoted string.
+        private fun extractPiEncodingAttribute(piText: String): String? {
+            val idx = piText.indexOf("encoding")
+            if (idx < 0) return null
+            val len = piText.length
+            var i = idx + "encoding".length
+            while (i < len && piText[i] != '"' && piText[i] != '\'') {
+                i++
+            }
+            if (i >= len) return ""
+            val quote = piText[i++]
+            val start = i
+            while (i < len && piText[i] != quote) {
+                i++
+            }
+            if (i >= len) return ""
+            return piText.substring(start, i).trim()
+        }
+
+        private fun resolveSafePrologCharset(encoding: String, isUtf16: Boolean): Charset? {
+            if (encoding.isEmpty()) return null
+            if (isUtf16) {
+                if (isUtf16EncodingName(encoding)) return Charsets.UTF_16
+                val charset = try {
+                    Charset.forName(encoding)
+                } catch (_: IllegalArgumentException) {
+                    return null
+                }
+                return if (charset == Charsets.UTF_16 || charset == Charsets.UTF_16LE || charset == Charsets.UTF_16BE) {
+                    charset
+                } else {
+                    null
+                }
+            }
+            val charset = try {
+                Charset.forName(encoding)
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            if (charset == Charsets.UTF_8 || charset == Charsets.US_ASCII) return charset
+            val canonical = charset.name().lowercase(Locale.ROOT)
+            return if (
+                canonical in SAFE_SINGLE_BYTE_SVG_CHARSETS ||
+                canonical in SAFE_STATELESS_PROLOG_SVG_CHARSETS
+            ) {
+                charset
+            } else {
+                null
+            }
+        }
+
+        private fun isUtf16EncodingName(encoding: String): Boolean = when (encoding.lowercase(Locale.ROOT)) {
+            "utf-16", "utf16", "utf-16le", "utf16le", "utf-16be", "utf16be" -> true
+            else -> false
         }
 
         private fun skipXmlWhitespace(peek: BufferedSource, startScanned: Long): Long {
@@ -3323,6 +4244,9 @@ internal class BudgetedForegroundDecoder(
         }
 
         private fun isXmlWhitespaceChar(c: Char): Boolean = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+
+        // KXmlParser skips any code unit <= 0x20 when lexing start-tag names, attributes, and empty-tag closers.
+        private fun isParserWhitespaceChar(c: Char): Boolean = c <= ' '
 
         private fun isAttrNameStartChar(c: Char): Boolean = c.isLetter() || c == '_' || c == ':'
 

@@ -80,28 +80,58 @@ internal class LayoutImageLoader(
 
 private class SafeDelegatingDecoderFactory(private val delegateFactory: Decoder.Factory?) : Decoder.Factory {
     override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
-        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
-        val delegate = delegateFactory?.create(guarded.fetchResult, options, imageLoader)
+        var guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
+        var delegate = delegateFactory?.create(guarded.fetchResult, options, imageLoader)
             ?: imageLoader.components.newDecoder(guarded.fetchResult, options, imageLoader)?.first
             ?: return null
+        if (guarded.guard == null && delegate is SvgDecoder) {
+            guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result, forceGuard = true)
+            delegate = delegateFactory?.create(guarded.fetchResult, options, imageLoader)
+                ?: imageLoader.components.newDecoder(guarded.fetchResult, options, imageLoader)?.first
+                ?: return null
+        }
         return Decoder {
+            if (guarded.guard?.rejected == true) {
+                throw IOException(guarded.guard.rejectionMessage)
+            }
+            guarded.guard?.arm()
             val source = guarded.fetchResult.source.source()
-            if (BudgetedForegroundDecoder.isSvgSource(guarded.fetchResult.mimeType, source)) {
-                val verdict = BudgetedForegroundDecoder.inspectSvgPrologPrefix(guarded.fetchResult.mimeType, source)
-                if (verdict == BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED) {
-                    throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            if (guarded.guard != null || BudgetedForegroundDecoder.isSvgSource(guarded.fetchResult.mimeType, source)) {
+                if (guarded.guard != null) {
+                    source.peek().request(BudgetedForegroundDecoder.SVG_HEADER_PEEK_BYTES)
+                    if (guarded.guard.rejected) {
+                        throw IOException(guarded.guard.rejectionMessage)
+                    }
+                } else {
+                    when (BudgetedForegroundDecoder.inspectSvgGuardPrefix(guarded.fetchResult.mimeType, source)) {
+                        BudgetedForegroundDecoder.SvgGuardVerdict.DISALLOWED_PROLOG -> {
+                            throw IOException(BudgetedForegroundDecoder.SVG_DOCTYPE_ERROR_MESSAGE)
+                        }
+
+                        BudgetedForegroundDecoder.SvgGuardVerdict.DISALLOWED_EMBEDDED_IMAGE -> {
+                            throw IOException(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE)
+                        }
+
+                        BudgetedForegroundDecoder.SvgGuardVerdict.DISALLOWED_MARKUP -> {
+                            throw IOException(BudgetedForegroundDecoder.SVG_INVALID_MARKUP_ERROR_MESSAGE)
+                        }
+
+                        BudgetedForegroundDecoder.SvgGuardVerdict.CLEAN,
+                        BudgetedForegroundDecoder.SvgGuardVerdict.INCOMPLETE,
+                        -> Unit
+                    }
                 }
             }
             val decoded = try {
                 delegate.decode()
             } catch (t: Throwable) {
                 if (guarded.guard?.rejected == true && t !is IOException) {
-                    throw IOException("SVG DOCTYPE and ENTITY declarations are not supported", t)
+                    throw IOException(guarded.guard.rejectionMessage, t)
                 }
                 throw t
             }
             if (guarded.guard?.rejected == true) {
-                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+                throw IOException(guarded.guard.rejectionMessage)
             }
             decoded
         }
@@ -117,26 +147,49 @@ internal class SafeSvgDecoderFactory(
     constructor() : this(delegate = SvgDecoder.Factory(), usesViewBoxIntrinsicSize = true)
 
     override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
-        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result)
+        delegate.create(result, options, imageLoader) ?: return null
+        val guarded = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(result, forceGuard = true)
         val delegateDecoder = delegate.create(guarded.fetchResult, options, imageLoader) ?: return null
         val decodeBlock: suspend () -> DecodeResult? = {
-            val verdict = BudgetedForegroundDecoder.inspectSvgPrologPrefix(
-                guarded.fetchResult.mimeType,
-                guarded.fetchResult.source.source(),
-            )
-            if (verdict == BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED) {
-                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+            if (guarded.guard?.rejected == true) {
+                throw IOException(guarded.guard.rejectionMessage)
+            }
+            guarded.guard?.arm()
+            val source = guarded.fetchResult.source.source()
+            if (guarded.guard != null) {
+                source.peek().request(BudgetedForegroundDecoder.SVG_HEADER_PEEK_BYTES)
+                if (guarded.guard.rejected) {
+                    throw IOException(guarded.guard.rejectionMessage)
+                }
+            } else {
+                when (BudgetedForegroundDecoder.inspectSvgGuardPrefix(guarded.fetchResult.mimeType, source)) {
+                    BudgetedForegroundDecoder.SvgGuardVerdict.DISALLOWED_PROLOG -> {
+                        throw IOException(BudgetedForegroundDecoder.SVG_DOCTYPE_ERROR_MESSAGE)
+                    }
+
+                    BudgetedForegroundDecoder.SvgGuardVerdict.DISALLOWED_EMBEDDED_IMAGE -> {
+                        throw IOException(BudgetedForegroundDecoder.SVG_EMBEDDED_IMAGE_ERROR_MESSAGE)
+                    }
+
+                    BudgetedForegroundDecoder.SvgGuardVerdict.DISALLOWED_MARKUP -> {
+                        throw IOException(BudgetedForegroundDecoder.SVG_INVALID_MARKUP_ERROR_MESSAGE)
+                    }
+
+                    BudgetedForegroundDecoder.SvgGuardVerdict.CLEAN,
+                    BudgetedForegroundDecoder.SvgGuardVerdict.INCOMPLETE,
+                    -> Unit
+                }
             }
             val decoded = try {
                 delegateDecoder.decode()
             } catch (t: Throwable) {
                 if (guarded.guard?.rejected == true && t !is IOException) {
-                    throw IOException("SVG DOCTYPE and ENTITY declarations are not supported", t)
+                    throw IOException(guarded.guard.rejectionMessage, t)
                 }
                 throw t
             }
             if (guarded.guard?.rejected == true) {
-                throw IOException("SVG DOCTYPE and ENTITY declarations are not supported")
+                throw IOException(guarded.guard.rejectionMessage)
             }
             decoded
         }
