@@ -30,7 +30,7 @@ kover = "0.9.11"
 
 roktUxHelper = "0.2.0"
 sdkVersionCode = "79"
-roborazzi = "1.81.0"
+roborazzi = "1.82.0"
 
 [libraries]
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "androidxActivity" }
