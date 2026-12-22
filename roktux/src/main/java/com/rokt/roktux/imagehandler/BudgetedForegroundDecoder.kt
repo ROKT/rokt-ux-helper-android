@@ -31,12 +31,14 @@ import okio.buffer
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CharsetDecoder
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
+import java.util.WeakHashMap
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
@@ -412,6 +414,9 @@ internal class BudgetedForegroundDecoder(
         private const val SVG_INVALID_GZIP_ERROR_MESSAGE = "Invalid compressed SVG stream"
         internal const val SVG_HEADER_PEEK_BYTES = 8192L
         private const val SVG_ROOT_TAG_MAX_SCAN_BYTES = 262_144L
+        internal const val SVG_GZIP_MAX_INFLATED_BYTES = 4L * 1024L * 1024L
+        internal const val SVG_GZIP_INFLATED_SIZE_EXCEEDED_MESSAGE =
+            "Gzip-compressed SVG exceeds maximum inflated size"
         private const val SVG_DOCTYPE_KEYWORD = "DOCTYPE"
         private const val SVG_IMAGE_TAG_NAME = "image"
         private const val SVG_CDATA_PREFIX = "[CDATA["
@@ -435,6 +440,7 @@ internal class BudgetedForegroundDecoder(
             RegexOption.IGNORE_CASE,
         )
         private val SVG_PERCENT_VALUE_REGEX = Regex("^($SVG_NUMBER_PATTERN)%$")
+        private val guardedSvgPrologSources = WeakHashMap<BufferedSource, SvgPrologGuard>()
 
         internal fun isSvgSource(mimeType: String?, source: BufferedSource): Boolean {
             if (hasRasterBounds(source)) return false
@@ -473,9 +479,28 @@ internal class BudgetedForegroundDecoder(
             forceGuard: Boolean = false,
         ): GuardedSvgResult {
             val source = result.source.source()
+            val existingGuard = if (source is Buffer) {
+                null
+            } else {
+                synchronized(guardedSvgPrologSources) { guardedSvgPrologSources[source] }
+            }
+            if (existingGuard != null) {
+                return GuardedSvgResult(fetchResult = result, guard = existingGuard)
+            }
             if (!forceGuard && !isSvgSource(result.mimeType, source)) return GuardedSvgResult(result)
             val guardSource = SvgPrologGuardSource(source, maxRetainedNamespaceChars)
             val guarded = guardSource.buffer()
+            val guardedRef = WeakReference(guarded)
+            guardSource.onClose = {
+                guardedRef.get()?.let { key ->
+                    synchronized(guardedSvgPrologSources) {
+                        guardedSvgPrologSources.remove(key)
+                    }
+                }
+            }
+            synchronized(guardedSvgPrologSources) {
+                guardedSvgPrologSources[guarded] = guardSource
+            }
             return GuardedSvgResult(
                 fetchResult = SourceFetchResult(
                     source = ImageSource(source = guarded, fileSystem = result.source.fileSystem),
@@ -1130,6 +1155,9 @@ internal class BudgetedForegroundDecoder(
             private var flags = 0
             private var extraLen = 0
             private var expectedHeaderCrc = 0
+            private var hasCompletedMember = false
+            var completedMemberEndOffset: Int = -1
+                private set
 
             fun isAtCleanMemberBoundary(): Boolean = state == State.ENDED || state == State.NEXT_MEMBER_MAGIC
 
@@ -1150,6 +1178,7 @@ internal class BudgetedForegroundDecoder(
             }
 
             fun feed(chunk: ByteArray, offset: Int, length: Int, onOutput: (ByteArray, Int) -> Boolean): FeedStatus {
+                completedMemberEndOffset = if (hasCompletedMember) offset else -1
                 var pos = offset
                 val endOffset = offset + length
                 while (pos < endOffset) {
@@ -1162,7 +1191,13 @@ internal class BudgetedForegroundDecoder(
                         State.HEADER_FHCRC,
                         -> {
                             val nextPos = advanceHeader(chunk, pos, endOffset)
-                            if (nextPos < 0) return FeedStatus.INVALID
+                            if (nextPos < 0) {
+                                if (!enforceHeaderCap() && hasCompletedMember) {
+                                    state = State.ENDED
+                                    return FeedStatus.ENDED
+                                }
+                                return FeedStatus.INVALID
+                            }
                             pos = nextPos
                         }
 
@@ -1207,6 +1242,8 @@ internal class BudgetedForegroundDecoder(
                                 if (expectedCrc != actualCrc || expectedSize != actualSize) {
                                     return FeedStatus.INVALID
                                 }
+                                hasCompletedMember = true
+                                completedMemberEndOffset = pos
                                 stepBytes = 0
                                 state = State.NEXT_MEMBER_MAGIC
                             }
@@ -1276,7 +1313,7 @@ internal class BudgetedForegroundDecoder(
                                 2 -> if (b != 0x08) return -1
 
                                 3 -> {
-                                    if ((b and 0xE0) != 0) return -1
+                                    if (enforceHeaderCap() && (b and 0xE0) != 0) return -1
                                     flags = b
                                 }
                             }
@@ -2061,6 +2098,7 @@ internal class BudgetedForegroundDecoder(
         private class SvgPrologGuardSource(
             delegate: Source,
             maxRetainedNamespaceChars: Int = SVG_MAX_RETAINED_NS_CHARS,
+            private val maxGzipInflatedBytes: Long = SVG_GZIP_MAX_INFLATED_BYTES,
         ) : ForwardingSource(delegate),
             SvgPrologGuard {
             @Volatile
@@ -2074,12 +2112,16 @@ internal class BudgetedForegroundDecoder(
             @Volatile
             private var armed: Boolean = false
 
+            @Volatile
+            var onClose: (() -> Unit)? = null
+
             private val scanner = SvgStreamGuardScanner(maxRetainedNamespaceChars)
             private val byteDecoder = SvgNonUtf16ByteDecoder(
                 feedChar = scanner::feed,
                 declaredCharset = { scanner.declaredCharset },
                 isPrologDone = { scanner.prologDone },
             )
+            private var gzipEnded = false
             private var initialized = false
             private val rawInitBuf = ByteArray(4)
             private var rawInitLen = 0
@@ -2088,6 +2130,7 @@ internal class BudgetedForegroundDecoder(
             private val gzipPayloadInitBuf = ByteArray(4)
             private var gzipPayloadInitLen = 0
             private var gzipDecoder: IncrementalGzipDecoder? = null
+            private var totalGzipInflatedBytes = 0L
             private var utf16Charset: Charset? = null
             private var utf16PendingByte = -1
 
@@ -2097,6 +2140,7 @@ internal class BudgetedForegroundDecoder(
 
             override fun read(sink: Buffer, byteCount: Long): Long {
                 if (rejected && armed) throw IOException(rejectionMessage)
+                if (gzipEnded) return -1L
                 val staging = Buffer()
                 val read = super.read(staging, byteCount)
                 if (read == -1L) {
@@ -2121,11 +2165,11 @@ internal class BudgetedForegroundDecoder(
                     return -1L
                 }
                 if (!rejected) {
-                    val chunk = ByteArray(read.toInt())
-                    val copy = Buffer()
-                    staging.copyTo(copy, 0L, read)
-                    copy.readFully(chunk)
-                    processChunk(chunk)
+                    val chunk = staging.readByteArray(read)
+                    val forwardBytes = processChunk(chunk)
+                    if (forwardBytes == 0 && gzipEnded) return -1L
+                    sink.write(chunk, 0, forwardBytes)
+                    return forwardBytes.toLong()
                 }
                 sink.write(staging, read)
                 return read
@@ -2133,6 +2177,9 @@ internal class BudgetedForegroundDecoder(
 
             override fun close() {
                 closeDecoder()
+                val cleanup = onClose
+                onClose = null
+                cleanup?.invoke()
                 super.close()
             }
 
@@ -2166,6 +2213,7 @@ internal class BudgetedForegroundDecoder(
                     flushGzipPayloadInit()
                 }
                 closeDecoder()
+                gzipEnded = true
                 if (!rejected) {
                     finishStreamOnEof()
                 }
@@ -2178,21 +2226,22 @@ internal class BudgetedForegroundDecoder(
                 }
             }
 
-            private fun processChunk(chunk: ByteArray) {
+            private fun processChunk(chunk: ByteArray): Int {
                 var offset = 0
                 if (!initialized) {
                     val take = minOf(chunk.size, rawInitBuf.size - rawInitLen)
                     System.arraycopy(chunk, 0, rawInitBuf, rawInitLen, take)
                     rawInitLen += take
-                    if (rawInitLen < rawInitBuf.size) return
+                    if (rawInitLen < rawInitBuf.size) return chunk.size
                     flushRawInit()
                     offset = take
-                    if (rejected || offset >= chunk.size) return
+                    if (rejected || gzipEnded || offset >= chunk.size) return chunk.size
                 }
-                if (isGzip) {
+                return if (isGzip) {
                     feedGzipChunk(chunk, offset, chunk.size)
                 } else {
                     feedPlain(chunk, offset, chunk.size)
+                    chunk.size
                 }
             }
 
@@ -2260,9 +2309,14 @@ internal class BudgetedForegroundDecoder(
                 handleVerdict(verdict)
             }
 
-            private fun feedGzipChunk(chunk: ByteArray, startOffset: Int, endOffset: Int) {
-                val decoder = gzipDecoder ?: return
+            private fun feedGzipChunk(chunk: ByteArray, startOffset: Int, endOffset: Int): Int {
+                val decoder = gzipDecoder ?: return endOffset
                 val status = decoder.feed(chunk, startOffset, endOffset - startOffset) { inflated, length ->
+                    totalGzipInflatedBytes += length.toLong()
+                    if (totalGzipInflatedBytes > maxGzipInflatedBytes) {
+                        reject(SVG_GZIP_INFLATED_SIZE_EXCEEDED_MESSAGE)
+                        return@feed false
+                    }
                     val feedStart: Int
                     if (!gzipPayloadHeaderChecked) {
                         val take = minOf(length, gzipPayloadInitBuf.size - gzipPayloadInitLen)
@@ -2288,8 +2342,13 @@ internal class BudgetedForegroundDecoder(
                         if (scanner.prologDone) SVG_INVALID_GZIP_ERROR_MESSAGE else SVG_DOCTYPE_ERROR_MESSAGE,
                     )
 
-                    IncrementalGzipDecoder.FeedStatus.ENDED -> finishGzipStream()
+                    IncrementalGzipDecoder.FeedStatus.ENDED -> {
+                        val endPos = decoder.completedMemberEndOffset.coerceIn(0, endOffset)
+                        finishGzipStream()
+                        return endPos
+                    }
                 }
+                return endOffset
             }
         }
 

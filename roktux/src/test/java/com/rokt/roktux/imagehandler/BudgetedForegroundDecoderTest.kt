@@ -33,6 +33,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -2812,6 +2813,317 @@ class BudgetedForegroundDecoderTest {
             BudgetedForegroundDecoder.SvgPrologVerdict.DISALLOWED,
             BudgetedForegroundDecoder.inspectSvgPrologPrefix("image/svg+xml", Buffer().write(truncatedGzip)),
         )
+    }
+
+    @Test
+    fun rejectsGzipSvgExceedingInflatedSizeBound() = runTest {
+        fun gzipBytesWithComment(bytes: ByteArray, commentBytes: Int): ByteArray = ByteArrayOutputStream().apply {
+            val base = gzipBytes(bytes)
+            write(base, 0, 3)
+            write(base[3].toInt() or 0x10) // FCOMMENT flag
+            write(base, 4, 6)
+            write(ByteArray(commentBytes) { 'c'.code.toByte() })
+            write(0)
+            write(base, 10, base.size - 10)
+        }.toByteArray()
+
+        fun buildSvgWithExactSize(totalBytes: Int, prefixCommentBytes: Int = 0): ByteArray {
+            val prologPrefix = if (prefixCommentBytes > 0) {
+                "<!-- " + "p".repeat(prefixCommentBytes) + " -->"
+            } else {
+                ""
+            }
+            val openTag = """$prologPrefix<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><!-- """
+            val closeTag = """ --><rect width="24" height="24"/></svg>"""
+            val padLength = totalBytes - openTag.length - closeTag.length
+            assertTrue("Expected non-negative pad length", padLength >= 0)
+            val result = ByteArray(totalBytes)
+            val openBytes = openTag.toByteArray(Charsets.UTF_8)
+            val closeBytes = closeTag.toByteArray(Charsets.UTF_8)
+            System.arraycopy(openBytes, 0, result, 0, openBytes.size)
+            result.fill(' '.code.toByte(), openBytes.size, openBytes.size + padLength)
+            System.arraycopy(closeBytes, 0, result, openBytes.size + padLength, closeBytes.size)
+            return result
+        }
+
+        val options = Options(context = context, size = Size(64, 64))
+        val imageLoader = ImageLoader(context)
+        val maxInflated = BudgetedForegroundDecoder.SVG_GZIP_MAX_INFLATED_BYTES.toInt()
+        val expectedMessage = BudgetedForegroundDecoder.SVG_GZIP_INFLATED_SIZE_EXCEEDED_MESSAGE
+
+        fun drainingDelegateFactory(
+            onReadError: ((IOException) -> DecodeResult?)? = null,
+        ): Decoder.Factory = Decoder.Factory { result, _, _ ->
+            Decoder {
+                try {
+                    val src = result.source.source()
+                    val sink = Buffer()
+                    while (src.read(sink, 8192L) != -1L) {
+                        sink.clear()
+                    }
+                    DecodeResult(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                } catch (e: IOException) {
+                    if (onReadError != null) {
+                        onReadError(e)
+                    } else {
+                        throw e
+                    }
+                }
+            }
+        }
+
+        // 1. Exact inflated limit succeeds on both SafeSvgDecoderFactory and BudgetedForegroundDecoderFactory.
+        val atLimitGzip = gzipBytes(buildSvgWithExactSize(maxInflated))
+        val safeFactory = SafeSvgDecoderFactory(delegate = drainingDelegateFactory())
+        assertNotNull(
+            checkNotNull(safeFactory.create(sourceResult(atLimitGzip, "image/svg+xml"), options, imageLoader))
+                .decode(),
+        )
+        val budgetedFactory = BudgetedForegroundDecoderFactory(
+            budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+            delegateFactory = drainingDelegateFactory(),
+        )
+        assertNotNull(
+            checkNotNull(budgetedFactory.create(sourceResult(atLimitGzip, "image/svg+xml"), options, imageLoader))
+                .decode(),
+        )
+
+        // 2. One byte over the inflated limit with a short CLEAN prolog is rejected on both factories.
+        val oneOverLimitGzip = gzipBytes(buildSvgWithExactSize(maxInflated + 1))
+        for (factory in listOf(safeFactory, budgetedFactory)) {
+            val decoder = checkNotNull(
+                factory.create(sourceResult(oneOverLimitGzip, "image/svg+xml"), options, imageLoader),
+            )
+            try {
+                decoder.decode()
+                fail("Expected IOException for gzip SVG 1 byte over inflated size bound")
+            } catch (e: IOException) {
+                assertEquals(expectedMessage, e.message)
+            }
+        }
+
+        // 3. Mid-stream inflation bomb (> 8 KiB compressed before exceeding cap) is rejected while streaming,
+        //    and rejection holds even if the delegate wraps or swallows the IOException.
+        val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        val rng = java.util.Random(42L)
+        val midStreamPrefix = ByteArray(24_576) { alphabet[rng.nextInt(alphabet.length)].code.toByte() }
+        val midStreamSvg = buildString {
+            append("""<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><!-- """)
+            append(String(midStreamPrefix, Charsets.UTF_8))
+        }.toByteArray(Charsets.UTF_8) +
+            ByteArray(maxInflated + 65_536) { 'x'.code.toByte() } +
+            """ --><rect width="24" height="24"/></svg>""".toByteArray(Charsets.UTF_8)
+        val midStreamBomb = gzipBytes(midStreamSvg)
+        assertTrue("Expected compressed bomb larger than 8 KiB peek", midStreamBomb.size > 8192)
+
+        var wrapCallbackRan = false
+        val wrappingFactory = SafeSvgDecoderFactory(
+            delegate = drainingDelegateFactory(
+                onReadError = {
+                    wrapCallbackRan = true
+                    throw IllegalStateException("wrapped", it)
+                },
+            ),
+        )
+        try {
+            checkNotNull(wrappingFactory.create(sourceResult(midStreamBomb, "image/svg+xml"), options, imageLoader))
+                .decode()
+            fail("Expected IOException when delegate wraps guard IOException")
+        } catch (e: IOException) {
+            assertEquals(expectedMessage, e.message)
+            assertTrue("Expected delegate error callback to run during mid-stream decode", wrapCallbackRan)
+        }
+
+        var swallowCallbackRan = false
+        val swallowingFactory = BudgetedForegroundDecoderFactory(
+            budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+            delegateFactory = drainingDelegateFactory(
+                onReadError = {
+                    swallowCallbackRan = true
+                    DecodeResult(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).asImage(), isSampled = false)
+                },
+            ),
+        )
+        try {
+            checkNotNull(swallowingFactory.create(sourceResult(midStreamBomb, "image/svg+xml"), options, imageLoader))
+                .decode()
+            fail("Expected IOException when delegate swallows guard IOException")
+        } catch (e: IOException) {
+            assertEquals(expectedMessage, e.message)
+            assertTrue("Expected delegate error callback to run during mid-stream decode", swallowCallbackRan)
+        }
+
+        // 4. Long-prolog (> 256 KiB) gzip SVG that transitions to CLEAN and then exceeds inflated bound is rejected.
+        val longPrologBomb = gzipBytes(buildSvgWithExactSize(maxInflated + 1024, prefixCommentBytes = 270_000))
+        try {
+            checkNotNull(safeFactory.create(sourceResult(longPrologBomb, "image/svg+xml"), options, imageLoader))
+                .decode()
+            fail("Expected IOException for long-prolog gzip SVG inflation bomb")
+        } catch (e: IOException) {
+            assertEquals(expectedMessage, e.message)
+        }
+
+        // 5. Concatenated multi-member gzip SVG whose combined inflated bytes exceed the bound is rejected.
+        val halfPlusMember = gzipBytes(
+            ("""<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><!-- """ + "a".repeat(2_500_000))
+                .toByteArray(Charsets.UTF_8),
+        )
+        val secondMember = gzipBytes(("b".repeat(2_500_000) + " --></svg>").toByteArray(Charsets.UTF_8))
+        val concatBomb = halfPlusMember + secondMember
+        try {
+            checkNotNull(budgetedFactory.create(sourceResult(concatBomb, "image/svg+xml"), options, imageLoader))
+                .decode()
+            fail("Expected IOException for concatenated gzip SVG inflation bomb")
+        } catch (e: IOException) {
+            assertEquals(expectedMessage, e.message)
+        }
+
+        // 6. Sniffed gzip SVG with application/octet-stream MIME type is also bounded.
+        try {
+            checkNotNull(
+                budgetedFactory.create(sourceResult(oneOverLimitGzip, "application/octet-stream"), options, imageLoader),
+            ).decode()
+            fail("Expected IOException for sniffed application/octet-stream gzip SVG inflation bomb")
+        } catch (e: IOException) {
+            assertEquals(expectedMessage, e.message)
+        }
+
+        // 7. Re-wrapping an already guarded source reuses the existing guard without double-wrapping.
+        val firstWrap = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(
+            sourceResult(atLimitGzip, "image/svg+xml"),
+        )
+        assertNotNull(firstWrap.guard)
+        val secondWrap = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(firstWrap.fetchResult)
+        assertSame(firstWrap.fetchResult, secondWrap.fetchResult)
+        assertSame(firstWrap.guard, secondWrap.guard)
+        firstWrap.fetchResult.source.close()
+
+        // 8. Exact inflated limit decodes through the real AndroidSVG decoder.
+        val realSafeFactory = SafeSvgDecoderFactory()
+        val realBudgetedFactory = BudgetedForegroundDecoderFactory(
+            budget = DecodedImageBudget(maximumBytes = 16L * 1024L * 1024L),
+            leaseOwner = ForegroundImageLeaseOwner(),
+            delegateFactory = SvgDecoder.Factory(),
+        )
+        assertNotNull(
+            checkNotNull(realSafeFactory.create(sourceResult(atLimitGzip, "image/svg+xml"), options, imageLoader))
+                .decode(),
+        )
+        assertNotNull(
+            checkNotNull(realBudgetedFactory.create(sourceResult(atLimitGzip, "image/svg+xml"), options, imageLoader))
+                .decode(),
+        )
+
+        // 9. Valid two-member gzip SVG whose second member carries a >256 KiB FCOMMENT header decodes
+        //    through the real AndroidSVG decoder, while an oversized payload in that member is still rejected.
+        val openMember = gzipBytes(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">""".toByteArray(Charsets.UTF_8),
+        )
+        val largeCommentCloseMember = gzipBytesWithComment(
+            """<rect width="24" height="24"/></svg>""".toByteArray(Charsets.UTF_8),
+            commentBytes = 270_000,
+        )
+        val twoMemberLargeCommentSvg = openMember + largeCommentCloseMember
+        assertNotNull(
+            checkNotNull(
+                realSafeFactory.create(sourceResult(twoMemberLargeCommentSvg, "image/svg+xml"), options, imageLoader),
+            ).decode(),
+        )
+        assertNotNull(
+            checkNotNull(
+                realBudgetedFactory.create(
+                    sourceResult(twoMemberLargeCommentSvg, "image/svg+xml"),
+                    options,
+                    imageLoader,
+                ),
+            ).decode(),
+        )
+
+        val largeCommentBombMember = gzipBytesWithComment(
+            ("<!-- " + "a".repeat(maxInflated) + " --><rect width=\"24\" height=\"24\"/></svg>")
+                .toByteArray(Charsets.UTF_8),
+            commentBytes = 270_000,
+        )
+        val twoMemberLargeCommentBomb = openMember + largeCommentBombMember
+        try {
+            checkNotNull(
+                realSafeFactory.create(sourceResult(twoMemberLargeCommentBomb, "image/svg+xml"), options, imageLoader),
+            ).decode()
+            fail("Expected IOException for two-member gzip SVG exceeding inflated limit after >256 KiB comment header")
+        } catch (e: IOException) {
+            assertEquals(expectedMessage, e.message)
+        }
+
+        // 10. Trailing bytes after a complete clean SVG member that look like a malformed gzip header
+        //     stop at end-of-stream without forwarding uncounted trailing bytes, matching GZIPInputStream.
+        val completeCleanGzip = gzipBytes(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>"""
+                .toByteArray(Charsets.UTF_8),
+        )
+        val malformedTrailingHeader = byteArrayOf(
+            0x1F,
+            0x8B.toByte(),
+            0x00,
+            0xE0.toByte(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        val trailingStream = completeCleanGzip + malformedTrailingHeader + ByteArray(64) { 'z'.code.toByte() }
+        assertNotNull(
+            checkNotNull(
+                realSafeFactory.create(
+                    sourceResult(trailingStream, "image/svg+xml"),
+                    options,
+                    imageLoader,
+                ),
+            ).decode(),
+        )
+        val guardedTrailing = BudgetedForegroundDecoder.wrapWithStreamingSvgPrologGuard(
+            sourceResult(trailingStream, "image/svg+xml"),
+        )
+        val forwardedBytes = guardedTrailing.fetchResult.source.source().use { it.readByteArray() }
+        assertEquals(completeCleanGzip.size, forwardedBytes.size)
+
+        // 11. A post-prolog second member with reserved FLG bits (which GZIPInputStream accepts) is
+        //     still parsed and counted: small payloads decode and oversized payloads fail with IOException.
+        val reservedFlgCloseMember = gzipBytes(
+            """<rect width="24" height="24"/></svg>""".toByteArray(Charsets.UTF_8),
+        ).apply {
+            this[3] = (this[3].toInt() or 0x20).toByte()
+        }
+        assertNotNull(
+            checkNotNull(
+                realSafeFactory.create(
+                    sourceResult(openMember + reservedFlgCloseMember, "image/svg+xml"),
+                    options,
+                    imageLoader,
+                ),
+            ).decode(),
+        )
+        val reservedFlgBombMember = gzipBytes(
+            ("<!-- " + "a".repeat(maxInflated) + " --><rect width=\"24\" height=\"24\"/></svg>")
+                .toByteArray(Charsets.UTF_8),
+        ).apply {
+            this[3] = (this[3].toInt() or 0x20).toByte()
+        }
+        try {
+            checkNotNull(
+                realSafeFactory.create(
+                    sourceResult(openMember + reservedFlgBombMember, "image/svg+xml"),
+                    options,
+                    imageLoader,
+                ),
+            ).decode()
+            fail("Expected IOException for post-prolog gzip member with reserved FLG bits exceeding inflated limit")
+        } catch (e: IOException) {
+            assertEquals(expectedMessage, e.message)
+        }
     }
 
     @Test
