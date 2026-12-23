@@ -19,7 +19,8 @@ import com.rokt.modelmapper.uimodel.OfferModel
 import com.rokt.modelmapper.uimodel.OrderableWhenUiCondition
 import com.rokt.modelmapper.uimodel.StringWhenUiCondition
 import com.rokt.modelmapper.uimodel.WhenUiPredicate
-import com.rokt.modelmapper.utils.linkTitleFormattingTag
+import com.rokt.modelmapper.utils.findNextHtmlTag
+import com.rokt.modelmapper.utils.parseLinkTitleFormattingTag
 import com.rokt.roktux.component.evaluatePredicates
 import com.rokt.roktux.viewmodel.layout.OfferUiState
 import kotlinx.collections.immutable.persistentListOf
@@ -320,18 +321,9 @@ class RichTextLinkBindingTest {
         )
         for (malformedTag in malformedTags) {
             val maxReads = malformedTag.length * 4
-            var reads = 0
-            val countingTag = object : CharSequence by malformedTag {
-                override fun get(index: Int): Char {
-                    reads++
-                    if (reads > maxReads) {
-                        throw AssertionError("Exceeded character-access budget of $maxReads reads")
-                    }
-                    return malformedTag[index]
-                }
-            }
-            assertNull(linkTitleFormattingTag.matchEntire(countingTag))
-            assertTrue("Expected at most $maxReads reads, got $reads", reads <= maxReads)
+            val countingTag = CountingCharSequence(malformedTag, maxReads)
+            assertNull(parseLinkTitleFormattingTag(countingTag))
+            assertTrue("Expected at most $maxReads reads, got ${countingTag.reads}", countingTag.reads <= maxReads)
 
             val bound = DataBindingImpl().bindValue(
                 "Read %^DATA.creativeLink.terms^% today",
@@ -339,6 +331,98 @@ class RichTextLinkBindingTest {
             )
             val rendered = checkNotNull(bound.getRichTextValue(offerState, viewableItems = 1))
             assertEquals("Read <a href=\"https://example.com/terms\">Terms</a> today", rendered)
+        }
+    }
+
+    @Test
+    fun `unicode whitespace after tag names keeps formatting`() {
+        val parsed = renderLinkTitle("<b\u00A0>Terms</b>")
+        assertEquals("Read Terms today", parsed.toString())
+        val style = parsed.getSpans<StyleSpan>(0, parsed.length).single()
+        assertEquals(Typeface.BOLD, style.style)
+        assertEquals("Terms", parsed.subSequence(parsed.getSpanStart(style), parsed.getSpanEnd(style)).toString())
+    }
+
+    @Test
+    fun `ascii separator controls after tag names stay literal text`() {
+        for (delimiter in listOf('\u001C', '\u001D', '\u001E', '\u001F')) {
+            val title = "<b${delimiter}x>Terms"
+            val bound = DataBindingImpl().bindValue(
+                "Read %^DATA.creativeLink.terms^% today",
+                offerModel = offerWithLink(CreativeLink("https://example.com/terms", title)),
+            )
+            val rendered = checkNotNull(bound.getRichTextValue(offerState, viewableItems = 1))
+            val expected = "Read <a href=\"https://example.com/terms\">&lt;b${delimiter}x&gt;Terms</a> today"
+            assertEquals(expected, rendered)
+            val parsed = HtmlCompat.fromHtml(rendered, HtmlCompat.FROM_HTML_MODE_COMPACT)
+            assertTrue(parsed.getSpans<StyleSpan>(0, parsed.length).isEmpty())
+        }
+    }
+
+    @Test
+    fun `style attribute spelled with long s preserves color span`() {
+        val parsed = renderLinkTitle("<span \u017Ftyle=\"color: red\">Terms</span>")
+        assertEquals("Read Terms today", parsed.toString())
+        val color = parsed.getSpans<ForegroundColorSpan>(0, parsed.length).single()
+        assertEquals(Color.RED, color.foregroundColor)
+        assertEquals("Terms", parsed.subSequence(parsed.getSpanStart(color), parsed.getSpanEnd(color)).toString())
+    }
+
+    @Test
+    fun `scanner handles repeated malformed openers and quoted delimiters in linear time`() {
+        val inputs = listOf(
+            "<a ".repeat(15_000),
+            "<a \"'<>".repeat(8_000),
+            "<a '<a '\"<a \"'".repeat(5_000),
+            "<a \"" + "<a '".repeat(15_000),
+        )
+        for (input in inputs) {
+            val maxReads = input.length * 8
+            val countingInput = CountingCharSequence(input, maxReads)
+            var start = 0
+            while (start < countingInput.length) {
+                val match = findNextHtmlTag(countingInput, start) ?: break
+                start = match.endExclusive
+            }
+            assertTrue("Expected at most $maxReads reads, got ${countingInput.reads}", countingInput.reads <= maxReads)
+        }
+    }
+
+    @Test
+    fun `oversized allow-listed tags with long whitespace and attribute runs parse in linear time`() {
+        val longWhitespace = " ".repeat(75_000)
+        val longAttr = "a".repeat(75_000)
+        val budgetedTags = listOf(
+            "<b$longWhitespace>",
+            "<font${longWhitespace}color=\"blue\"$longWhitespace>",
+            "<span${longWhitespace}style=\"${longWhitespace}color:red;$longWhitespace\"$longWhitespace>",
+            "<span title=\"$longAttr\">",
+            "<font color=\"$longAttr\">",
+        )
+        for (tag in budgetedTags) {
+            val maxReads = tag.length * 4
+            val countingTag = CountingCharSequence(tag, maxReads)
+            parseLinkTitleFormattingTag(countingTag)
+            assertTrue("Expected at most $maxReads reads, got ${countingTag.reads}", countingTag.reads <= maxReads)
+        }
+        val tagWhitespace = " ".repeat(25_000)
+        val cases = listOf(
+            "<b$tagWhitespace>Terms</b>" to "<b>Terms</b>",
+            "<font${tagWhitespace}color=\"blue\"$tagWhitespace>Terms</font>" to "<font color=\"blue\">Terms</font>",
+            "<span${tagWhitespace}style=\"${tagWhitespace}color:red;$tagWhitespace\"$tagWhitespace>Terms</span>" to
+                "<span style=\"color: red\">Terms</span>",
+            "<span title=\"$longAttr\">Terms</span>" to "Terms",
+            "<font color=\"$longAttr\">Terms</font>" to "Terms",
+            "<span style=\"color: red\" title=\"$longAttr\">Terms</span>" to "Terms",
+            "<span title=\"$longAttr>Terms" to "&lt;span title=\"$longAttr&gt;Terms",
+        )
+        for ((title, expectedInner) in cases) {
+            val bound = DataBindingImpl().bindValue(
+                "Read %^DATA.creativeLink.terms^% today",
+                offerModel = offerWithLink(CreativeLink("https://example.com/terms", title)),
+            )
+            val rendered = checkNotNull(bound.getRichTextValue(offerState, viewableItems = 1))
+            assertEquals("Read <a href=\"https://example.com/terms\">$expectedInner</a> today", rendered)
         }
     }
 
@@ -368,6 +452,38 @@ class RichTextLinkBindingTest {
         )
         assertEquals(template, bound.getValue(offerState, viewableItems = 1))
         assertEquals(template, bound.getRichTextValue(offerState, viewableItems = 1))
+    }
+
+    private class CountingCharSequence(private val delegate: CharSequence, private val maxReads: Int) : CharSequence {
+        private var counter = intArrayOf(0)
+
+        val reads: Int
+            get() = counter[0]
+
+        override val length: Int
+            get() = delegate.length
+
+        override fun get(index: Int): Char {
+            counter[0]++
+            if (counter[0] > maxReads) {
+                throw AssertionError("Exceeded character-access budget of $maxReads reads")
+            }
+            return delegate[index]
+        }
+
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence {
+            val child = CountingCharSequence(delegate.subSequence(startIndex, endIndex), maxReads)
+            child.counter = counter
+            return child
+        }
+
+        override fun toString(): String {
+            val sb = StringBuilder(length)
+            for (i in 0 until length) {
+                sb.append(this[i])
+            }
+            return sb.toString()
+        }
     }
 
     private fun renderLinkTitle(title: String): Spanned {
